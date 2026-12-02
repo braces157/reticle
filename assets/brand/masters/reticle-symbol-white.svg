@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Reticle symbol (one-colour reversed white — irradiation-thinned)</title>
+  <g id="symbol" fill="#FFFFFF">
+    <path d="M118 45 H42 A17 17 0 0 0 25 62 V214 A17 17 0 0 0 42 231 H194 A17 17 0 0 0 211 214 V138 H175 A57 57 0 1 1 118 81 V45 Z"/>
+    <path d="M138 25 H214 A17 17 0 0 1 231 42 V118 H195 A57 57 0 0 0 138 61 V25 Z"/>
+  </g>
+</svg>
