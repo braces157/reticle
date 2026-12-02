@@ -10,7 +10,6 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
   "dependencies": {
-    "gsap": "^3.12.7",
     "lucide": "^0.469.0"
   },
   "devDependencies": {

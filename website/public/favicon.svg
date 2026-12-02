@@ -1,11 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 512 512" fill="none">
-  <rect x="24" y="24" width="464" height="464" rx="108" fill="#0D0D0F"/>
-  <rect x="28" y="28" width="456" height="456" rx="104" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="8"/>
-  <g stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M128 196 V148 C128 137 137 128 148 128 H196"/>
-    <path d="M316 128 H364 C375 128 384 137 384 148 V196"/>
-    <path d="M128 316 V364 C128 375 137 384 148 384 H196"/>
-    <path d="M316 384 H364 C375 384 384 375 384 364 V316"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Reticle</title>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#060607"/>
+  <rect x="10" y="10" width="236" height="236" rx="50" fill="none" stroke="#26262C" stroke-width="4"/>
+  <g id="symbol" transform="translate(38.4, 38.4) scale(0.7)">
+    <path fill="#F5F5F7" d="M115 42 H36 A20 20 0 0 0 16 62 V220 A20 20 0 0 0 36 240 H194 A20 20 0 0 0 214 220 V141 H167 A52 52 0 1 1 115 89 V42 Z"/>
+    <path fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z"/>
   </g>
-  <circle cx="256" cy="256" r="30" fill="#3AA9FF"/>
 </svg>

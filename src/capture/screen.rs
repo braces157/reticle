@@ -4,15 +4,22 @@ use image::imageops::{resize, FilterType};
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use thiserror::Error;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
     MONITORINFO, SRCCOPY,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 /// Minimum valid snip dimension in physical pixels (ignores accidental tiny drags).
@@ -62,6 +69,10 @@ impl ScreenRect {
 
     pub fn bottom(&self) -> i32 {
         self.y + self.height
+    }
+
+    pub fn contains_point(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
     }
 
     pub fn clamp_to(&self, bounds: ScreenRect) -> Self {
@@ -281,6 +292,136 @@ pub fn monitor_rects() -> Vec<ScreenRect> {
         );
     }
     rects
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCandidate {
+    pub rect: ScreenRect,
+    pub title: String,
+}
+
+fn is_ignored_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Windows.Internal.Shell.TabProxyWindow"
+            | "EdgeUiInputTopWndClass"
+            | "DummyDWMListenerWindow"
+            | "Shell_Dim"
+            | "ForegroundStaging"
+    )
+}
+
+fn is_taskbar_class(class_name: &str) -> bool {
+    matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Enumerates visible, non-cloaked top-level windows in front-to-back Z-order using DWM
+/// extended frame bounds (excluding invisible drop-shadow padding and Reticle's own windows).
+pub fn visible_windows(bounds: ScreenRect) -> Vec<WindowCandidate> {
+    struct EnumState {
+        self_pid: u32,
+        bounds: ScreenRect,
+        out: Vec<WindowCandidate>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: `data` points to a stack-owned `EnumState` alive for the duration of `EnumWindows`.
+        let state = unsafe { &mut *(data.0 as *mut EnumState) };
+
+        // SAFETY: Read-only Win32 window visibility/state queries on an enumerated top-level HWND.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == state.self_pid {
+                return BOOL(1);
+            }
+
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of_val(&cloaked) as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                return BOOL(1);
+            }
+
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(hwnd, &mut class_buf) as usize;
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+            if is_ignored_window_class(&class_name) {
+                return BOOL(1);
+            }
+
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf) as usize;
+            let mut title = String::from_utf16_lossy(&title_buf[..title_len])
+                .trim()
+                .to_string();
+
+            let is_taskbar = is_taskbar_class(&class_name);
+            if is_taskbar && title.is_empty() {
+                title = "Taskbar".to_string();
+            }
+
+            // Skip untitled tool/helper windows (IME, shadows, invisible overlays), except taskbar.
+            if !is_taskbar && (ex_style & WS_EX_TOOLWINDOW.0) != 0 && title.is_empty() {
+                return BOOL(1);
+            }
+
+            let mut wr = RECT::default();
+            let got_rect = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut wr).cast(),
+                std::mem::size_of_val(&wr) as u32,
+            )
+            .is_ok()
+                || GetWindowRect(hwnd, &mut wr).is_ok();
+            if !got_rect {
+                return BOOL(1);
+            }
+
+            let rect = ScreenRect {
+                x: wr.left,
+                y: wr.top,
+                width: wr.right - wr.left,
+                height: wr.bottom - wr.top,
+            }
+            .clamp_to(state.bounds);
+
+            if rect.is_valid_snip() {
+                state.out.push(WindowCandidate { rect, title });
+            }
+        }
+
+        BOOL(1)
+    }
+
+    // SAFETY: `GetCurrentProcessId` has no preconditions; `EnumWindows` is read-only.
+    let mut state = EnumState {
+        self_pid: unsafe { GetCurrentProcessId() },
+        bounds,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize));
+    }
+    state.out
 }
 
 struct ScreenDcGuard(HDC);
@@ -537,5 +678,38 @@ mod tests {
         let decoded = image::load_from_memory(&jpeg).expect("decodable jpeg");
         assert_eq!(decoded.width(), 1440);
         assert_eq!(decoded.height(), 810);
+    }
+
+    #[test]
+    fn screen_rect_contains_point_uses_half_open_bounds() {
+        let r = ScreenRect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 50,
+        };
+        assert!(r.contains_point(10, 20));
+        assert!(r.contains_point(109, 69));
+        assert!(!r.contains_point(110, 20));
+        assert!(!r.contains_point(10, 70));
+        assert!(!r.contains_point(9, 20));
+    }
+
+    #[test]
+    fn visible_windows_clamps_candidates_to_bounds() {
+        let bounds = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let wins = visible_windows(bounds);
+        for w in wins {
+            assert!(w.rect.is_valid_snip());
+            assert!(w.rect.x >= bounds.x);
+            assert!(w.rect.y >= bounds.y);
+            assert!(w.rect.right() <= bounds.right());
+            assert!(w.rect.bottom() <= bounds.bottom());
+        }
     }
 }

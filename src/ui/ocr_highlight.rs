@@ -3,46 +3,50 @@ use crate::ui::theme;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
-const SYN_KEYWORD: Color32 = Color32::from_rgb(196, 181, 253);
-const SYN_STRING: Color32 = Color32::from_rgb(110, 231, 183);
-const SYN_KEY: Color32 = Color32::from_rgb(125, 211, 252);
-const SYN_TYPE: Color32 = Color32::from_rgb(103, 232, 249);
-const SYN_NUMBER: Color32 = Color32::from_rgb(252, 211, 77);
-const SYN_COMMENT: Color32 = Color32::from_rgb(110, 115, 130);
-const SYN_PUNCT: Color32 = Color32::from_rgb(142, 149, 166);
-const SYN_BODY: Color32 = Color32::from_rgb(234, 236, 239);
+// v2 Obsidian editorial syntax palette (exact match to mock2.html on #131317 surface)
+const SYN_KEYWORD: Color32 = Color32::from_rgb(196, 181, 253); // #C4B5FD (.k)
+const SYN_STRING: Color32 = Color32::from_rgb(134, 239, 172); // #86EFAC (.s)
+const SYN_KEY: Color32 = Color32::from_rgb(125, 211, 252); // #7DD3FC (.f)
+const SYN_TYPE: Color32 = Color32::from_rgb(125, 211, 252); // #7DD3FC
+const SYN_NUMBER: Color32 = Color32::from_rgb(252, 211, 77); // #FCD34D
+const SYN_COMMENT: Color32 = Color32::from_rgb(113, 113, 124); // #71717A
+const SYN_PUNCT: Color32 = Color32::from_rgb(113, 113, 124); // #71717A (.p)
+const SYN_BODY: Color32 = Color32::from_rgb(212, 212, 216); // #D4D4D8
 const SYN_HEADING: Color32 = Color32::from_rgb(255, 255, 255);
 
 /// Semantic pill colors `(fill, stroke, text, dot)` for each smart-format mode.
 pub fn format_badge_palette(kind: Option<SmartFormatKind>) -> (Color32, Color32, Color32, Color32) {
     match kind {
         Some(SmartFormatKind::Code | SmartFormatKind::Json) => (
-            Color32::from_rgb(16, 26, 38),
-            Color32::from_rgb(36, 62, 92),
+            Color32::from_rgba_unmultiplied(56, 189, 248, 26),
+            Color32::TRANSPARENT,
             SYN_KEY,
-            theme::ACCENT_PICK,
+            Color32::from_rgb(56, 189, 248),
         ),
         Some(SmartFormatKind::Prose | SmartFormatKind::Cjk) => (
-            Color32::from_rgb(15, 29, 23),
-            Color32::from_rgb(31, 64, 48),
+            Color32::from_rgba_unmultiplied(34, 197, 94, 26),
+            Color32::TRANSPARENT,
             SYN_STRING,
             theme::OK_EMERALD,
         ),
         Some(SmartFormatKind::List | SmartFormatKind::Table) => (
-            Color32::from_rgb(24, 20, 38),
-            Color32::from_rgb(52, 42, 82),
+            Color32::from_rgba_unmultiplied(196, 181, 253, 26),
+            Color32::TRANSPARENT,
             SYN_KEYWORD,
             SYN_KEYWORD,
         ),
         None => (
             theme::BG_PILL,
-            theme::BORDER_HAIRLINE,
-            theme::TEXT_MUTED,
+            Color32::TRANSPARENT,
+            theme::TEXT_TERTIARY,
             theme::TEXT_MUTED,
         ),
     }
 }
 
+/// Builds a rich, live syntax-colored `LayoutJob` for `egui::TextEdit::multiline`
+/// tailored to the detected `SmartFormatKind`, using a fixed 20px line height so line-number
+/// gutters stay pixel-aligned.
 pub fn build_ocr_layout_job(
     text: &str,
     wrap_width: f32,
@@ -53,22 +57,27 @@ pub fn build_ocr_layout_job(
 
     match kind {
         Some(SmartFormatKind::Code | SmartFormatKind::Json) => {
-            highlight_code(&mut job, text, FontId::monospace(12.6));
+            highlight_code(&mut job, text, FontId::monospace(12.0));
         }
         Some(SmartFormatKind::Table) => {
-            highlight_table(&mut job, text, FontId::proportional(13.4));
+            highlight_table(&mut job, text, FontId::monospace(12.0));
         }
         Some(SmartFormatKind::List) => {
-            highlight_list(&mut job, text, FontId::proportional(13.5));
+            highlight_list(&mut job, text, FontId::monospace(12.0));
         }
-        Some(SmartFormatKind::Prose | SmartFormatKind::Cjk) => {
-            highlight_prose(&mut job, text, FontId::proportional(13.6));
-        }
-        None => {
-            highlight_prose(&mut job, text, FontId::proportional(13.6));
+        Some(SmartFormatKind::Prose | SmartFormatKind::Cjk) | None => {
+            highlight_prose(&mut job, text, FontId::monospace(12.0));
         }
     }
 
+    job
+}
+
+/// Builds a syntax-highlighted `LayoutJob` for fenced code blocks in Explain popovers.
+pub fn build_code_block_layout_job(code: &str, wrap_width: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    highlight_code(&mut job, code, FontId::monospace(12.0));
     job
 }
 
@@ -82,6 +91,7 @@ fn push_span(job: &mut LayoutJob, slice: &str, font: &FontId, color: Color32) {
         TextFormat {
             font_id: font.clone(),
             color,
+            line_height: Some(20.0),
             ..Default::default()
         },
     );
@@ -157,6 +167,7 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
     let mut i = 0;
 
     while i < len {
+        // Line comment (`//` or leading `#` that isn't Rust `#[`)
         if (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/')
             || (bytes[i] == b'#' && bytes.get(i + 1) != Some(&b'['))
         {
@@ -164,6 +175,7 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
             return;
         }
 
+        // Quoted string literal (or JSON key if followed by `:`)
         if matches!(bytes[i], b'"' | b'\'' | b'`') {
             let quote = bytes[i];
             let start = i;
@@ -189,6 +201,7 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
             continue;
         }
 
+        // Number literal
         if bytes[i].is_ascii_digit() {
             let start = i;
             i += 1;
@@ -201,6 +214,7 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
             continue;
         }
 
+        // Identifier / keyword / PascalCase type
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             i += 1;
@@ -208,8 +222,11 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
                 i += 1;
             }
             let word = &line[start..i];
+            let followed_by_paren = line[i..].starts_with('(');
             let color = if is_keyword(word) {
                 SYN_KEYWORD
+            } else if followed_by_paren {
+                SYN_KEY
             } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                 && word.chars().any(|c| c.is_ascii_lowercase())
             {
@@ -221,6 +238,7 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
             continue;
         }
 
+        // Punctuation & operators
         if bytes[i].is_ascii_punctuation() {
             let start = i;
             i += 1;
@@ -234,6 +252,7 @@ fn highlight_code_line(job: &mut LayoutJob, line: &str, font: &FontId) {
             continue;
         }
 
+        // Whitespace or UTF-8 characters
         let ch = line[i..].chars().next().unwrap();
         let next = i + ch.len_utf8();
         push_span(job, &line[i..next], font, SYN_BODY);
@@ -303,6 +322,7 @@ fn highlight_prose(job: &mut LayoutJob, text: &str, font: FontId) {
     }
 }
 
+/// Subtly highlights inline URLs and backtick spans inside prose/list/table values.
 fn highlight_inline_accents(job: &mut LayoutJob, text: &str, font: &FontId, base: Color32) {
     let mut rest = text;
     while !rest.is_empty() {

@@ -1,33 +1,31 @@
 # Reticle Website Design System (`DESIGN.md`)
 
-Aesthetic benchmark: **Linear · Raycast · CleanShot X · Leica optical hardware**.
+Direction: **light drafting-paper page, dark product screens.** The page reads like a clean spec sheet; every live demo sits inside a dark "screen" window so it looks like the real Reticle overlay.
 
-## 1. Color & Surface Tokens
-- **Canvas (`--color-void`):** `#050507` (deep obsidian void)
-- **Surface 1 (`--color-surface`):** `#0B0B0F` (elevated section / card plane)
-- **Surface 2 (`--color-surface2`):** `#111117` (interactive control wells)
-- **Hairline Rim (`--color-rim`):** `rgba(255, 255, 255, 0.08)` (1px crisp edge)
-- **Primary Ink:** `#F4F4F6` (body >= 15:1 contrast on `#050507`)
-- **Secondary Ink:** `rgba(244, 244, 246, 0.62)` (>= 6.5:1 on `#050507`)
-- **Muted Ink:** `rgba(244, 244, 246, 0.44)` (labels/metadata only)
-- **Optical Accent (`--color-accent`):** `#FF4F30` (Leica vermilion — reserved for focal indicators, beams, and primary highlights)
-- **Signal Emerald (`--color-emerald`):** `#34D399` (verified local/offline status)
-- **Annotation Ink Palette (1:1 with `src/snip/annotate.rs`):** `#EF4444`, `#F59E0B`, `#22C55E`, `#38BDF8`, `#FAFAFA`
+## 1. Tokens (`src/styles/main.css` `@theme`)
+| Token | Page (light) | Inside `.screen` (dark) |
+| --- | --- | --- |
+| `canvas` | `#F1F2F4` | `#0A0B0D` |
+| `surface` | `#FFFFFF` | `#121317` |
+| `surface-2` | `#E5E7EB` | `#1A1B20` |
+| `line` / `line-strong` | ink at 10% / 20% | white at 8% / 18% |
+| `ink` | `#0C0D10` | `#F4F4F6` |
+| `muted` | `#555A66` (AA on canvas) | `#A2A4AE` |
+| `accent` | `#FF4D2E` (graphics, large type) | same |
+| `accent-ink` | `#C8341A` (small accent text) | `#FF6A4D` |
 
-## 2. Typography Pair
-- **Display & UI (`--font-sans`):** `Plus Jakarta Sans`, `-apple-system`, `Segoe UI`, sans-serif (`tracking-[-0.045em]` on display)
-- **Telemetry & Shortcuts (`--font-mono`):** `JetBrains Mono`, `Cascadia Mono`, monospace (`font-variant-numeric: tabular-nums`)
+Add `class="screen"` to any element to flip every utility inside it (`text-ink`, `bg-surface`, `btn-primary`, `seg-active`, `keycap`...) to the dark palette. No separate dark classes needed.
 
-## 3. Motion & Spring Budget (Emil Kowalski / Rauno Freiberg)
-- **Frame-rate independent physics:** All interactive motion uses a damped harmonic `Spring` (`dt`-clamped) rather than frame-count `lerp` so 60Hz, 144Hz, and 240Hz Windows displays feel identical.
-- **Tactile press:** Interactive buttons scale to `0.97` on `:active` (`150ms cubic-bezier(0.16, 1, 0.3, 1)`).
-- **Never scale from 0:** Modals & popovers enter from `scale(0.95) translateY(8px)` with `180ms` out-expo easing.
-- **Visibility gating & reduced motion:** Every RAF/canvas loop pauses when offscreen via `IntersectionObserver`, and `@media (prefers-reduced-motion: reduce)` disables ambient beams, 3D tilt, and particle effects.
+Annotation palette (matches `src/snip/annotate.rs`): `#EF4444`, `#F59E0B`, `#22C55E`, `#38BDF8`, `#FAFAFA`.
 
-## 4. Six Edge States
-1. **Empty:** Playground initializes with an active preset snip so the stage is immediately demonstrable; clearing selection shows crosshair + coordinate loupe guidance.
-2. **Loading:** Compiled local CSS eliminates CDN Tailwind FOUC; hero blur-in resolves cleanly with `clearProps`.
-3. **Overflow & Density:** Tested across `1280px` desktop and `375px` mobile; long monospace paths use `truncate` / `overflow-x-auto`.
-4. **Error & Offline:** Clipboard write falls back to `execCommand('copy')`; Web Audio fails silently if autoplay-blocked.
-5. **Keyboard & Focus:** Visible `:focus-visible` titanium ring, `?` opens shortcuts sheet, `Escape` closes modals with focus return to trigger, `ArrowLeft`/`ArrowRight` operates compare slider.
-6. **Contrast:** Adaptive `mix-blend-mode: difference` on the Pin Opacity capsule slider guarantees legibility at every value (`20%–100%`).
+## 2. Typography
+- Geist (UI and display) + Geist Mono (code samples only).
+- Hero `.display` and section `.h2` use tight tracking (-0.04 to -0.05em). Body copy uses `.prose-body` (17px, max 60ch). Small text 13–15px. Nothing under 13px.
+
+## 3. Page structure
+Hero (headline + live sandbox) → Copy text (screenshot vs clipboard) → Pins → Offline OCR → Shortcuts → Footprint (dark band) → Pricing → Closing CTA.
+
+## 4. Motion
+- Native scroll only. Canvases pause offscreen via `IntersectionObserver`.
+- Transitions 140–520ms on `cubic-bezier(0.22, 1, 0.36, 1)`, explicit properties only.
+- Everything honors `prefers-reduced-motion: reduce`.

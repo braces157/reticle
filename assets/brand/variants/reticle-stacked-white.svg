@@ -1,0 +1,16 @@
+<svg fill="#ffffff" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 368" width="480" height="368" role="img" aria-labelledby="title"><title>Reticle stacked logo</title>
+  <title id="title">Reticle stacked logo (full colour, light background)</title>
+  <g id="symbol" transform="translate(131.2, 12) scale(0.85)">
+    <path fill="#ffffff" d="M118 44 H42 A18 18 0 0 0 24 62 V214 A18 18 0 0 0 42 232 H194 A18 18 0 0 0 212 214 V138 H174 A56 56 0 1 1 118 82 V44 Z"/>
+    <path fill="#ffffff" d="M138 24 H214 A18 18 0 0 1 232 42 V118 H194 A56 56 0 0 0 138 62 V24 Z"/>
+  </g>
+  <g id="wordmark" fill="#ffffff" transform="translate(-137.6, 205.6) scale(0.64)">
+    <path fill-rule="evenodd" d="M296 74 H340 A32 32 0 0 1 351.6 135.8 L378.3 182 H355 L329.6 138 H314 V182 H296 V74 Z M314 90 V122 H338 A16 16 0 0 0 338 90 H314 Z"/>
+    <path d="M404 74 H468 V90 H422 V119 H460 V135 H422 V166 H468 V182 H404 V74 Z"/>
+    <path d="M486 74 H558 V90 H531 V182 H513 V90 H486 V74 Z"/>
+    <path d="M578 74 H596 V182 H578 V74 Z"/>
+    <path d="M720.1 102 H699.8 A34 40 0 1 0 699.8 154 H720.1 A52 56 0 1 1 720.1 102 Z"/>
+    <path d="M742 74 H760 V166 H800 V182 H742 V74 Z"/>
+    <path d="M820 74 H884 V90 H838 V119 H876 V135 H838 V166 H884 V182 H820 V74 Z"/>
+  </g>
+</svg>

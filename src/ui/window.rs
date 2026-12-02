@@ -6,8 +6,8 @@ use egui::Pos2;
 use std::path::Path;
 use windows::core::w;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const POPUP_HEIGHT_MIN_RESULT: f32 = 136.0;
 
+/// Applies Windows 11 native DWM rounded corners, dark shadow, and clean neutral border.
 pub fn apply_popup_dwm_styling() -> bool {
     // SAFETY: Finds our own top-level viewport window and sets standard Windows 11 DWM attributes.
     unsafe {
@@ -36,7 +37,16 @@ pub fn apply_popup_dwm_styling() -> bool {
                 (&raw const dark_mode).cast(),
                 std::mem::size_of_val(&dark_mode) as u32,
             );
-            let border_color: u32 = 0x002A2A2A;
+            // Disable DWM show/hide fade-in transitions that can reveal an unswapped frame
+            let disable_transitions: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const disable_transitions).cast(),
+                std::mem::size_of_val(&disable_transitions) as u32,
+            );
+            // Razor-thin obsidian rim RGB(36, 36, 41) -> COLORREF 0x00292424
+            let border_color: u32 = 0x00292424;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -47,6 +57,25 @@ pub fn apply_popup_dwm_styling() -> bool {
         }
     }
     false
+}
+
+/// Cloaks or uncloaks the root Reticle popup/toast HWND via `DWMWA_CLOAK` so `ShowWindow` +
+/// initial OpenGL swapchain resize never flashes a white frame before dark obsidian pixels swap.
+pub fn set_popup_cloaked(cloaked: bool) {
+    let flag: i32 = i32::from(cloaked);
+    // SAFETY: Standard DWM cloak attribute on our own uniquely titled root viewport HWND.
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("Reticle"))
+            && !hwnd.is_invalid()
+        {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&raw const flag).cast(),
+                std::mem::size_of_val(&flag) as u32,
+            );
+        }
+    }
 }
 
 pub fn is_short_ocr(raw: &str) -> bool {
@@ -143,9 +172,11 @@ pub fn compute_popup_pos_in_monitor(
         } else if left_x >= mon_l + margin {
             (left_x, ry)
         } else {
+            // Very wide snip: keep beside the right edge at the snip's vertical level.
             (max_x, ry)
         }
     } else {
+        // Standalone system toast (no snip anchor): top-right/bottom-right primary corner.
         (mon_r - POPUP_WIDTH - 20.0, mon_b - height - 62.0)
     };
 
@@ -179,6 +210,45 @@ pub fn compute_popup_pos(ctx: &egui::Context, anchor: Option<ScreenRect>, height
     };
 
     compute_popup_pos_in_monitor(anchor, active_mon, ppp, height)
+}
+
+pub fn compute_toast_pos(
+    ctx: &egui::Context,
+    anchor: Option<ScreenRect>,
+    width: f32,
+    height: f32,
+) -> Pos2 {
+    let ppp = ctx.pixels_per_point().max(1.0);
+    // SAFETY: Read-only Win32 virtual screen geometry queries.
+    let virtual_bounds = unsafe {
+        ScreenRect {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    let primary_bounds = unsafe {
+        ScreenRect {
+            x: 0,
+            y: 0,
+            width: GetSystemMetrics(SM_CXSCREEN),
+            height: GetSystemMetrics(SM_CYSCREEN),
+        }
+    };
+    let monitors = monitor_rects();
+    let active_mon = match anchor {
+        Some(rect) => active_monitor_for(rect, &monitors, virtual_bounds),
+        None => primary_bounds,
+    };
+
+    let mon_l = active_mon.x as f32 / ppp;
+    let mon_t = active_mon.y as f32 / ppp;
+    let mon_r = active_mon.right() as f32 / ppp;
+    let mon_b = active_mon.bottom() as f32 / ppp;
+    let x = (mon_r - width - 20.0).max(mon_l + 12.0);
+    let y = (mon_b - height - 62.0).max(mon_t + 12.0);
+    Pos2::new(x, y)
 }
 
 pub fn open_path_in_shell(path: &Path) {
@@ -224,6 +294,7 @@ mod tests {
             width: 1646,
             height: 1029,
         };
+        // Matches user's screenshot: center-right snip (x=560..1350) leaving only ~296px on right
         let snip = ScreenRect {
             x: 560,
             y: 280,

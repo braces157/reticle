@@ -20,10 +20,26 @@ impl ByokAiProvider {
         Self { http, config }
     }
 
-    fn label(&self) -> String {
+    fn openai_base_url(&self) -> &str {
+        self.config
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OPENAI_BASE_URL)
+    }
+
+    pub fn label(&self) -> String {
         match self.config.provider {
             AiProviderKind::Gemini => format!("Gemini ({})", self.config.effective_model()),
-            AiProviderKind::OpenAi => format!("OpenAI ({})", self.config.effective_model()),
+            AiProviderKind::OpenAi => {
+                let vendor = if is_openrouter_base_url(self.openai_base_url()) {
+                    "OpenRouter"
+                } else {
+                    "OpenAI"
+                };
+                format!("{vendor} ({})", self.config.effective_model())
+            }
         }
     }
 
@@ -118,15 +134,9 @@ impl ByokAiProvider {
         prompt: &str,
         on_delta: Option<&DeltaCallback>,
     ) -> Result<String, String> {
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_OPENAI_BASE_URL)
-            .trim_end_matches('/');
-        let url = format!("{base}/chat/completions");
+        let base = self.openai_base_url();
+        let is_openrouter = is_openrouter_base_url(base);
+        let url = build_openai_completions_url(base);
         let streaming = on_delta.is_some();
         let body = build_openai_request_body(
             base,
@@ -137,11 +147,18 @@ impl ByokAiProvider {
             streaming,
         );
 
-        let response = self
+        let mut req = self
             .http
             .post(&url)
             .bearer_auth(self.config.api_key.trim())
-            .json(&body)
+            .json(&body);
+        if is_openrouter {
+            req = req
+                .header("HTTP-Referer", "https://github.com/braces157/reticle")
+                .header("X-Title", "Reticle");
+        }
+
+        let response = req
             .send()
             .await
             .map_err(|e| format!("network error: {e}"))?;
@@ -153,7 +170,8 @@ impl ByokAiProvider {
                 .await
                 .unwrap_or_else(|_| format!("HTTP {status}"));
             let detail = extract_api_error(&text).unwrap_or_else(|| format!("HTTP {status}"));
-            return Err(format!("OpenAI API error ({status}): {detail}"));
+            let vendor = if is_openrouter { "OpenRouter" } else { "OpenAI" };
+            return Err(format!("{vendor} API error ({status}): {detail}"));
         }
 
         if let Some(cb) = on_delta {
@@ -173,7 +191,10 @@ impl ByokAiProvider {
         on_delta: Option<DeltaCallback>,
     ) -> Result<SnipOutput, SnipError> {
         let image_b64 = base64::engine::general_purpose::STANDARD.encode(&input.image_bytes);
-        let prompt = Self::build_prompt(input.action, &input.target_language);
+        let prompt = input
+            .custom_prompt
+            .clone()
+            .unwrap_or_else(|| Self::build_prompt(input.action, &input.target_language));
 
         let precomputed_ocr = input
             .precomputed_ocr
@@ -343,6 +364,15 @@ pub fn extract_api_error(raw: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn build_openai_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
+}
+
 fn is_openrouter_base_url(base_url: &str) -> bool {
     let lowered = base_url.trim().to_ascii_lowercase();
     let after_scheme = lowered
@@ -499,6 +529,14 @@ mod tests {
 
         assert!(!is_openrouter_base_url("https://example.com/openrouter.ai/v1"));
         assert!(is_openrouter_base_url("https://api.openrouter.ai/v1"));
+        assert_eq!(
+            build_openai_completions_url("https://openrouter.ai/api/v1/"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            build_openai_completions_url("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
     }
 
     #[test]

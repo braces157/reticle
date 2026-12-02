@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod capture;
 mod clipboard;
 mod config;
@@ -11,6 +12,7 @@ mod pin;
 mod prefetch;
 mod providers;
 mod snip;
+mod ssh_tunnel;
 mod ui;
 
 use std::sync::mpsc;
@@ -87,6 +89,16 @@ fn main() {
     };
     log::info!("Loaded config: {app_config:?} (path={})", cfg_path.display());
 
+    let mut startup_warning = startup_warning;
+    if startup_warning.is_none()
+        && let Err(err) = autostart::sync(app_config.auto_start)
+    {
+        log::warn!("Failed to sync Windows auto-start setting: {err}");
+        startup_warning = Some(format!(
+            "Could not sync Windows auto-start setting ({err})."
+        ));
+    }
+
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("snip-async")
@@ -103,21 +115,18 @@ fn main() {
             message: msg,
             is_warning: true,
         });
-    } else {
-        let _ = ui_tx.send(UiEvent::ShowToast {
-            title: "Reticle Ready".to_string(),
-            message: format!(
-                "Press {} to snip (Copy · Pin · Annotate · Save · OCR · Translate)",
-                app_config.hotkey
-            ),
-            is_warning: false,
+    } else if !autostart::is_autostart_launch() {
+        let _ = ui_tx.send(UiEvent::ShowReadyToast {
+            hotkey: app_config.hotkey.clone(),
+            override_print_screen: app_config.override_print_screen,
         });
     }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Reticle")
-            .with_inner_size([432.0, 160.0])
+            .with_icon(ui::brand::build_window_icon())
+            .with_inner_size([400.0, 160.0])
             .with_decorations(false)
             .with_transparent(false)
             .with_always_on_top()

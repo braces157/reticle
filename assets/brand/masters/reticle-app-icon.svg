@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Reticle app icon</title>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#060607"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="50.5" fill="none" stroke="#242429" stroke-width="3"/>
+  <g id="symbol" transform="translate(44.8, 44.8) scale(0.65)">
+    <path fill="#F5F5F7" d="M118 45 H42 A17 17 0 0 0 25 62 V214 A17 17 0 0 0 42 231 H194 A17 17 0 0 0 211 214 V138 H175 A57 57 0 1 1 118 81 V45 Z"/>
+    <path fill="#FF4D2E" d="M138 25 H214 A17 17 0 0 1 231 42 V118 H195 A57 57 0 0 0 138 61 V25 Z"/>
+  </g>
+</svg>

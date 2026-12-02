@@ -1,0 +1,7 @@
+<svg fill="#ff4d2e" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title"><title>Reticle symbol</title>
+  <title id="title">Reticle symbol (full colour, light background)</title>
+  <g id="symbol">
+    <path fill="#ff4d2e" d="M118 44 H42 A18 18 0 0 0 24 62 V214 A18 18 0 0 0 42 232 H194 A18 18 0 0 0 212 214 V138 H174 A56 56 0 1 1 118 82 V44 Z"/>
+    <path fill="#ff4d2e" d="M138 24 H214 A18 18 0 0 1 232 42 V118 H194 A56 56 0 0 0 138 62 V24 Z"/>
+  </g>
+</svg>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>Reticle symbol</title><g transform="translate(-12.42 -12.42) scale(1.097)">
+  <title id="title">Reticle symbol (small-size 16–32 px optical cut, dark background)</title>
+  <g id="symbol">
+    <path fill="#F5F5F7" d="M115 42 H36 A20 20 0 0 0 16 62 V220 A20 20 0 0 0 36 240 H194 A20 20 0 0 0 214 220 V141 H167 A52 52 0 1 1 115 89 V42 Z"/>
+    <path fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z"/>
+  </g>
+</g></svg>
