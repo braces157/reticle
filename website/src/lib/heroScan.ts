@@ -1,22 +1,20 @@
-import { sound } from '../motion/audio';
-import {
-  observeVisibility,
-  prefersReducedMotion,
-  Spring,
-  SPRING_SNAPPY,
-} from '../motion/spring';
-import { copyText } from './chrome';
+import { copyText, prefersReducedMotion } from './utils';
 
 /**
- * Spring-driven dual-layer optical X-Ray headline ("anything.").
- * Uses frame-rate-independent dt + IntersectionObserver pause when scrolled offscreen.
+ * Frame-rate-independent spring-driven optical X-Ray headline ("unselectable.").
+ * Sweeps smoothly at 120 FPS, scrubs directly with pointer hover, and pauses off-screen.
  */
 export function initHeroScan(): void {
   const marquee = document.getElementById('hero-ocr-word');
   const statusEl = document.getElementById('hero-word-status');
   if (!marquee) return;
 
-  const scanSpring = new Spring(68, SPRING_SNAPPY);
+  let value = 64;
+  let target = 64;
+  let velocity = 0;
+  const stiffness = 260;
+  const damping = 26;
+
   const reduced = prefersReducedMotion();
   let hovering = false;
   let visible = true;
@@ -25,7 +23,7 @@ export function initHeroScan(): void {
   let lastTime = 0;
 
   const render = () => {
-    marquee.style.setProperty('--scan-x', `${scanSpring.value.toFixed(2)}%`);
+    marquee.style.setProperty('--scan-x', `${value.toFixed(2)}%`);
   };
 
   const tick = (now: number) => {
@@ -34,18 +32,27 @@ export function initHeroScan(): void {
       lastTime = 0;
       return;
     }
-    const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 1 / 60;
+    const dt = lastTime ? Math.min(Math.max((now - lastTime) / 1000, 1 / 240), 1 / 24) : 1 / 60;
     lastTime = now;
 
     if (!hovering && !reduced) {
-      phase += dt * 1.15;
-      scanSpring.target = 52 + Math.sin(phase) * 42;
+      phase += dt * 1.1;
+      target = 52 + Math.sin(phase) * 40;
     }
 
-    const moving = scanSpring.step(dt);
+    const force = (target - value) * stiffness;
+    const damp = -velocity * damping;
+    velocity += (force + damp) * dt;
+    value += velocity * dt;
+
+    const settled = Math.abs(target - value) < 0.05 && Math.abs(velocity) < 0.05;
+    if (settled) {
+      value = target;
+      velocity = 0;
+    }
     render();
 
-    if ((!hovering && !reduced) || moving) {
+    if ((!hovering && !reduced) || !settled) {
       rafId = requestAnimationFrame(tick);
     } else {
       rafId = 0;
@@ -60,10 +67,14 @@ export function initHeroScan(): void {
     }
   };
 
-  observeVisibility(marquee, (isVisible) => {
-    visible = isVisible;
-    if (visible && !reduced) kick();
-  });
+  const io = new IntersectionObserver(
+    (entries) => {
+      visible = entries.some((e) => e.isIntersecting);
+      if (visible && !reduced) kick();
+    },
+    { threshold: 0.01 },
+  );
+  io.observe(marquee);
 
   marquee.addEventListener('pointerenter', () => {
     hovering = true;
@@ -72,9 +83,9 @@ export function initHeroScan(): void {
   marquee.addEventListener('pointermove', (e) => {
     const r = marquee.getBoundingClientRect();
     const pct = Math.max(4, Math.min(100, ((e.clientX - r.left) / Math.max(1, r.width)) * 100));
-    scanSpring.target = pct;
+    target = pct;
     if (reduced) {
-      scanSpring.snap(pct);
+      value = pct;
       render();
     } else {
       kick();
@@ -87,16 +98,13 @@ export function initHeroScan(): void {
   });
 
   marquee.addEventListener('click', () => {
-    scanSpring.target = 100;
+    target = 100;
     kick();
-    copyText('anything.', 'Copied "anything." to clipboard');
-    sound.play('scan');
+    void copyText('unselectable.', 'Copied "unselectable." to clipboard');
     if (statusEl) {
       statusEl.textContent = 'Copied ✓';
-      statusEl.classList.add('text-emerald');
       window.setTimeout(() => {
-        statusEl.textContent = 'Copy · Pin · Annotate';
-        statusEl.classList.remove('text-emerald');
+        statusEl.textContent = 'Copy selection';
       }, 1500);
     }
   });
