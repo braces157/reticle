@@ -1,16 +1,22 @@
-use crate::capture::{monitor_rects, CroppedImage, ScreenRect, VirtualScreenCapture};
+use crate::capture::{
+    monitor_rects, visible_windows, CroppedImage, ScreenRect, VirtualScreenCapture, WindowCandidate,
+};
 use crate::snip::annotate::{
     paint_op, phys_pt_to_logical, rgba_to_c32, AnnotationDoc, AnnotationOp, AnnotationTool,
     DraftAnnotation, StrokeSize, PALETTE,
 };
 use crate::snip::raster::composite_annotations;
 use crate::snip::state::{
-    active_monitor_for, apply_drag, compute_toolbar_pos, hit_test_handle, logical_to_phys,
-    phys_rect_to_logical, DragMode, OverlayStage, ResizeHandle, ScreenPt, SnipCommand, SnipMode,
+    active_monitor_for, apply_drag, compute_actions_bar_pos, compute_draw_bar_pos,
+    compute_mode_bar_pos, hit_test_handle, logical_to_phys, monitor_under_point,
+    phys_rect_to_logical, window_under_point, CaptureShape, DragMode, OverlayStage, ResizeHandle,
+    ScreenPt, SnipCommand, SnipMode,
 };
 use crate::snip::toolbar::{
-    dim_color, paint_dimension_pill, paint_dimmed_surround, paint_idle_hint, render_snip_toolbar,
-    ToolbarEvent, ToolbarViewState, SEL_ACCENT,
+    dim_color, paint_dimmed_surround, paint_selection_size_tag, paint_window_spotlight_frame,
+    paint_window_spotlight_tag, render_actions_bar, render_capture_mode_bar,
+    render_color_size_popover, render_draw_tools_bar, DrawBarEvent, DrawBarViewState, ModeBarEvent,
+    SEL_ACCENT,
 };
 use egui::{
     Area, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers,
@@ -18,23 +24,22 @@ use egui::{
     ViewportBuilder, ViewportCommand, ViewportId,
 };
 use windows::core::w;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongPtrW, GetWindowRect, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOSENDCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOSENDCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const OVERLAY_VIEWPORT_TITLE: &str = "SnipToolOverlayViewport";
 
-const HANDLE_SIZE: f32 = 7.0;
-const HANDLE_HIT_RADIUS: f32 = 9.0;
+const HANDLE_HIT_RADIUS: f32 = 11.0;
 
 pub fn overlay_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("snip-tool-overlay-viewport")
@@ -45,6 +50,10 @@ pub enum SnipOverlayResult {
         cropped: CroppedImage,
         command: SnipCommand,
         doc_revision: u64,
+    },
+    DelayedRecapture {
+        delay_secs: u8,
+        mode: SnipMode,
     },
     Cancelled,
 }
@@ -58,19 +67,31 @@ struct PendingText {
 pub struct SnipOverlaySession {
     capture: VirtualScreenCapture,
     monitors: Vec<ScreenRect>,
+    windows: Vec<WindowCandidate>,
     texture: TextureHandle,
     stage: OverlayStage,
+    capture_shape: CaptureShape,
     mode: SnipMode,
     revealed: bool,
     cloak_frames: u8,
     stable_frames: u8,
     reposition_attempts: u8,
     window_phys_rect: ScreenRect,
-    toolbar_id: Id,
+    active_idle_monitor: ScreenRect,
+    mode_bar_id: Id,
+    actions_bar_id: Id,
+    draw_bar_id: Id,
+    color_popover_id: Id,
     text_area_id: Id,
     text_edit_id: Id,
-    last_toolbar_size: Vec2,
-    toolbar_rect: Option<Rect>,
+    last_mode_bar_size: Vec2,
+    last_actions_bar_size: Vec2,
+    last_draw_bar_size: Vec2,
+    last_color_popover_size: Vec2,
+    mode_bar_rect: Option<Rect>,
+    actions_bar_rect: Option<Rect>,
+    draw_bar_rect: Option<Rect>,
+    color_popover_rect: Option<Rect>,
     text_box_rect: Option<Rect>,
 
     doc: AnnotationDoc,
@@ -78,6 +99,7 @@ pub struct SnipOverlaySession {
     active_tool: Option<AnnotationTool>,
     active_color: [u8; 4],
     stroke_size: StrokeSize,
+    color_popover_open: bool,
     in_progress: Option<DraftAnnotation>,
     pending_text: Option<PendingText>,
 }
@@ -92,29 +114,44 @@ impl SnipOverlaySession {
         let texture = ctx.load_texture("snip-frozen-desktop", color_image, TextureOptions::NEAREST);
         let monitors = monitor_rects();
         let initial_bounds = capture.bounds();
+        let windows = visible_windows(initial_bounds);
+        let active_idle_monitor = initial_cursor_monitor(&monitors, initial_bounds);
 
         Self {
             capture,
             monitors,
+            windows,
             texture,
             stage: OverlayStage::Idle,
+            capture_shape: CaptureShape::Area,
             mode,
             revealed: false,
             cloak_frames: 0,
             stable_frames: 0,
             reposition_attempts: 0,
             window_phys_rect: initial_bounds,
-            toolbar_id: Id::unique("snip-floating-toolbar"),
+            active_idle_monitor,
+            mode_bar_id: Id::unique("snip-capture-mode-bar"),
+            actions_bar_id: Id::unique("snip-actions-bar"),
+            draw_bar_id: Id::unique("snip-draw-tools-bar"),
+            color_popover_id: Id::unique("snip-color-size-popover"),
             text_area_id: Id::unique("snip-inline-text-area"),
             text_edit_id: Id::unique("snip-inline-text-edit"),
-            last_toolbar_size: Vec2::new(560.0, 38.0),
-            toolbar_rect: None,
+            last_mode_bar_size: Vec2::new(260.0, 48.0),
+            last_actions_bar_size: Vec2::new(436.0, 48.0),
+            last_draw_bar_size: Vec2::new(386.0, 48.0),
+            last_color_popover_size: Vec2::new(256.0, 40.0),
+            mode_bar_rect: None,
+            actions_bar_rect: None,
+            draw_bar_rect: None,
+            color_popover_rect: None,
             text_box_rect: None,
             doc: AnnotationDoc::default(),
             doc_revision: 0,
             active_tool: None,
             active_color: PALETTE[0],
             stroke_size: StrokeSize::Medium,
+            color_popover_open: false,
             in_progress: None,
             pending_text: None,
         }
@@ -289,6 +326,7 @@ impl SnipOverlaySession {
         }
 
         let mut triggered_cmd: Option<SnipCommand> = None;
+        let mut delay_recapture: Option<u8> = None;
         let capture_bounds = self.capture.bounds();
         // Always map canvas pixels and texture UVs against the HWND's ACTUAL physical rect so
         // Monitor 2 can never bleed onto Monitor 1 even during mixed-DPI transitions.
@@ -306,10 +344,23 @@ impl SnipOverlaySession {
 
                 let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                 let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).or(hover_pos);
-                let over_ui = pointer_pos.is_some_and(|p| {
-                    self.toolbar_rect.is_some_and(|r| r.expand(3.0).contains(p))
-                        || self.text_box_rect.is_some_and(|r| r.expand(3.0).contains(p))
-                });
+                let over_mode_bar =
+                    pointer_pos.is_some_and(|p| self.mode_bar_rect.is_some_and(|r| r.expand(3.0).contains(p)));
+                let over_ui = over_mode_bar
+                    || pointer_pos.is_some_and(|p| {
+                        self.actions_bar_rect.is_some_and(|r| r.expand(3.0).contains(p))
+                            || self.draw_bar_rect.is_some_and(|r| r.expand(3.0).contains(p))
+                            || self.color_popover_rect.is_some_and(|r| r.expand(3.0).contains(p))
+                            || self.text_box_rect.is_some_and(|r| r.expand(3.0).contains(p))
+                    });
+
+                if matches!(self.stage, OverlayStage::Idle)
+                    && !over_mode_bar
+                    && let Some(pos) = hover_pos
+                {
+                    let pt = logical_to_phys(pos, canvas, bounds);
+                    self.active_idle_monitor = monitor_under_point(pt, &self.monitors, bounds).1;
+                }
 
                 if !over_ui
                     && let Some(cmd) =
@@ -319,6 +370,7 @@ impl SnipOverlaySession {
                 }
 
                 if let Some(sel_phys) = self.stage.selection_rect() {
+                    self.mode_bar_rect = None;
                     let sel_logical = phys_rect_to_logical(sel_phys, canvas, bounds);
 
                     // Paint committed + in-progress annotations clipped to the selection crop
@@ -332,52 +384,182 @@ impl SnipOverlaySession {
 
                     paint_dimmed_surround(&painter, canvas, sel_logical);
 
+                    let touches_edge = sel_phys.x <= bounds.x
+                        || sel_phys.y <= bounds.y
+                        || sel_phys.right() >= bounds.right()
+                        || sel_phys.bottom() >= bounds.bottom();
                     painter.rect_stroke(
                         sel_logical,
                         0.0,
-                        Stroke::new(1.5, SEL_ACCENT),
-                        StrokeKind::Outside,
+                        Stroke::new(if touches_edge { 2.0 } else { 1.5 }, SEL_ACCENT),
+                        if touches_edge {
+                            StrokeKind::Inside
+                        } else {
+                            StrokeKind::Middle
+                        },
                     );
 
                     if self.stage.is_adjusting() {
-                        for handle in ResizeHandle::ALL {
-                            let center = handle.anchor_pos(sel_logical);
-                            painter.circle_filled(center, HANDLE_SIZE * 0.52, Color32::WHITE);
-                            painter.circle_stroke(
-                                center,
-                                HANDLE_SIZE * 0.52,
-                                Stroke::new(1.25, SEL_ACCENT),
-                            );
-                        }
+                        let active_handle = match self.stage {
+                            OverlayStage::Adjusting {
+                                drag: Some(DragMode::Resize { handle, .. }),
+                                ..
+                            } => Some(handle),
+                            _ => hover_pos
+                                .filter(|_| !over_ui && self.in_progress.is_none())
+                                .and_then(|p| hit_test_handle(p, sel_logical, HANDLE_HIT_RADIUS)),
+                        };
+                        paint_resize_handles(&painter, sel_logical, active_handle);
                     }
 
-                    paint_dimension_pill(&painter, sel_logical, sel_phys, canvas);
+                    paint_selection_size_tag(
+                        &painter,
+                        sel_logical,
+                        sel_phys,
+                        canvas,
+                        self.actions_bar_rect,
+                    );
 
                     // Render inline text editor if active
                     self.render_inline_text_editor(&ctx, canvas, bounds);
                 } else {
                     self.text_box_rect = None;
-                    painter.rect_filled(canvas, 0.0, dim_color());
-                    if let Some(pos) = hover_pos {
-                        let guide =
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(226, 232, 240, 110));
-                        painter.line_segment(
-                            [Pos2::new(canvas.left(), pos.y), Pos2::new(canvas.right(), pos.y)],
-                            guide,
-                        );
-                        painter.line_segment(
-                            [Pos2::new(pos.x, canvas.top()), Pos2::new(pos.x, canvas.bottom())],
-                            guide,
-                        );
+                    match self.capture_shape {
+                        CaptureShape::Area => {
+                            painter.rect_filled(canvas, 0.0, dim_color());
+                            if !over_mode_bar && let Some(pos) = hover_pos {
+                                let guide = Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(226, 232, 240, 110),
+                                );
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(canvas.left(), pos.y),
+                                        Pos2::new(canvas.right(), pos.y),
+                                    ],
+                                    guide,
+                                );
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(pos.x, canvas.top()),
+                                        Pos2::new(pos.x, canvas.bottom()),
+                                    ],
+                                    guide,
+                                );
+                            }
+                        }
+                        CaptureShape::Window => {
+                            let preview = if !over_mode_bar
+                                && let Some(pos) = hover_pos
+                            {
+                                let pt = logical_to_phys(pos, canvas, bounds);
+                                if let Some(win) = window_under_point(pt, &self.windows) {
+                                    Some((win.rect, win.title.clone()))
+                                } else {
+                                    let (idx, mon) =
+                                        monitor_under_point(pt, &self.monitors, bounds);
+                                    let label = if self.monitors.len() > 1 {
+                                        format!("Display {idx}")
+                                    } else {
+                                        "Desktop".to_string()
+                                    };
+                                    Some((mon, label))
+                                }
+                            } else {
+                                None
+                            };
+
+                            if let Some((target_phys, label)) = preview {
+                                let target_log =
+                                    phys_rect_to_logical(target_phys, canvas, bounds);
+                                paint_dimmed_surround(&painter, canvas, target_log);
+                                paint_window_spotlight_frame(&painter, target_log);
+                                paint_window_spotlight_tag(
+                                    &painter,
+                                    target_log,
+                                    target_phys,
+                                    canvas,
+                                    &label,
+                                );
+                            } else {
+                                painter.rect_filled(canvas, 0.0, dim_color());
+                            }
+                        }
+                        CaptureShape::FullScreen => {
+                            let (idx, target_mon) = if !over_mode_bar
+                                && let Some(pos) = hover_pos
+                            {
+                                let pt = logical_to_phys(pos, canvas, bounds);
+                                monitor_under_point(pt, &self.monitors, bounds)
+                            } else {
+                                let center = ScreenPt {
+                                    x: self.active_idle_monitor.x
+                                        + self.active_idle_monitor.width / 2,
+                                    y: self.active_idle_monitor.y
+                                        + self.active_idle_monitor.height / 2,
+                                };
+                                monitor_under_point(center, &self.monitors, bounds)
+                            };
+                            let mon_log = phys_rect_to_logical(target_mon, canvas, bounds);
+                            paint_dimmed_surround(&painter, canvas, mon_log);
+                            paint_window_spotlight_frame(&painter, mon_log);
+                            let label = if self.monitors.len() > 1 {
+                                format!("Display {idx}")
+                            } else {
+                                "Full Screen".to_string()
+                            };
+                            paint_window_spotlight_tag(
+                                &painter,
+                                mon_log,
+                                target_mon,
+                                canvas,
+                                &label,
+                            );
+                        }
                     }
-                    let cursor_phys = hover_pos.map(|p| {
-                        let pt = logical_to_phys(p, canvas, bounds);
-                        (pt.x, pt.y)
-                    });
-                    paint_idle_hint(&painter, canvas, &self.monitors, bounds, cursor_phys, self.mode);
+
+                    // Top-center Windows 11-style capture mode bar (icon-only, 48px tall)
+                    let mon_log = phys_rect_to_logical(self.active_idle_monitor, canvas, bounds);
+                    let bar_pos = compute_mode_bar_pos(mon_log, self.last_mode_bar_size);
+                    let area_resp = Area::new(self.mode_bar_id)
+                        .order(Order::Foreground)
+                        .fixed_pos(bar_pos)
+                        .show(&ctx, |ui| {
+                            render_capture_mode_bar(
+                                ui,
+                                self.capture_shape,
+                                self.monitors.len().max(1),
+                            )
+                        });
+                    let bar_rect = area_resp.response.rect;
+                    self.mode_bar_rect = Some(bar_rect);
+                    if (bar_rect.size() - self.last_mode_bar_size).length_sq() > 1.0 {
+                        self.last_mode_bar_size = bar_rect.size();
+                        ctx.request_repaint();
+                    }
+                    if let Some(ev) = area_resp.inner {
+                        match ev {
+                            ModeBarEvent::SelectShape(shape) => {
+                                if let Some(cmd) = self.activate_capture_shape(shape, bounds) {
+                                    triggered_cmd = Some(cmd);
+                                }
+                            }
+                            ModeBarEvent::CaptureAllDisplays => {
+                                if let Some(cmd) = self.lock_selection(bounds, bounds) {
+                                    triggered_cmd = Some(cmd);
+                                }
+                            }
+                            ModeBarEvent::DelayRecapture => {
+                                delay_recapture = Some(3);
+                            }
+                            ModeBarEvent::Cancel => {
+                                triggered_cmd = Some(SnipCommand::Cancel);
+                            }
+                        }
+                    }
                 }
 
-                // Floating Snipaste toolbar when Adjusting & not actively dragging a handle or drawing
+                // Dual floating v2 toolbars when Adjusting & not actively dragging or drawing
                 if let OverlayStage::Adjusting {
                     rect: sel_phys,
                     drag: None,
@@ -387,70 +569,174 @@ impl SnipOverlaySession {
                     let sel_logical = phys_rect_to_logical(sel_phys, canvas, bounds);
                     let active_mon = active_monitor_for(sel_phys, &self.monitors, bounds);
                     let mon_logical = phys_rect_to_logical(active_mon, canvas, bounds);
-                    let pos = compute_toolbar_pos(sel_logical, self.last_toolbar_size, mon_logical);
 
-                    let tb_state = ToolbarViewState {
-                        active_tool: self.active_tool,
-                        active_color: self.active_color,
-                        stroke_size: self.stroke_size,
-                        can_undo: self.doc.can_undo(),
-                        can_redo: self.doc.can_redo(),
-                    };
-                    let area_resp = Area::new(self.toolbar_id)
+                    // 1) Top-right Actions Bar (8px above selection, right-aligned)
+                    let act_pos =
+                        compute_actions_bar_pos(sel_logical, self.last_actions_bar_size, mon_logical);
+                    let act_resp = Area::new(self.actions_bar_id)
                         .order(Order::Foreground)
-                        .fixed_pos(pos)
-                        .show(&ctx, |ui| render_snip_toolbar(ui, &tb_state));
-
-                    let bar_rect = area_resp.response.rect;
-                    self.toolbar_rect = Some(bar_rect);
-                    if (bar_rect.size() - self.last_toolbar_size).length_sq() > 1.0 {
-                        self.last_toolbar_size = bar_rect.size();
+                        .fixed_pos(act_pos)
+                        .show(&ctx, render_actions_bar);
+                    let act_rect = act_resp.response.rect;
+                    self.actions_bar_rect = Some(act_rect);
+                    if (act_rect.size() - self.last_actions_bar_size).length_sq() > 1.0 {
+                        self.last_actions_bar_size = act_rect.size();
                         ctx.request_repaint();
                     }
-                    if let Some(ev) = area_resp.inner
-                        && let Some(cmd) = self.apply_toolbar_event(ev)
-                    {
+                    if let Some(cmd) = act_resp.inner {
                         triggered_cmd = Some(cmd);
                     }
+
+                    // 2) Bottom-center Drawing Tools Bar (12px below selection, centered)
+                    let actions_below = act_rect.top() >= sel_logical.bottom();
+                    let draw_pos = compute_draw_bar_pos(
+                        sel_logical,
+                        self.last_draw_bar_size,
+                        mon_logical,
+                        actions_below,
+                    );
+                    let draw_state = DrawBarViewState {
+                        active_tool: self.active_tool,
+                        active_color: self.active_color,
+                        can_undo: self.doc.can_undo(),
+                        can_redo: self.doc.can_redo(),
+                        color_popover_open: self.color_popover_open,
+                    };
+                    let draw_resp = Area::new(self.draw_bar_id)
+                        .order(Order::Foreground)
+                        .fixed_pos(draw_pos)
+                        .show(&ctx, |ui| render_draw_tools_bar(ui, &draw_state));
+                    let draw_rect = draw_resp.response.rect;
+                    self.draw_bar_rect = Some(draw_rect);
+                    if (draw_rect.size() - self.last_draw_bar_size).length_sq() > 1.0 {
+                        self.last_draw_bar_size = draw_rect.size();
+                        ctx.request_repaint();
+                    }
+                    let (draw_ev, swatch_rect) = draw_resp.inner;
+                    if let Some(ev) = draw_ev {
+                        self.apply_draw_bar_event(ev);
+                    }
+
+                    // 3) Optional compact color & stroke-size popover anchored to the color dot
+                    if self.color_popover_open {
+                        let anchor_x = swatch_rect
+                            .map(|r| r.center().x)
+                            .unwrap_or_else(|| draw_rect.center().x);
+                        let pop_w = self.last_color_popover_size.x;
+                        let pop_h = self.last_color_popover_size.y;
+                        let pop_x = (anchor_x - pop_w * 0.5).clamp(
+                            mon_logical.left() + 8.0,
+                            (mon_logical.right() - pop_w - 8.0).max(mon_logical.left() + 8.0),
+                        );
+                        let pop_y = if draw_rect.bottom() + 8.0 + pop_h <= mon_logical.bottom() - 8.0
+                        {
+                            draw_rect.bottom() + 8.0
+                        } else {
+                            (draw_rect.top() - 8.0 - pop_h).max(mon_logical.top() + 8.0)
+                        };
+                        let pop_resp = Area::new(self.color_popover_id)
+                            .order(Order::Tooltip)
+                            .fixed_pos(Pos2::new(pop_x, pop_y))
+                            .show(&ctx, |ui| {
+                                render_color_size_popover(ui, self.active_color, self.stroke_size)
+                            });
+                        self.color_popover_rect = Some(pop_resp.response.rect);
+                        if (pop_resp.response.rect.size() - self.last_color_popover_size)
+                            .length_sq()
+                            > 1.0
+                        {
+                            self.last_color_popover_size = pop_resp.response.rect.size();
+                            ctx.request_repaint();
+                        }
+                        if let Some(ev) = pop_resp.inner {
+                            self.apply_draw_bar_event(ev);
+                        }
+                    } else {
+                        self.color_popover_rect = None;
+                    }
                 } else {
-                    self.toolbar_rect = None;
+                    self.actions_bar_rect = None;
+                    self.draw_bar_rect = None;
+                    self.color_popover_rect = None;
                 }
             });
+
+        if let Some(secs) = delay_recapture {
+            return Some(SnipOverlayResult::DelayedRecapture {
+                delay_secs: secs,
+                mode: self.mode,
+            });
+        }
 
         triggered_cmd.map(|cmd| self.finalize_command(cmd))
     }
 
-    fn apply_toolbar_event(&mut self, event: ToolbarEvent) -> Option<SnipCommand> {
+    fn lock_selection(&mut self, rect: ScreenRect, bounds: ScreenRect) -> Option<SnipCommand> {
+        let clamped = rect.clamp_to(bounds);
+        if !clamped.is_valid_snip() {
+            return None;
+        }
+        self.doc = AnnotationDoc::default();
+        self.doc_revision = self.doc_revision.wrapping_add(1);
+        self.active_tool = None;
+        self.color_popover_open = false;
+        self.in_progress = None;
+        self.pending_text = None;
+        self.text_box_rect = None;
+        self.stage = OverlayStage::Adjusting {
+            rect: clamped,
+            drag: None,
+        };
+        match self.mode {
+            SnipMode::QuickCopy => Some(SnipCommand::CopyImage),
+            SnipMode::QuickTranslate => Some(SnipCommand::Translate),
+            SnipMode::Interactive => None,
+        }
+    }
+
+    fn activate_capture_shape(
+        &mut self,
+        shape: CaptureShape,
+        bounds: ScreenRect,
+    ) -> Option<SnipCommand> {
+        self.capture_shape = shape;
+        if shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {
+            let mon = self.monitors.first().copied().unwrap_or(bounds);
+            return self.lock_selection(mon, bounds);
+        }
+        None
+    }
+
+    fn apply_draw_bar_event(&mut self, event: DrawBarEvent) {
         match event {
-            ToolbarEvent::ToggleTool(tool) => {
+            DrawBarEvent::ToggleTool(tool) => {
                 self.commit_pending_text();
+                self.color_popover_open = false;
                 self.active_tool = if self.active_tool == Some(tool) {
                     None
                 } else {
                     Some(tool)
                 };
-                None
             }
-            ToolbarEvent::SelectColor(col) => {
+            DrawBarEvent::ToggleColorPopover => {
+                self.color_popover_open = !self.color_popover_open;
+            }
+            DrawBarEvent::SelectColor(col) => {
                 self.active_color = col;
-                None
+                self.color_popover_open = false;
             }
-            ToolbarEvent::SelectSize(size) => {
+            DrawBarEvent::SelectSize(size) => {
                 self.stroke_size = size;
-                None
             }
-            ToolbarEvent::Undo => {
+            DrawBarEvent::Undo => {
                 self.commit_pending_text();
                 self.doc.undo();
                 self.doc_revision = self.doc_revision.wrapping_add(1);
-                None
             }
-            ToolbarEvent::Redo => {
+            DrawBarEvent::Redo => {
                 self.doc.redo();
                 self.doc_revision = self.doc_revision.wrapping_add(1);
-                None
             }
-            ToolbarEvent::Command(cmd) => Some(cmd),
         }
     }
 
@@ -536,6 +822,29 @@ impl SnipOverlaySession {
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             return Some(SnipCommand::Cancel);
+        }
+
+        if matches!(self.stage, OverlayStage::Idle) {
+            let (a, w, f, enter) = ctx.input(|i| {
+                let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+                (
+                    plain && i.key_pressed(Key::A),
+                    plain && i.key_pressed(Key::W),
+                    plain && i.key_pressed(Key::F),
+                    i.key_pressed(Key::Enter),
+                )
+            });
+            let bounds = self.window_phys_rect;
+            if a {
+                self.capture_shape = CaptureShape::Area;
+            } else if w {
+                self.capture_shape = CaptureShape::Window;
+            } else if f {
+                return self.activate_capture_shape(CaptureShape::FullScreen, bounds);
+            } else if enter && self.capture_shape == CaptureShape::FullScreen {
+                return self.lock_selection(self.active_idle_monitor, bounds);
+            }
+            return None;
         }
 
         let OverlayStage::Adjusting { mut rect, drag } = self.stage else {
@@ -661,7 +970,11 @@ impl SnipOverlaySession {
         let interact_pos = ctx.input(|i| i.pointer.interact_pos()).or(hover_pos);
 
         let cursor_icon = match self.stage {
-            OverlayStage::Idle | OverlayStage::Selecting { .. } => CursorIcon::Crosshair,
+            OverlayStage::Idle => match self.capture_shape {
+                CaptureShape::Area => CursorIcon::Crosshair,
+                CaptureShape::Window | CaptureShape::FullScreen => CursorIcon::PointingHand,
+            },
+            OverlayStage::Selecting { .. } => CursorIcon::Crosshair,
             OverlayStage::Adjusting { rect, drag } => {
                 if self.in_progress.is_some() {
                     CursorIcon::Crosshair
@@ -711,6 +1024,9 @@ impl SnipOverlaySession {
                 OverlayStage::Selecting { .. } | OverlayStage::Adjusting { .. } => {
                     self.doc = AnnotationDoc::default();
                     self.stage = OverlayStage::Idle;
+                    if self.capture_shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {
+                        self.capture_shape = CaptureShape::Area;
+                    }
                     None
                 }
             };
@@ -737,10 +1053,26 @@ impl SnipOverlaySession {
             OverlayStage::Idle => {
                 if primary_pressed && let Some(pos) = interact_pos {
                     let pt = logical_to_phys(pos, canvas, bounds);
-                    self.stage = OverlayStage::Selecting {
-                        anchor: pt,
-                        current: pt,
-                    };
+                    match self.capture_shape {
+                        CaptureShape::Area => {
+                            self.stage = OverlayStage::Selecting {
+                                anchor: pt,
+                                current: pt,
+                            };
+                        }
+                        CaptureShape::Window => {
+                            let target = window_under_point(pt, &self.windows)
+                                .map(|w| w.rect)
+                                .unwrap_or_else(|| {
+                                    monitor_under_point(pt, &self.monitors, bounds).1
+                                });
+                            return self.lock_selection(target, bounds);
+                        }
+                        CaptureShape::FullScreen => {
+                            let target = monitor_under_point(pt, &self.monitors, bounds).1;
+                            return self.lock_selection(target, bounds);
+                        }
+                    }
                 }
             }
             OverlayStage::Selecting {
@@ -755,8 +1087,10 @@ impl SnipOverlaySession {
                         .clamp_to(bounds);
                     if rect.is_valid_snip() {
                         self.stage = OverlayStage::Adjusting { rect, drag: None };
-                        if self.mode == SnipMode::QuickTranslate {
-                            return Some(SnipCommand::Translate);
+                        match self.mode {
+                            SnipMode::QuickCopy => return Some(SnipCommand::CopyImage),
+                            SnipMode::QuickTranslate => return Some(SnipCommand::Translate),
+                            SnipMode::Interactive => {}
                         }
                     } else {
                         self.stage = OverlayStage::Idle;
@@ -791,6 +1125,7 @@ impl SnipOverlaySession {
                         self.stage = OverlayStage::Adjusting { rect, drag: None };
                     }
                 } else if primary_pressed && let Some(pos) = interact_pos {
+                    self.color_popover_open = false;
                     self.commit_pending_text();
                     let pt: ScreenPt = logical_to_phys(pos, canvas, bounds);
                     if let Some(handle) = hit_test_handle(pos, sel_log, HANDLE_HIT_RADIUS) {
@@ -815,11 +1150,27 @@ impl SnipOverlaySession {
                             };
                         }
                     } else if self.active_tool.is_none() {
-                        self.doc = AnnotationDoc::default();
-                        self.stage = OverlayStage::Selecting {
-                            anchor: pt,
-                            current: pt,
-                        };
+                        match self.capture_shape {
+                            CaptureShape::Area => {
+                                self.doc = AnnotationDoc::default();
+                                self.stage = OverlayStage::Selecting {
+                                    anchor: pt,
+                                    current: pt,
+                                };
+                            }
+                            CaptureShape::Window => {
+                                let target = window_under_point(pt, &self.windows)
+                                    .map(|w| w.rect)
+                                    .unwrap_or_else(|| {
+                                        monitor_under_point(pt, &self.monitors, bounds).1
+                                    });
+                                return self.lock_selection(target, bounds);
+                            }
+                            CaptureShape::FullScreen => {
+                                let target = monitor_under_point(pt, &self.monitors, bounds).1;
+                                return self.lock_selection(target, bounds);
+                            }
+                        }
                     }
                 }
             }
@@ -986,6 +1337,94 @@ pub fn prepare_overlay_window_cloaked(bounds: ScreenRect) {
 pub fn hide_overlay_viewport(ctx: &egui::Context) {
     set_overlay_cloaked(true);
     ctx.send_viewport_cmd_to(overlay_viewport_id(), ViewportCommand::Visible(false));
+}
+
+fn initial_cursor_monitor(monitors: &[ScreenRect], fallback: ScreenRect) -> ScreenRect {
+    let mut pt = POINT::default();
+    // SAFETY: Standard read-only Win32 cursor position query.
+    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+        return monitor_under_point(ScreenPt { x: pt.x, y: pt.y }, monitors, fallback).1;
+    }
+    monitors.first().copied().unwrap_or(fallback)
+}
+
+pub(crate) fn paint_resize_handles(
+    painter: &egui::Painter,
+    sel_logical: Rect,
+    active_handle: Option<ResizeHandle>,
+) {
+    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 105);
+    let glow_col = Color32::from_rgba_unmultiplied(255, 77, 46, 68);
+    let show_h_edges = sel_logical.width() >= 48.0;
+    let show_v_edges = sel_logical.height() >= 48.0;
+
+    for handle in ResizeHandle::ALL {
+        let is_active = active_handle == Some(handle);
+        let center = handle.anchor_pos(sel_logical);
+
+        match handle {
+            // 4 corners: sleek concentric optical circles (zero jagged stroke-ring seam)
+            ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw => {
+                let outer_r = if is_active { 5.4 } else { 4.4 };
+                let inner_r = if is_active { 3.4 } else { 2.8 };
+                if is_active {
+                    painter.circle_filled(center, outer_r + 3.0, glow_col);
+                } else {
+                    painter.circle_filled(center + Vec2::new(0.0, 0.8), outer_r + 1.4, shadow_col);
+                }
+                painter.circle_filled(center, outer_r, SEL_ACCENT);
+                painter.circle_filled(center, inner_r, Color32::WHITE);
+            }
+            // Top & bottom midpoints: crisp horizontal pill grips
+            ResizeHandle::N | ResizeHandle::S => {
+                if !show_h_edges {
+                    continue;
+                }
+                let size = if is_active {
+                    Vec2::new(18.0, 5.6)
+                } else {
+                    Vec2::new(14.0, 4.6)
+                };
+                let pill = Rect::from_center_size(center, size);
+                let radius = CornerRadius::same(3);
+                if is_active {
+                    painter.rect_filled(pill.expand(2.5), CornerRadius::same(5), glow_col);
+                } else {
+                    painter.rect_filled(
+                        pill.translate(Vec2::new(0.0, 0.8)).expand(1.0),
+                        CornerRadius::same(4),
+                        shadow_col,
+                    );
+                }
+                painter.rect_filled(pill, radius, SEL_ACCENT);
+                painter.rect_filled(pill.shrink(1.25), CornerRadius::same(2), Color32::WHITE);
+            }
+            // Left & right midpoints: crisp vertical pill grips
+            ResizeHandle::E | ResizeHandle::W => {
+                if !show_v_edges {
+                    continue;
+                }
+                let size = if is_active {
+                    Vec2::new(5.6, 18.0)
+                } else {
+                    Vec2::new(4.6, 14.0)
+                };
+                let pill = Rect::from_center_size(center, size);
+                let radius = CornerRadius::same(3);
+                if is_active {
+                    painter.rect_filled(pill.expand(2.5), CornerRadius::same(5), glow_col);
+                } else {
+                    painter.rect_filled(
+                        pill.translate(Vec2::new(0.0, 0.8)).expand(1.0),
+                        CornerRadius::same(4),
+                        shadow_col,
+                    );
+                }
+                painter.rect_filled(pill, radius, SEL_ACCENT);
+                painter.rect_filled(pill.shrink(1.25), CornerRadius::same(2), Color32::WHITE);
+            }
+        }
+    }
 }
 
 fn handle_cursor(handle: ResizeHandle) -> CursorIcon {

@@ -1,4 +1,4 @@
-use crate::capture::{ScreenRect, MIN_SNIP_SIZE};
+use crate::capture::{ScreenRect, WindowCandidate, MIN_SNIP_SIZE};
 use egui::{Pos2, Rect, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,10 +7,23 @@ pub struct ScreenPt {
     pub y: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureShape {
+    /// Drag any custom rectangle (default).
+    #[default]
+    Area,
+    /// Hover any visible window to highlight it and click to capture its bounds.
+    Window,
+    /// Capture an entire display monitor (instant on single-monitor, click-to-pick on multi-monitor).
+    FullScreen,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnipMode {
     /// Unified Snipaste workflow: drag -> adjust handles -> floating toolbar.
     Interactive,
+    /// 1-step fast screenshot: drag & release (or click window/display) immediately copies image to clipboard.
+    QuickCopy,
     /// Optional 1-step shortcut: drag & release immediately triggers Translate.
     QuickTranslate,
 }
@@ -232,37 +245,98 @@ pub fn active_monitor_for(
         .unwrap_or(fallback)
 }
 
-/// Computes floating toolbar top-left in logical canvas coordinates:
-/// 1) Below selection right-aligned,
-/// 2) Flipped above selection if clipped at monitor bottom,
-/// 3) Docked inside bottom-right if selection fills the monitor vertically.
-///
-/// Always clamped inside `monitor_logical` with `margin` padding.
-pub fn compute_toolbar_pos(
+/// Finds the topmost visible window (in Z-order) containing `pt`.
+pub fn window_under_point(pt: ScreenPt, windows: &[WindowCandidate]) -> Option<&WindowCandidate> {
+    windows.iter().find(|w| w.rect.contains_point(pt.x, pt.y))
+}
+
+/// Finds the monitor (and its 1-based display index) containing `pt`, falling back to `fallback`.
+pub fn monitor_under_point(
+    pt: ScreenPt,
+    monitors: &[ScreenRect],
+    fallback: ScreenRect,
+) -> (usize, ScreenRect) {
+    if let Some((idx, &mon)) = monitors
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.contains_point(pt.x, pt.y))
+    {
+        (idx + 1, mon)
+    } else if let Some(&first) = monitors.first() {
+        (1, first)
+    } else {
+        (1, fallback)
+    }
+}
+
+/// Computes top-center position for the capture-mode switcher bar on `monitor_logical` (16px from top).
+pub fn compute_mode_bar_pos(monitor_logical: Rect, bar_size: Vec2) -> Pos2 {
+    let margin = 8.0;
+    let min_x = monitor_logical.left() + margin;
+    let max_x = (monitor_logical.right() - bar_size.x - margin).max(min_x);
+    let x = (monitor_logical.center().x - bar_size.x * 0.5).clamp(min_x, max_x);
+    let y = (monitor_logical.top() + 16.0)
+        .min((monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin));
+    Pos2::new(x, y)
+}
+
+/// Computes top-right Actions Bar position:
+/// 1) 8px above selection, right-aligned with `sel_logical.right()`,
+/// 2) Flips 8px below selection if clipped at monitor top,
+/// 3) Docks inside top-right if selection spans full monitor height.
+pub fn compute_actions_bar_pos(
     sel_logical: Rect,
-    toolbar_size: Vec2,
+    bar_size: Vec2,
     monitor_logical: Rect,
 ) -> Pos2 {
     let gap = 8.0;
-    let margin = 10.0;
+    let margin = 8.0;
 
+    let above_y = sel_logical.top() - gap - bar_size.y;
     let below_y = sel_logical.bottom() + gap;
-    let above_y = sel_logical.top() - gap - toolbar_size.y;
 
-    let y = if below_y + toolbar_size.y <= monitor_logical.bottom() - margin {
-        below_y
-    } else if above_y >= monitor_logical.top() + margin {
+    let y = if above_y >= monitor_logical.top() + margin {
         above_y
+    } else if below_y + bar_size.y <= monitor_logical.bottom() - margin {
+        below_y
     } else {
-        (sel_logical.bottom() - toolbar_size.y - gap)
-            .clamp(monitor_logical.top() + margin, (monitor_logical.bottom() - toolbar_size.y - margin).max(monitor_logical.top() + margin))
+        (sel_logical.top() + 12.0).clamp(
+            monitor_logical.top() + margin,
+            (monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin),
+        )
     };
 
-    let preferred_x = sel_logical.right() - toolbar_size.x;
     let min_x = monitor_logical.left() + margin;
-    let max_x = (monitor_logical.right() - toolbar_size.x - margin).max(min_x);
-    let x = preferred_x.clamp(min_x, max_x);
+    let max_x = (monitor_logical.right() - bar_size.x - margin).max(min_x);
+    let x = (sel_logical.right() - bar_size.x).clamp(min_x, max_x);
+    Pos2::new(x, y)
+}
 
+/// Computes bottom-center Drawing Tools Bar position:
+/// 1) Centered horizontally 12px below `sel_logical.bottom()`,
+/// 2) Docks inside bottom-center if clipped at monitor bottom (or flips above if actions bar took below).
+pub fn compute_draw_bar_pos(
+    sel_logical: Rect,
+    bar_size: Vec2,
+    monitor_logical: Rect,
+    actions_below: bool,
+) -> Pos2 {
+    let gap = 12.0;
+    let margin = 8.0;
+
+    let below_y = sel_logical.bottom() + gap;
+    let y = if !actions_below && below_y + bar_size.y <= monitor_logical.bottom() - margin {
+        below_y
+    } else {
+        (sel_logical.bottom() - bar_size.y - gap).clamp(
+            monitor_logical.top() + margin,
+            (monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin),
+        )
+    };
+
+    let min_x = monitor_logical.left() + margin;
+    let max_x = (monitor_logical.right() - bar_size.x - margin).max(min_x);
+    let x = (sel_logical.center().x - bar_size.x * 0.5).clamp(min_x, max_x);
     Pos2::new(x, y)
 }
 
@@ -353,26 +427,107 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_flips_above_when_near_bottom_and_docks_inside_for_fullscreen() {
+    fn actions_and_draw_bars_flip_or_dock_inside_for_edge_and_fullscreen_selections() {
         let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
-        let bar = Vec2::new(340.0, 38.0);
+        let act = Vec2::new(420.0, 48.0);
+        let draw = Vec2::new(380.0, 48.0);
 
-        // Normal middle selection -> sits below
+        // Normal middle selection -> actions above right-aligned, draw below centered
         let mid = Rect::from_min_size(Pos2::new(400.0, 300.0), Vec2::new(400.0, 200.0));
-        let pos_mid = compute_toolbar_pos(mid, bar, monitor);
-        assert_eq!(pos_mid.y, 508.0);
-        assert_eq!(pos_mid.x, 460.0);
+        let pos_act = compute_actions_bar_pos(mid, act, monitor);
+        assert_eq!(pos_act.y, 300.0 - 8.0 - 48.0);
+        assert_eq!(pos_act.x, 800.0 - 420.0);
+        let pos_draw = compute_draw_bar_pos(mid, draw, monitor, false);
+        assert_eq!(pos_draw.y, 500.0 + 12.0);
+        assert_eq!(pos_draw.x, 600.0 - 190.0);
 
-        // Bottom edge selection -> flips above
-        let bottom = Rect::from_min_size(Pos2::new(10.0, 900.0), Vec2::new(200.0, 175.0));
-        let pos_bot = compute_toolbar_pos(bottom, bar, monitor);
-        assert_eq!(pos_bot.y, 900.0 - 8.0 - 38.0);
-        assert_eq!(pos_bot.x, 10.0); // Clamped to monitor left margin
+        // Top edge selection -> actions flips below
+        let top = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(400.0, 200.0));
+        let pos_top_act = compute_actions_bar_pos(top, act, monitor);
+        assert_eq!(pos_top_act.y, 210.0 + 8.0);
 
-        // Fullscreen selection -> docks inside bottom-right
-        let full = monitor;
-        let pos_full = compute_toolbar_pos(full, bar, monitor);
-        assert!(pos_full.y >= 10.0 && pos_full.y + bar.y <= 1070.0);
-        assert!(pos_full.x >= 10.0 && pos_full.x + bar.x <= 1910.0);
+        // Fullscreen selection -> both dock cleanly inside monitor bounds
+        let pos_full_act = compute_actions_bar_pos(monitor, act, monitor);
+        let pos_full_draw = compute_draw_bar_pos(monitor, draw, monitor, false);
+        assert!(pos_full_act.y >= 8.0 && pos_full_act.y + act.y <= 1072.0);
+        assert!(pos_full_draw.y >= 8.0 && pos_full_draw.y + draw.y <= 1072.0);
+    }
+
+    #[test]
+    fn window_under_point_respects_z_order() {
+        let front = WindowCandidate {
+            rect: ScreenRect {
+                x: 100,
+                y: 100,
+                width: 400,
+                height: 300,
+            },
+            title: "Front".to_string(),
+        };
+        let back = WindowCandidate {
+            rect: ScreenRect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800,
+            },
+            title: "Back".to_string(),
+        };
+        let windows = [front.clone(), back.clone()];
+
+        assert_eq!(
+            window_under_point(ScreenPt { x: 200, y: 200 }, &windows).map(|w| w.title.as_str()),
+            Some("Front")
+        );
+        assert_eq!(
+            window_under_point(ScreenPt { x: 50, y: 50 }, &windows).map(|w| w.title.as_str()),
+            Some("Back")
+        );
+        assert!(window_under_point(ScreenPt { x: 1500, y: 900 }, &windows).is_none());
+    }
+
+    #[test]
+    fn monitor_under_point_picks_matching_display_and_mode_bar_centers() {
+        let mon1 = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mon2 = ScreenRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let fallback = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 4480,
+            height: 1440,
+        };
+        assert_eq!(
+            monitor_under_point(ScreenPt { x: 2200, y: 500 }, &[mon1, mon2], fallback),
+            (2, mon2)
+        );
+        assert_eq!(
+            monitor_under_point(ScreenPt { x: 400, y: 400 }, &[mon1, mon2], fallback),
+            (1, mon1)
+        );
+
+        let mon_log = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let bar = Vec2::new(380.0, 48.0);
+        let pos = compute_mode_bar_pos(mon_log, bar);
+        assert_eq!(pos.x, (1920.0 - 380.0) * 0.5);
+        assert_eq!(pos.y, 16.0);
+
+        let sel = Rect::from_min_size(Pos2::new(200.0, 160.0), Vec2::new(600.0, 220.0));
+        let act_pos = compute_actions_bar_pos(sel, Vec2::new(420.0, 48.0), mon_log);
+        assert_eq!(act_pos.x, 800.0 - 420.0);
+        assert_eq!(act_pos.y, 160.0 - 8.0 - 48.0);
+
+        let draw_pos = compute_draw_bar_pos(sel, Vec2::new(360.0, 48.0), mon_log, false);
+        assert_eq!(draw_pos.x, sel.center().x - 180.0);
+        assert_eq!(draw_pos.y, sel.bottom() + 12.0);
     }
 }

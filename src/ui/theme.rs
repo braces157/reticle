@@ -5,48 +5,60 @@ use egui::{
 use std::path::Path;
 use std::sync::Arc;
 
-// Precision toolmaker obsidian palette (achromatic tonal steps + inverted-ink CTAs)
-pub const BG_WINDOW: Color32 = Color32::from_rgb(10, 10, 10); // #0A0A0A matte obsidian
-pub const BG_HEADER: Color32 = Color32::from_rgb(14, 14, 14); // #0E0E0E quiet top rail
-pub const BG_CARD: Color32 = Color32::from_rgb(18, 18, 18); // #121212 elevated surface
-pub const BG_FOOTER: Color32 = Color32::from_rgb(12, 12, 12); // #0C0C0C recessed bottom dock
-pub const BG_SEGMENT_TRACK: Color32 = Color32::from_rgb(20, 20, 20); // #141414 pill track
-pub const BG_PILL: Color32 = Color32::from_rgb(26, 26, 26); // #1A1A1A resting well
-pub const BG_PILL_HOVER: Color32 = Color32::from_rgb(36, 36, 36); // #242424 hover lift
-pub const BG_PILL_ACTIVE: Color32 = Color32::from_rgb(44, 44, 44); // #2C2C2C active thumb
+// v2 Obsidian + Windows 11 Snipping Tool precision palette (4px grid)
+pub const RADIUS_SM: u8 = 6;
+pub const RADIUS_MD: u8 = 8;
+pub const RADIUS_LG: u8 = 12;
 
-// Ink-alpha hairlines (whisper-quiet at rest, crisp on hover)
-pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(30, 30, 30); // ~8% white on #0A0A0A
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(46, 46, 46); // ~14% white on #0A0A0A
-pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(72, 72, 72); // ~24% white rim
-pub const DOT_GRID: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
+pub const BG_WINDOW: Color32 = Color32::from_rgb(11, 11, 14); // #0B0B0E --obs
+pub const BG_HEADER: Color32 = Color32::from_rgb(11, 11, 14); // #0B0B0E seamless header
+pub const BG_CARD: Color32 = Color32::from_rgb(19, 19, 23); // #131317 --s1 sub/code surface
+pub const BG_FOOTER: Color32 = Color32::from_rgb(11, 11, 14); // #0B0B0E seamless footer
+pub const BG_SEGMENT_TRACK: Color32 = Color32::from_rgb(26, 26, 31); // #1A1A1F --s2
+pub const BG_PILL: Color32 = Color32::from_rgb(26, 26, 31); // #1A1A1F --s2 buttons & chips
+pub const BG_PILL_HOVER: Color32 = Color32::from_rgb(36, 36, 44); // hover lift
+pub const BG_PILL_ACTIVE: Color32 = Color32::from_rgb(42, 42, 49); // #2A2A31 active segment
+pub const BG_OVERLAY_BAR: Color32 = Color32::from_rgba_premultiplied(20, 20, 25, 235); // rgba(22,22,27,.92)
+pub const BG_OVERLAY_BTN_ON: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // rgba(255,255,255,.07)
+pub const BG_OVERLAY_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 15);
 
-// Editorial ink contrast ladder (hierarchy by brightness, not heavy bold)
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(255, 255, 255); // #FFFFFF
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(180, 180, 180); // #B4B4B4
-pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(142, 141, 136); // #8E8D88 warm stone muted
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(112, 112, 112); // #707070 metadata / kbd
+// Crisp 1px architectural hairlines
+pub const BORDER_HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // --line (.07)
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31); // --line2 (.12)
+pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(52, 52, 52, 52);
 
-// Inverted-ink primary CTA (#FFF fill / #000 ink)
+// Editorial ink contrast ladder
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245); // #F4F4F5 --ink
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(228, 228, 231); // #E4E4E7 button labels
+pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(161, 161, 170); // #A1A1AA --mut
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 124); // #71717A --dim
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(63, 63, 70); // #3F3F46 disabled icons / gutter
+
+// Inverted-ink primary CTA (#FFFFFF fill / #0B0B0E ink)
 pub const CTA_FILL: Color32 = Color32::from_rgb(255, 255, 255);
-pub const CTA_FILL_HOVER: Color32 = Color32::from_rgb(232, 232, 232);
-pub const CTA_FILL_ACTIVE: Color32 = Color32::from_rgb(206, 206, 206);
-pub const CTA_INK: Color32 = Color32::from_rgb(10, 10, 10);
+pub const CTA_FILL_HOVER: Color32 = Color32::from_rgb(236, 236, 240);
+pub const CTA_FILL_ACTIVE: Color32 = Color32::from_rgb(218, 218, 224);
+pub const CTA_INK: Color32 = Color32::from_rgb(11, 11, 14);
 
-// Selection / optical pick accent (reserved strictly for reticle, selection, and active indicator)
-pub const ACCENT_PICK: Color32 = Color32::from_rgb(58, 169, 255); // #3AA9FF
-pub const SHIMMER_BAR: Color32 = Color32::from_rgb(255, 255, 255);
+// Single optical accent (Leica Vermilion — focal indicator, selection, and active state)
+pub const ACCENT_PICK: Color32 = Color32::from_rgb(255, 77, 46); // #FF4D2E --ver
+pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(31, 9, 6, 31); // --verT (.12)
+pub const ACCENT_INLINE_CODE: Color32 = Color32::from_rgb(255, 184, 168); // #FFB8A8
+pub const SHIMMER_BAR: Color32 = Color32::from_rgb(255, 77, 46);
 
 // Quiet semantic status signals
-pub const OK_EMERALD: Color32 = Color32::from_rgb(52, 209, 122); // #34D17A
-pub const OK_EMERALD_BG: Color32 = Color32::from_rgb(16, 36, 24);
-pub const OK_EMERALD_BORDER: Color32 = Color32::from_rgb(32, 82, 52);
+pub const OK_EMERALD: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E live dot & shield
+pub const OK_EMERALD_BG: Color32 = Color32::from_rgb(14, 34, 26);
+pub const OK_EMERALD_BORDER: Color32 = Color32::from_rgb(28, 76, 56);
 
-pub const WARN_ICON_BG: Color32 = Color32::from_rgb(36, 28, 14);
-pub const WARN_TEXT: Color32 = Color32::from_rgb(224, 154, 18); // #E09A12
-pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(229, 72, 77); // #E5484D
+pub const WARN_ICON_BG: Color32 = Color32::from_rgb(36, 27, 14);
+pub const WARN_BANNER_BG: Color32 = Color32::from_rgb(26, 20, 12);
+pub const WARN_BANNER_BORDER: Color32 = Color32::from_rgb(66, 48, 20);
+pub const WARN_BANNER_TEXT: Color32 = Color32::from_rgb(232, 208, 168);
+pub const WARN_TEXT: Color32 = Color32::from_rgb(234, 170, 42); // #EAAA2A
+pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(220, 62, 66); // #DC3E42
 
-pub const CLEAR_COLOR_RGBA: [f32; 4] = [10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 1.0];
+pub const CLEAR_COLOR_RGBA: [f32; 4] = [11.0 / 255.0, 11.0 / 255.0, 14.0 / 255.0, 1.0];
 
 fn load_font_if_exists(fonts: &mut FontDefinitions, name: &str, path: &str) -> bool {
     if Path::new(path).exists()
@@ -66,8 +78,14 @@ fn install_windows_fonts(ctx: &egui::Context) {
     let mut proportional_chain = Vec::new();
     let mut mono_chain = Vec::new();
 
+    if load_font_if_exists(&mut fonts, "segoe_ui_var", r"C:\Windows\Fonts\SegUIVar.ttf") {
+        proportional_chain.push("segoe_ui_var".to_owned());
+    }
     if load_font_if_exists(&mut fonts, "segoe_ui", r"C:\Windows\Fonts\segoeui.ttf") {
         proportional_chain.push("segoe_ui".to_owned());
+    }
+    if load_font_if_exists(&mut fonts, "cascadia_code", r"C:\Windows\Fonts\CascadiaCode.ttf") {
+        mono_chain.push("cascadia_code".to_owned());
     }
     if load_font_if_exists(&mut fonts, "cascadia_mono", r"C:\Windows\Fonts\CascadiaMono.ttf") {
         mono_chain.push("cascadia_mono".to_owned());
@@ -115,8 +133,10 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = BG_FOOTER;
     visuals.faint_bg_color = BG_PILL;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgb(32, 62, 92);
-    visuals.selection.stroke = Stroke::NONE;
+    // Neutral shadcn/macOS graphite highlight with crisp Optical Ink selected text.
+    // Note: egui paints selected text using `selection.stroke.color`, so it must never be Stroke::NONE.
+    visuals.selection.bg_fill = Color32::from_rgb(56, 56, 68);
+    visuals.selection.stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.window_stroke = Stroke::new(1.0, BORDER_HAIRLINE);
     visuals.popup_shadow = egui::Shadow {
         offset: [0, 10],
@@ -128,27 +148,27 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = BG_WINDOW;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_HAIRLINE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_SM);
 
     visuals.widgets.inactive.bg_fill = BG_PILL;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_HAIRLINE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS_SM);
 
     visuals.widgets.hovered.bg_fill = BG_PILL_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_SM);
 
     visuals.widgets.active.bg_fill = BG_PILL_ACTIVE;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, BORDER_HIGHLIGHT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_SM);
 
     visuals.widgets.open.bg_fill = BG_PILL_HOVER;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+    visuals.widgets.open.corner_radius = CornerRadius::same(RADIUS_SM);
 
     let mut style = Style {
         visuals,
@@ -156,7 +176,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     };
     style.text_styles.insert(
         TextStyle::Body,
-        FontId::new(14.0, FontFamily::Proportional),
+        FontId::new(13.5, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Button,
@@ -171,9 +191,40 @@ pub fn apply_theme(ctx: &egui::Context) {
         FontId::new(12.0, FontFamily::Monospace),
     );
     style.spacing.item_spacing = egui::vec2(6.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 4.5,
+        floating_width: 2.5,
+        floating_allocated_width: 0.0,
+        handle_min_length: 24.0,
+        bar_inner_margin: 3.0,
+        bar_outer_margin: 3.0,
+        foreground_color: false,
+        ..egui::style::ScrollStyle::floating()
+    };
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_text_is_opaque_and_contrasts_with_selection_bg() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let sel = ctx.global_style().visuals.selection;
+        assert_eq!(sel.stroke.color.a(), 255, "selected text color must be opaque");
+        assert!(
+            sel.stroke.color.r() > 200 && sel.stroke.color.g() > 200 && sel.stroke.color.b() > 200,
+            "selected text must remain bright Optical Ink"
+        );
+        assert!(
+            sel.bg_fill.r() < 100 && sel.bg_fill.g() < 100 && sel.bg_fill.b() < 110,
+            "selection highlight must stay dark enough for high contrast"
+        );
+    }
 }

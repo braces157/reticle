@@ -1,6 +1,16 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::GlobalHotKeyManager;
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use thiserror::Error;
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_ALTDOWN, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HotkeyError {
@@ -16,6 +26,12 @@ pub enum HotkeyError {
     ManagerInit(String),
     #[error("hotkey '{spec}' is already in use or could not be registered ({reason})")]
     RegistrationFailed { spec: String, reason: String },
+    #[error("failed to install PrintScreen keyboard hook: {0}")]
+    PrintScreenHookFailed(String),
+}
+
+pub fn is_bare_print_screen_spec(spec: &str) -> bool {
+    parse_hotkey(spec).is_ok_and(|hk| hk == HotKey::new(None, Code::PrintScreen))
 }
 
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, HotkeyError> {
@@ -135,6 +151,7 @@ fn parse_key_code(token: &str) -> Option<Code> {
 pub struct HotkeyRegistration {
     manager: GlobalHotKeyManager,
     active: Option<HotKey>,
+    quick_copy: Option<HotKey>,
     secondary: Option<HotKey>,
 }
 
@@ -145,8 +162,21 @@ impl HotkeyRegistration {
         Ok(Self {
             manager,
             active: None,
+            quick_copy: None,
             secondary: None,
         })
+    }
+
+    pub fn clear_primary(&mut self) {
+        if let Some(prev) = self.active.take() {
+            let _ = self.manager.unregister(prev);
+        }
+    }
+
+    pub fn clear_quick_copy(&mut self) {
+        if let Some(prev) = self.quick_copy.take() {
+            let _ = self.manager.unregister(prev);
+        }
     }
 
     pub fn register_from_str(&mut self, spec: &str) -> Result<HotKey, HotkeyError> {
@@ -162,6 +192,33 @@ impl HotkeyRegistration {
             })?;
         self.active = Some(hotkey);
         Ok(hotkey)
+    }
+
+    pub fn register_quick_copy_from_str(
+        &mut self,
+        spec: Option<&str>,
+    ) -> Result<Option<HotKey>, HotkeyError> {
+        if let Some(prev) = self.quick_copy.take() {
+            let _ = self.manager.unregister(prev);
+        }
+        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let hotkey = parse_hotkey(raw)?;
+        if self.active.is_some_and(|primary| primary == hotkey) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: "matches the primary snip hotkey".to_string(),
+            });
+        }
+        self.manager
+            .register(hotkey)
+            .map_err(|e| HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: e.to_string(),
+            })?;
+        self.quick_copy = Some(hotkey);
+        Ok(Some(hotkey))
     }
 
     pub fn register_secondary_from_str(
@@ -181,6 +238,12 @@ impl HotkeyRegistration {
                 reason: "matches the primary snip hotkey".to_string(),
             });
         }
+        if self.quick_copy.is_some_and(|qc| qc == hotkey) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: "matches the fast copy hotkey".to_string(),
+            });
+        }
         self.manager
             .register(hotkey)
             .map_err(|e| HotkeyError::RegistrationFailed {
@@ -197,9 +260,170 @@ impl Drop for HotkeyRegistration {
         if let Some(prev) = self.active.take() {
             let _ = self.manager.unregister(prev);
         }
+        if let Some(prev) = self.quick_copy.take() {
+            let _ = self.manager.unregister(prev);
+        }
         if let Some(prev) = self.secondary.take() {
             let _ = self.manager.unregister(prev);
         }
+    }
+}
+
+#[derive(Default)]
+struct PrintScreenHookState {
+    swallowed: bool,
+    on_trigger: Option<Box<dyn Fn() + 'static>>,
+}
+
+thread_local! {
+    static PRINT_SCREEN_STATE: RefCell<PrintScreenHookState> = RefCell::new(PrintScreenHookState::default());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrintScreenAction {
+    PassThrough,
+    SwallowAndTrigger,
+    SwallowOnly,
+}
+
+fn classify_print_screen_event(
+    vk_code: u32,
+    msg: u32,
+    modifiers_held: bool,
+    already_swallowed: bool,
+) -> (PrintScreenAction, bool) {
+    if vk_code != u32::from(VK_SNAPSHOT.0) {
+        return (PrintScreenAction::PassThrough, already_swallowed);
+    }
+
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if already_swallowed {
+                (PrintScreenAction::SwallowOnly, true)
+            } else if !modifiers_held {
+                (PrintScreenAction::SwallowAndTrigger, true)
+            } else {
+                (PrintScreenAction::PassThrough, false)
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if already_swallowed {
+                (PrintScreenAction::SwallowOnly, false)
+            } else {
+                (PrintScreenAction::PassThrough, false)
+            }
+        }
+        _ => (PrintScreenAction::PassThrough, already_swallowed),
+    }
+}
+
+fn any_modifier_held(flags: u32) -> bool {
+    if (flags & LLKHF_ALTDOWN.0) != 0 {
+        return true;
+    }
+    // SAFETY: Querying instantaneous modifier key state from Win32.
+    unsafe {
+        GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0
+            || GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0
+            || GetAsyncKeyState(i32::from(VK_MENU.0)) < 0
+            || GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+            || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+    }
+}
+
+unsafe extern "system" fn print_screen_hook_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code == HC_ACTION as i32 && lparam.0 != 0 {
+        // SAFETY: Win32 guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `n_code == HC_ACTION`.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let msg = wparam.0 as u32;
+        let modifiers_held = any_modifier_held(kb.flags.0);
+
+        let action = PRINT_SCREEN_STATE.with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return PrintScreenAction::PassThrough;
+            };
+            let (action, next_swallowed) =
+                classify_print_screen_event(kb.vkCode, msg, modifiers_held, state.swallowed);
+            state.swallowed = next_swallowed;
+            action
+        });
+
+        match action {
+            PrintScreenAction::PassThrough => {}
+            PrintScreenAction::SwallowAndTrigger => {
+                PRINT_SCREEN_STATE.with(|cell| {
+                    if let Ok(state) = cell.try_borrow()
+                        && let Some(ref on_trigger) = state.on_trigger
+                    {
+                        on_trigger();
+                    }
+                });
+                return LRESULT(1);
+            }
+            PrintScreenAction::SwallowOnly => {
+                return LRESULT(1);
+            }
+        }
+    }
+
+    // SAFETY: Forwarding unhandled hook events down the Win32 hook chain.
+    unsafe { CallNextHookEx(None, n_code, wparam, lparam) }
+}
+
+/// Thread-affine `WH_KEYBOARD_LL` hook that intercepts bare `PrintScreen` (`VK_SNAPSHOT`)
+/// before Windows Snipping Tool sees it. Must be installed and dropped on a thread running
+/// a Win32 message loop (`GetMessageW` / `PeekMessageW`).
+pub struct PrintScreenHook {
+    handle: HHOOK,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl PrintScreenHook {
+    pub fn install<F>(on_trigger: F) -> Result<Self, HotkeyError>
+    where
+        F: Fn() + 'static,
+    {
+        PRINT_SCREEN_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.swallowed = false;
+            state.on_trigger = Some(Box::new(on_trigger));
+        });
+
+        // SAFETY: `print_screen_hook_proc` is a valid low-level keyboard hook callback,
+        // and this thread pumps Win32 messages via `GetMessageW`.
+        let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(print_screen_hook_proc), None, 0) }
+            .map_err(|err| {
+                PRINT_SCREEN_STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.swallowed = false;
+                    state.on_trigger = None;
+                });
+                HotkeyError::PrintScreenHookFailed(err.to_string())
+            })?;
+
+        Ok(Self {
+            handle,
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for PrintScreenHook {
+    fn drop(&mut self) {
+        // SAFETY: Unhooking the `HHOOK` previously installed by `PrintScreenHook::install`.
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.handle);
+        }
+        PRINT_SCREEN_STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.swallowed = false;
+                state.on_trigger = None;
+            }
+        });
     }
 }
 
@@ -243,5 +467,66 @@ mod tests {
             parse_hotkey("Ctrl+NotAKey"),
             Err(HotkeyError::UnknownToken { .. })
         ));
+    }
+
+    #[test]
+    fn detects_bare_print_screen_spec() {
+        assert!(is_bare_print_screen_spec("PrintScreen"));
+        assert!(is_bare_print_screen_spec(" prtsc "));
+        assert!(!is_bare_print_screen_spec("Alt+PrintScreen"));
+        assert!(!is_bare_print_screen_spec("Ctrl+Shift+O"));
+    }
+
+    #[test]
+    fn print_screen_classifier_swallows_bare_press_repeat_and_release() {
+        let prtsc = u32::from(VK_SNAPSHOT.0);
+
+        // Initial bare press triggers and swallows.
+        assert_eq!(
+            classify_print_screen_event(prtsc, WM_KEYDOWN, false, false),
+            (PrintScreenAction::SwallowAndTrigger, true)
+        );
+        // Auto-repeat while held swallows without re-triggering.
+        assert_eq!(
+            classify_print_screen_event(prtsc, WM_KEYDOWN, false, true),
+            (PrintScreenAction::SwallowOnly, true)
+        );
+        // Matching release swallows so Windows Snipping Tool does not fire on key-up.
+        assert_eq!(
+            classify_print_screen_event(prtsc, WM_KEYUP, false, true),
+            (PrintScreenAction::SwallowOnly, false)
+        );
+        // Straggling key-up when not swallowed passes through.
+        assert_eq!(
+            classify_print_screen_event(prtsc, WM_KEYUP, false, false),
+            (PrintScreenAction::PassThrough, false)
+        );
+    }
+
+    #[test]
+    fn print_screen_classifier_preserves_modifier_combos_and_other_keys() {
+        let prtsc = u32::from(VK_SNAPSHOT.0);
+
+        // Alt+PrtSc / Win+PrtSc passes through both down and up.
+        assert_eq!(
+            classify_print_screen_event(prtsc, WM_SYSKEYDOWN, true, false),
+            (PrintScreenAction::PassThrough, false)
+        );
+        assert_eq!(
+            classify_print_screen_event(prtsc, WM_SYSKEYUP, false, false),
+            (PrintScreenAction::PassThrough, false)
+        );
+
+        // Unrelated keys never alter swallowed state.
+        assert_eq!(
+            classify_print_screen_event(0x41, WM_KEYDOWN, false, true),
+            (PrintScreenAction::PassThrough, true)
+        );
+    }
+
+    #[test]
+    fn installs_and_drops_print_screen_hook() {
+        let hook = PrintScreenHook::install(|| {}).expect("install WH_KEYBOARD_LL hook");
+        drop(hook);
     }
 }

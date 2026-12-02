@@ -33,7 +33,9 @@ Reticle is a single-binary, system-tray screenshot and screen-reading utility fo
 
 | Context | Shortcut | Action |
 | :--- | :--- | :--- |
-| Global | `Ctrl+Shift+O` (configurable) | Start interactive snip overlay |
+| Global | `Alt+O` (configurable) | Start normal interactive snip overlay |
+| Global | `PrintScreen` (configurable, `quick_copy_hotkey`) | Fast copy screenshot — drag or click to immediately copy image |
+| Snip Overlay (Idle) | `A` / `W` / `F` | Switch capture mode: Area / Window / Full Screen |
 | Snip Overlay | `1`–`6` | Toggle Rect, Arrow, Pen, Highlighter, Mosaic, Text |
 | Snip Overlay | `Arrow` / `Shift+Arrow` | Nudge selection `1px` / `10px` |
 | Snip Overlay | `Enter` / `Ctrl+C` | Copy annotated image to clipboard |
@@ -53,11 +55,15 @@ Reticle stores its settings in `%APPDATA%\reticle\config.json` (and automaticall
 ```json
 {
   "hotkey": "Alt+O",
+  "quick_copy_hotkey": "PrintScreen",
   "quick_translate_hotkey": null,
+  "override_print_screen": true,
   "save_dir": null,
   "target_language": "en",
   "mode": "free",
   "speculative_prefetch": true,
+  "auto_start": false,
+  "proxy": null,
   "ai_provider": {
     "provider": "openai",
     "api_key": "",
@@ -69,6 +75,9 @@ Reticle stores its settings in `%APPDATA%\reticle\config.json` (and automaticall
 
 - Set `"mode": "byok"` and provide your own `"api_key"` for `"gemini"` or `"openai"` (set `"base_url": "https://openrouter.ai/api/v1"` for OpenRouter or any OpenAI-compatible provider).
 - Set `"speculative_prefetch": false` if you use a paid per-token API key and only want AI requests to fire after you explicitly click **Translate** or **Explain** (offline local pre-OCR and SSE streaming remain active).
+- Toggle **Use PrintScreen Key** from the system tray menu (or set `"override_print_screen": true` in `config.json`) to intercept bare `PrintScreen` via a low-level Windows keyboard hook (overrides Windows 11 Snipping Tool without modifying Windows settings; `Win+PrtSc` and `Alt+PrtSc` still pass through).
+- Toggle **Start with Windows** from the system tray menu (or set `"auto_start": true` in `config.json`) to register Reticle under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and launch quietly into the tray at sign-in (`--autostart`).
+- Set `"proxy": "socks5h://127.0.0.1:1080"` (or `"http://127.0.0.1:7890"`) to route Reticle's network calls through a local SOCKS5/HTTP proxy, or configure `"ssh_tunnel": { "enabled": true, "host": "user@host", "port": 22, "identity_file": "~/.ssh/id_ed25519", "local_port": 1080 }` and toggle **SSH Proxy Tunnel** directly from the system tray menu (Reticle manages the hidden `ssh -D` tunnel automatically with zero terminal windows).
 - Never commit your personal `config.json` or API keys.
 
 ## Real Image Test Suite

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 pub enum ActionOutcome {
     None,
+    CopiedImage(CroppedImage),
     Toast {
         title: String,
         message: String,
@@ -40,14 +41,7 @@ pub fn execute_snip_command(
             cropped.height as usize,
             &cropped.rgba,
         ) {
-            Ok(()) => ActionOutcome::Toast {
-                title: "Copied to Clipboard".to_string(),
-                message: format!(
-                    "{} × {} px image ready to paste",
-                    cropped.width, cropped.height
-                ),
-                is_warning: false,
-            },
+            Ok(()) => ActionOutcome::CopiedImage(cropped),
             Err(err) => ActionOutcome::Toast {
                 title: "Clipboard Busy".to_string(),
                 message: format!("{err}. Try again or use Save (Ctrl+S)."),

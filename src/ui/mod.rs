@@ -1,3 +1,4 @@
+pub mod brand;
 mod ocr_highlight;
 pub mod popup;
 mod popup_view;
@@ -42,6 +43,10 @@ pub enum UiEvent {
     ConfigUpdated {
         config: AppConfig,
         toast: Option<String>,
+    },
+    ShowReadyToast {
+        hotkey: String,
+        override_print_screen: bool,
     },
     ShowToast {
         title: String,

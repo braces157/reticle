@@ -23,6 +23,7 @@ pub struct SnipInput {
     pub precomputed_ocr: Option<String>,
     pub action: SnipAction,
     pub target_language: String,
+    pub custom_prompt: Option<String>,
 }
 
 impl SnipInput {
@@ -34,6 +35,7 @@ impl SnipInput {
             precomputed_ocr: None,
             action,
             target_language,
+            custom_prompt: None,
         }
     }
 
@@ -49,6 +51,7 @@ impl SnipInput {
             precomputed_ocr,
             action,
             target_language,
+            custom_prompt: None,
         }
     }
 }
@@ -126,14 +129,32 @@ pub fn select_provider(
     }
 }
 
-pub fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+pub fn try_build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(45))
         .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+    if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(raw)
+            .map_err(|err| format!("invalid proxy URL '{raw}': {err}"))?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
+
+pub fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    match try_build_http_client(proxy_url) {
+        Ok(client) => client,
+        Err(err) => {
+            log::warn!("{err}; falling back to default HTTP client");
+            try_build_http_client(None).unwrap_or_else(|_| reqwest::Client::new())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -208,5 +229,13 @@ mod tests {
             resolve_provider_kind(&cfg, SnipAction::ExplainCode),
             ProviderKind::Byok(AiProviderKind::OpenAi)
         );
+    }
+
+    #[test]
+    fn http_client_accepts_socks5h_and_http_proxies_and_rejects_invalid_urls() {
+        assert!(try_build_http_client(None).is_ok());
+        assert!(try_build_http_client(Some("socks5h://127.0.0.1:1080")).is_ok());
+        assert!(try_build_http_client(Some("http://127.0.0.1:7890")).is_ok());
+        assert!(try_build_http_client(Some("not a valid proxy")).is_err());
     }
 }
