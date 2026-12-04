@@ -48,32 +48,40 @@ pub fn execute_snip_command(
                 is_warning: true,
             },
         },
-        SnipCommand::SavePng => match encode_rgba_to_png(cropped.width, cropped.height, &cropped.rgba)
-            .map_err(|e| e.to_string())
-            .and_then(|png| {
-                save::save_png_bytes(config.save_dir.as_deref(), &png).map_err(|e| e.to_string())
-            }) {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let folder = path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                ActionOutcome::Toast {
-                    title: "Screenshot Saved".to_string(),
-                    message: format!("{name}\n{folder}"),
-                    is_warning: false,
-                }
-            }
-            Err(err) => ActionOutcome::Toast {
-                title: "Save Failed".to_string(),
-                message: err,
-                is_warning: true,
-            },
-        },
+        SnipCommand::SavePng => {
+            let save_dir = config.save_dir.clone();
+            let tx = ui_tx.clone();
+            let slot = Arc::clone(egui_slot);
+            tokio_handle.spawn_blocking(move || {
+                let (title, message, is_warning) =
+                    match encode_rgba_to_png(cropped.width, cropped.height, &cropped.rgba)
+                        .map_err(|e| e.to_string())
+                        .and_then(|png| {
+                            save::save_png_bytes(save_dir.as_deref(), &png)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(path) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let folder = path
+                                .parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            ("Screenshot Saved", format!("{name}\n{folder}"), false)
+                        }
+                        Err(err) => ("Save Failed", err, true),
+                    };
+                let _ = tx.send(UiEvent::ShowToast {
+                    title: title.to_string(),
+                    message,
+                    is_warning,
+                });
+                wake_ui(&slot);
+            });
+            ActionOutcome::None
+        }
         SnipCommand::OcrCopy => {
             let tx = ui_tx.clone();
             let slot = Arc::clone(egui_slot);

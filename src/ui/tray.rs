@@ -51,6 +51,30 @@ fn update_tray_hotkey_labels(
     }
 }
 
+fn post_tray_msg(tid: u32, msg: u32) {
+    if tid != 0 {
+        // SAFETY: Posts an application-defined WM_APP message to our own tray worker thread.
+        unsafe {
+            let _ = PostThreadMessageW(tid, msg, Default::default(), Default::default());
+        }
+    }
+}
+
+fn send_toast(
+    ui_tx: &Sender<UiEvent>,
+    egui_slot: &EguiContextSlot,
+    title: impl Into<String>,
+    message: impl Into<String>,
+    is_warning: bool,
+) {
+    let _ = ui_tx.send(UiEvent::ShowToast {
+        title: title.into(),
+        message: message.into(),
+        is_warning,
+    });
+    wake_ui(egui_slot);
+}
+
 #[derive(Clone)]
 pub struct TrayController {
     thread_id: Arc<AtomicU32>,
@@ -58,13 +82,7 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn request_shutdown(&self) {
-        let tid = self.thread_id.load(Ordering::SeqCst);
-        if tid != 0 {
-            // SAFETY: Posting an application-defined message to our own tray worker thread.
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_SHUTDOWN_TRAY, Default::default(), Default::default());
-            }
-        }
+        post_tray_msg(self.thread_id.load(Ordering::SeqCst), WM_SHUTDOWN_TRAY);
     }
 
     #[cfg(test)]
@@ -171,12 +189,13 @@ pub fn spawn_tray_and_hotkey_thread(
                 Ok(t) => t,
                 Err(e) => {
                     log::error!("Failed to build system tray icon: {e}");
-                    let _ = ui_tx.send(UiEvent::ShowToast {
-                        title: "Tray Icon Error".to_string(),
-                        message: format!("Could not create Windows tray icon: {e}"),
-                        is_warning: true,
-                    });
-                    wake_ui(&egui_slot);
+                    send_toast(
+                        &ui_tx,
+                        &egui_slot,
+                        "Tray Icon Error",
+                        format!("Could not create Windows tray icon: {e}"),
+                        true,
+                    );
                     return;
                 }
             };
@@ -185,14 +204,13 @@ pub fn spawn_tray_and_hotkey_thread(
                 Ok(reg) => Some(reg),
                 Err(e) => {
                     log::warn!("GlobalHotkeyManager init failed: {e}");
-                    let _ = ui_tx.send(UiEvent::ShowToast {
-                        title: "Hotkey Unavailable".to_string(),
-                        message: format!(
-                            "{e}. Use the system tray menu to trigger snips."
-                        ),
-                        is_warning: true,
-                    });
-                    wake_ui(&egui_slot);
+                    send_toast(
+                        &ui_tx,
+                        &egui_slot,
+                        "Hotkey Unavailable",
+                        format!("{e}. Use the system tray menu to trigger snips."),
+                        true,
+                    );
                     None
                 }
             };
@@ -365,12 +383,7 @@ pub fn spawn_tray_and_hotkey_thread(
                 startup_warnings.push(warning);
             }
             if !startup_warnings.is_empty() {
-                let _ = ui_tx.send(UiEvent::ShowToast {
-                    title: "Hotkey Conflict".to_string(),
-                    message: startup_warnings.join("\n"),
-                    is_warning: true,
-                });
-                wake_ui(&egui_slot);
+                send_toast(&ui_tx, &egui_slot, "Hotkey Conflict", startup_warnings.join("\n"), true);
             }
 
             // Menu event callback (runs synchronously inside Win32 message dispatch)
@@ -378,68 +391,37 @@ pub fn spawn_tray_and_hotkey_thread(
             let menu_egui_slot = Arc::clone(&egui_slot);
             let menu_cfg_path = config_path.clone();
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                if event.id == trigger_id {
-                    let _ = menu_ui_tx.send(UiEvent::TriggerSnip(SnipMode::Interactive));
-                    wake_ui(&menu_egui_slot);
+                let ui_ev = if event.id == trigger_id {
+                    Some(UiEvent::TriggerSnip(SnipMode::Interactive))
                 } else if event.id == fast_copy_id {
-                    let _ = menu_ui_tx.send(UiEvent::TriggerSnip(SnipMode::QuickCopy));
-                    wake_ui(&menu_egui_slot);
+                    Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
                 } else if event.id == close_pins_id {
-                    let _ = menu_ui_tx.send(UiEvent::CloseAllPins);
-                    wake_ui(&menu_egui_slot);
+                    Some(UiEvent::CloseAllPins)
                 } else if event.id == open_snips_id {
-                    let _ = menu_ui_tx.send(UiEvent::OpenScreenshotsFolder);
-                    wake_ui(&menu_egui_slot);
-                } else if event.id == print_screen_id {
-                    // SAFETY: Posts PrintScreen toggle message to this tray thread's own message queue.
-                    unsafe {
-                        let _ = PostThreadMessageW(
-                            current_tid,
-                            WM_TOGGLE_PRINT_SCREEN,
-                            Default::default(),
-                            Default::default(),
-                        );
-                    }
-                } else if event.id == ssh_tunnel_id {
-                    // SAFETY: Posts SSH tunnel toggle message to this tray thread's own message queue.
-                    unsafe {
-                        let _ = PostThreadMessageW(
-                            current_tid,
-                            WM_TOGGLE_SSH_TUNNEL,
-                            Default::default(),
-                            Default::default(),
-                        );
-                    }
-                } else if event.id == auto_start_id {
-                    // SAFETY: Posts auto-start toggle message to this tray thread's own message queue.
-                    unsafe {
-                        let _ = PostThreadMessageW(
-                            current_tid,
-                            WM_TOGGLE_AUTOSTART,
-                            Default::default(),
-                            Default::default(),
-                        );
-                    }
+                    Some(UiEvent::OpenScreenshotsFolder)
                 } else if event.id == open_cfg_id {
-                    let _ = menu_ui_tx.send(UiEvent::OpenConfigRequested(menu_cfg_path.clone()));
-                    wake_ui(&menu_egui_slot);
-                } else if event.id == reload_cfg_id {
-                    // SAFETY: Posts reload message to this tray thread's own message queue.
-                    unsafe {
-                        let _ = PostThreadMessageW(
-                            current_tid,
-                            WM_RELOAD_CONFIG,
-                            Default::default(),
-                            Default::default(),
-                        );
-                    }
+                    Some(UiEvent::OpenConfigRequested(menu_cfg_path.clone()))
                 } else if event.id == quit_id {
-                    let _ = menu_ui_tx.send(UiEvent::Quit);
+                    Some(UiEvent::Quit)
+                } else {
+                    None
+                };
+                if let Some(ev) = ui_ev {
+                    let is_quit = matches!(ev, UiEvent::Quit);
+                    let _ = menu_ui_tx.send(ev);
                     wake_ui(&menu_egui_slot);
-                    // SAFETY: Ends the tray Win32 message loop.
-                    unsafe {
-                        PostQuitMessage(0);
+                    if is_quit {
+                        // SAFETY: Ends the tray Win32 message loop.
+                        unsafe { PostQuitMessage(0) };
                     }
+                } else if event.id == print_screen_id {
+                    post_tray_msg(current_tid, WM_TOGGLE_PRINT_SCREEN);
+                } else if event.id == ssh_tunnel_id {
+                    post_tray_msg(current_tid, WM_TOGGLE_SSH_TUNNEL);
+                } else if event.id == auto_start_id {
+                    post_tray_msg(current_tid, WM_TOGGLE_AUTOSTART);
+                } else if event.id == reload_cfg_id {
+                    post_tray_msg(current_tid, WM_RELOAD_CONFIG);
                 }
             }));
 
@@ -494,25 +476,146 @@ pub fn spawn_tray_and_hotkey_thread(
             // SAFETY: Standard Win32 message loop for the tray thread.
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    if msg.message == WM_TOGGLE_PRINT_SCREEN {
-                        // `muda` toggles CheckMenuItem state before emitting MenuEvent.
-                        let desired = print_screen_item.is_checked();
-                        match sync_print_screen_hook(&mut print_screen_hook, desired) {
-                            Ok(()) => {
-                                let mut updated = config::load_or_create_at(&config_path)
-                                    .unwrap_or_else(|_| latest_config.clone());
-                                updated.override_print_screen = desired;
-                                let save_err = updated.save_to(&config_path).err();
-                                latest_config = updated.clone();
-                                if is_bare_print_screen_spec(&updated.hotkey)
-                                    || updated
+                    match msg.message {
+                        WM_TOGGLE_PRINT_SCREEN => {
+                            let desired = print_screen_item.is_checked();
+                            match sync_print_screen_hook(&mut print_screen_hook, desired) {
+                                Ok(()) => {
+                                    let mut updated = config::load_or_create_at(&config_path)
+                                        .unwrap_or_else(|_| latest_config.clone());
+                                    updated.override_print_screen = desired;
+                                    let save_err = updated.save_to(&config_path).err();
+                                    latest_config = updated.clone();
+                                    let prtsc_for_fast = updated
                                         .quick_copy_hotkey
                                         .as_deref()
-                                        .is_some_and(is_bare_print_screen_spec)
-                                {
-                                    let _ = register_and_report(
+                                        .is_some_and(is_bare_print_screen_spec);
+                                    if is_bare_print_screen_spec(&updated.hotkey) || prtsc_for_fast {
+                                        let _ = register_and_report(
+                                            &mut hotkey_reg,
+                                            &updated,
+                                            &tray,
+                                            &trigger_item,
+                                            &fast_copy_item,
+                                            &active_hotkey_id,
+                                            &quick_copy_hotkey_id,
+                                            &quick_translate_hotkey_id,
+                                            print_screen_hook.is_some(),
+                                        );
+                                    } else {
+                                        update_tray_hotkey_labels(
+                                            &tray,
+                                            &trigger_item,
+                                            &updated.hotkey,
+                                            active_hotkey_id.load(Ordering::SeqCst) != 0,
+                                            print_screen_hook.is_some(),
+                                        );
+                                    }
+                                    let _ = ui_tx.send(UiEvent::ConfigUpdated {
+                                        config: updated,
+                                        toast: None,
+                                    });
+                                    let (ok_msg, warn_prefix) = (
+                                        if desired && prtsc_for_fast {
+                                            "Enabled — PrintScreen now triggers Fast Copy Snip."
+                                        } else if desired {
+                                            "Enabled — PrintScreen now triggers Reticle."
+                                        } else {
+                                            "Disabled — restored default Windows PrintScreen behavior."
+                                        },
+                                        "Updated PrintScreen override, but could not save config.json",
+                                    );
+                                    match save_err {
+                                        Some(err) => send_toast(&ui_tx, &egui_slot, "PrintScreen Key", format!("{warn_prefix}: {err}"), true),
+                                        None => send_toast(&ui_tx, &egui_slot, "PrintScreen Key", ok_msg, false),
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn!("Failed to toggle PrintScreen override to {desired}: {err}");
+                                    print_screen_item.set_checked(!desired);
+                                    send_toast(&ui_tx, &egui_slot, "PrintScreen Key", format!("Could not install PrintScreen keyboard hook: {err}"), true);
+                                }
+                            }
+                            continue;
+                        }
+                        WM_TOGGLE_SSH_TUNNEL => {
+                            let desired = ssh_tunnel_item.is_checked();
+                            let mut updated = config::load_or_create_at(&config_path)
+                                .unwrap_or_else(|_| latest_config.clone());
+                            let Some(tunnel) = updated.ssh_tunnel.as_mut().filter(|t| t.is_configured()) else {
+                                ssh_tunnel_item.set_checked(false);
+                                send_toast(&ui_tx, &egui_slot, "SSH Proxy Tunnel", "Add an \"ssh_tunnel\" entry in config.json first (Open config.json from the tray menu).", true);
+                                continue;
+                            };
+                            tunnel.enabled = desired;
+                            let (host, local_port) = (tunnel.host.clone(), tunnel.local_port);
+                            let save_err = updated.save_to(&config_path).err();
+                            latest_config = updated.clone();
+                            let _ = ui_tx.send(UiEvent::ConfigUpdated { config: updated, toast: None });
+                            match save_err {
+                                Some(err) => send_toast(&ui_tx, &egui_slot, "SSH Proxy Tunnel", format!("Toggled tunnel, but could not save config.json: {err}"), true),
+                                None => send_toast(
+                                    &ui_tx,
+                                    &egui_slot,
+                                    "SSH Proxy Tunnel",
+                                    if desired {
+                                        format!("On — routing Reticle via {host} (127.0.0.1:{local_port}).")
+                                    } else {
+                                        "Off — hidden SSH tunnel stopped; using direct connection.".to_string()
+                                    },
+                                    false,
+                                ),
+                            }
+                            continue;
+                        }
+                        WM_TOGGLE_AUTOSTART => {
+                            let desired = auto_start_item.is_checked();
+                            match autostart::set_enabled(desired) {
+                                Ok(()) => {
+                                    let mut updated = config::load_or_create_at(&config_path)
+                                        .unwrap_or_else(|_| latest_config.clone());
+                                    updated.auto_start = desired;
+                                    let save_err = updated.save_to(&config_path).err();
+                                    latest_config = updated.clone();
+                                    let _ = ui_tx.send(UiEvent::ConfigUpdated { config: updated, toast: None });
+                                    match save_err {
+                                        Some(err) => send_toast(&ui_tx, &egui_slot, "Start with Windows", format!("Updated Windows startup, but could not save config.json: {err}"), true),
+                                        None => send_toast(
+                                            &ui_tx,
+                                            &egui_slot,
+                                            "Start with Windows",
+                                            if desired {
+                                                "Enabled — Reticle will launch quietly in the tray when you sign in."
+                                            } else {
+                                                "Disabled — Reticle will no longer start automatically at sign-in."
+                                            },
+                                            false,
+                                        ),
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn!("Failed to toggle auto-start to {desired}: {err}");
+                                    auto_start_item.set_checked(!desired);
+                                    send_toast(&ui_tx, &egui_slot, "Start with Windows", format!("Could not update Windows startup entry: {err}"), true);
+                                }
+                            }
+                            continue;
+                        }
+                        WM_RELOAD_CONFIG => {
+                            match config::load_or_create_at(&config_path) {
+                                Ok(new_cfg) => {
+                                    latest_config = new_cfg.clone();
+                                    let mut warns = Vec::new();
+                                    match sync_print_screen_hook(&mut print_screen_hook, new_cfg.override_print_screen) {
+                                        Ok(()) => print_screen_item.set_checked(new_cfg.override_print_screen),
+                                        Err(err) => {
+                                            print_screen_item.set_checked(print_screen_hook.is_some());
+                                            warns.push(format!("PrintScreen override failed: {err}"));
+                                        }
+                                    }
+                                    if let Some(hk_warn) = register_and_report(
                                         &mut hotkey_reg,
-                                        &updated,
+                                        &new_cfg,
                                         &tray,
                                         &trigger_item,
                                         &fast_copy_item,
@@ -520,261 +623,39 @@ pub fn spawn_tray_and_hotkey_thread(
                                         &quick_copy_hotkey_id,
                                         &quick_translate_hotkey_id,
                                         print_screen_hook.is_some(),
+                                    ) {
+                                        warns.push(hk_warn);
+                                    }
+                                    match autostart::sync(new_cfg.auto_start) {
+                                        Ok(()) => auto_start_item.set_checked(new_cfg.auto_start),
+                                        Err(err) => {
+                                            auto_start_item.set_checked(autostart::is_enabled().unwrap_or(false));
+                                            warns.push(format!("Auto-start sync failed: {err}"));
+                                        }
+                                    }
+                                    ssh_tunnel_item.set_checked(
+                                        new_cfg.ssh_tunnel.as_ref().is_some_and(|t| t.enabled && t.is_configured()),
                                     );
-                                } else {
-                                    update_tray_hotkey_labels(
-                                        &tray,
-                                        &trigger_item,
-                                        &updated.hotkey,
-                                        active_hotkey_id.load(Ordering::SeqCst) != 0,
-                                        print_screen_hook.is_some(),
-                                    );
+                                    let toast = if warns.is_empty() {
+                                        Some("Configuration reloaded successfully.".to_string())
+                                    } else {
+                                        Some(warns.join("\n"))
+                                    };
+                                    let _ = ui_tx.send(UiEvent::ConfigUpdated { config: new_cfg, toast });
+                                    wake_ui(&egui_slot);
                                 }
-                                let _ = ui_tx.send(UiEvent::ConfigUpdated {
-                                    config: updated,
-                                    toast: None,
-                                });
-                                if let Some(err) = save_err {
-                                    log::warn!(
-                                        "PrintScreen override toggled, but saving config.json failed: {err}"
-                                    );
-                                    let _ = ui_tx.send(UiEvent::ShowToast {
-                                        title: "PrintScreen Key".to_string(),
-                                        message: format!(
-                                            "Updated PrintScreen override, but could not save config.json: {err}"
-                                        ),
-                                        is_warning: true,
-                                    });
-                                } else {
-                                    let prtsc_for_fast = latest_config
-                                        .quick_copy_hotkey
-                                        .as_deref()
-                                        .is_some_and(is_bare_print_screen_spec);
-                                    let _ = ui_tx.send(UiEvent::ShowToast {
-                                        title: "PrintScreen Key".to_string(),
-                                        message: if desired {
-                                            if prtsc_for_fast {
-                                                "Enabled — PrintScreen now triggers Fast Copy Snip."
-                                                    .to_string()
-                                            } else {
-                                                "Enabled — PrintScreen now triggers Reticle."
-                                                    .to_string()
-                                            }
-                                        } else {
-                                            "Disabled — restored default Windows PrintScreen behavior."
-                                                .to_string()
-                                        },
-                                        is_warning: false,
-                                    });
+                                Err(err) => {
+                                    log::warn!("Failed to reload config: {err}");
+                                    send_toast(&ui_tx, &egui_slot, "Config Error", format!("Could not parse config.json: {err}"), true);
                                 }
-                                wake_ui(&egui_slot);
                             }
-                            Err(err) => {
-                                log::warn!("Failed to toggle PrintScreen override to {desired}: {err}");
-                                print_screen_item.set_checked(!desired);
-                                let _ = ui_tx.send(UiEvent::ShowToast {
-                                    title: "PrintScreen Key".to_string(),
-                                    message: format!(
-                                        "Could not install PrintScreen keyboard hook: {err}"
-                                    ),
-                                    is_warning: true,
-                                });
-                                wake_ui(&egui_slot);
-                            }
-                        }
-                        continue;
-                    }
-                    if msg.message == WM_TOGGLE_SSH_TUNNEL {
-                        let desired = ssh_tunnel_item.is_checked();
-                        let mut updated = config::load_or_create_at(&config_path)
-                            .unwrap_or_else(|_| latest_config.clone());
-                        let is_configured = updated
-                            .ssh_tunnel
-                            .as_ref()
-                            .is_some_and(|t| t.is_configured());
-                        if !is_configured {
-                            ssh_tunnel_item.set_checked(false);
-                            let _ = ui_tx.send(UiEvent::ShowToast {
-                                title: "SSH Proxy Tunnel".to_string(),
-                                message: "Add an \"ssh_tunnel\" entry in config.json first (Open config.json from the tray menu).".to_string(),
-                                is_warning: true,
-                            });
-                            wake_ui(&egui_slot);
                             continue;
                         }
-                        if let Some(ref mut tunnel) = updated.ssh_tunnel {
-                            tunnel.enabled = desired;
+                        WM_SHUTDOWN_TRAY => {
+                            PostQuitMessage(0);
+                            continue;
                         }
-                        let local_port = updated
-                            .ssh_tunnel
-                            .as_ref()
-                            .map(|t| t.local_port)
-                            .unwrap_or(1080);
-                        let host = updated
-                            .ssh_tunnel
-                            .as_ref()
-                            .map(|t| t.host.clone())
-                            .unwrap_or_default();
-                        let save_err = updated.save_to(&config_path).err();
-                        latest_config = updated.clone();
-                        let _ = ui_tx.send(UiEvent::ConfigUpdated {
-                            config: updated,
-                            toast: None,
-                        });
-                        if let Some(err) = save_err {
-                            log::warn!("SSH tunnel toggled, but saving config.json failed: {err}");
-                            let _ = ui_tx.send(UiEvent::ShowToast {
-                                title: "SSH Proxy Tunnel".to_string(),
-                                message: format!(
-                                    "Toggled tunnel, but could not save config.json: {err}"
-                                ),
-                                is_warning: true,
-                            });
-                        } else {
-                            let _ = ui_tx.send(UiEvent::ShowToast {
-                                title: "SSH Proxy Tunnel".to_string(),
-                                message: if desired {
-                                    format!(
-                                        "On — routing Reticle via {host} (127.0.0.1:{local_port})."
-                                    )
-                                } else {
-                                    "Off — hidden SSH tunnel stopped; using direct connection."
-                                        .to_string()
-                                },
-                                is_warning: false,
-                            });
-                        }
-                        wake_ui(&egui_slot);
-                        continue;
-                    }
-                    if msg.message == WM_TOGGLE_AUTOSTART {
-                        // `muda` toggles CheckMenuItem state before emitting MenuEvent.
-                        let desired = auto_start_item.is_checked();
-                        match autostart::set_enabled(desired) {
-                            Ok(()) => {
-                                let mut updated = config::load_or_create_at(&config_path)
-                                    .unwrap_or_else(|_| latest_config.clone());
-                                updated.auto_start = desired;
-                                let save_err = updated.save_to(&config_path).err();
-                                latest_config = updated.clone();
-                                let _ = ui_tx.send(UiEvent::ConfigUpdated {
-                                    config: updated,
-                                    toast: None,
-                                });
-                                if let Some(err) = save_err {
-                                    log::warn!("Auto-start updated in Registry, but config save failed: {err}");
-                                    let _ = ui_tx.send(UiEvent::ShowToast {
-                                        title: "Start with Windows".to_string(),
-                                        message: format!(
-                                            "Updated Windows startup, but could not save config.json: {err}"
-                                        ),
-                                        is_warning: true,
-                                    });
-                                } else {
-                                    let _ = ui_tx.send(UiEvent::ShowToast {
-                                        title: "Start with Windows".to_string(),
-                                        message: if desired {
-                                            "Enabled — Reticle will launch quietly in the tray when you sign in."
-                                                .to_string()
-                                        } else {
-                                            "Disabled — Reticle will no longer start automatically at sign-in."
-                                                .to_string()
-                                        },
-                                        is_warning: false,
-                                    });
-                                }
-                                wake_ui(&egui_slot);
-                            }
-                            Err(err) => {
-                                log::warn!("Failed to toggle auto-start to {desired}: {err}");
-                                auto_start_item.set_checked(!desired);
-                                let _ = ui_tx.send(UiEvent::ShowToast {
-                                    title: "Start with Windows".to_string(),
-                                    message: format!("Could not update Windows startup entry: {err}"),
-                                    is_warning: true,
-                                });
-                                wake_ui(&egui_slot);
-                            }
-                        }
-                        continue;
-                    }
-                    if msg.message == WM_RELOAD_CONFIG {
-                        match config::load_or_create_at(&config_path) {
-                            Ok(new_cfg) => {
-                                latest_config = new_cfg.clone();
-                                let mut warn = None;
-                                match sync_print_screen_hook(
-                                    &mut print_screen_hook,
-                                    new_cfg.override_print_screen,
-                                ) {
-                                    Ok(()) => {
-                                        print_screen_item.set_checked(new_cfg.override_print_screen)
-                                    }
-                                    Err(err) => {
-                                        log::warn!(
-                                            "Failed to sync PrintScreen hook on reload: {err}"
-                                        );
-                                        print_screen_item.set_checked(print_screen_hook.is_some());
-                                        warn = Some(format!("PrintScreen override failed: {err}"));
-                                    }
-                                }
-                                if let Some(hk_warn) = register_and_report(
-                                    &mut hotkey_reg,
-                                    &new_cfg,
-                                    &tray,
-                                    &trigger_item,
-                                    &fast_copy_item,
-                                    &active_hotkey_id,
-                                    &quick_copy_hotkey_id,
-                                    &quick_translate_hotkey_id,
-                                    print_screen_hook.is_some(),
-                                ) {
-                                    warn = Some(match warn {
-                                        Some(existing) => format!("{existing}\n{hk_warn}"),
-                                        None => hk_warn,
-                                    });
-                                }
-                                match autostart::sync(new_cfg.auto_start) {
-                                    Ok(()) => auto_start_item.set_checked(new_cfg.auto_start),
-                                    Err(err) => {
-                                        log::warn!("Failed to sync auto-start on reload: {err}");
-                                        auto_start_item
-                                            .set_checked(autostart::is_enabled().unwrap_or(false));
-                                        let msg = format!("Auto-start sync failed: {err}");
-                                        warn = Some(match warn {
-                                            Some(existing) => format!("{existing}\n{msg}"),
-                                            None => msg,
-                                        });
-                                    }
-                                }
-                                let ssh_on = new_cfg
-                                    .ssh_tunnel
-                                    .as_ref()
-                                    .is_some_and(|t| t.enabled && t.is_configured());
-                                ssh_tunnel_item.set_checked(ssh_on);
-                                let _ = ui_tx.send(UiEvent::ConfigUpdated {
-                                    config: new_cfg,
-                                    toast: warn.or_else(|| {
-                                        Some("Configuration reloaded successfully.".to_string())
-                                    }),
-                                });
-                                wake_ui(&egui_slot);
-                            }
-                            Err(err) => {
-                                log::warn!("Failed to reload config: {err}");
-                                let _ = ui_tx.send(UiEvent::ShowToast {
-                                    title: "Config Error".to_string(),
-                                    message: format!("Could not parse config.json: {err}"),
-                                    is_warning: true,
-                                });
-                                wake_ui(&egui_slot);
-                            }
-                        }
-                        continue;
-                    }
-                    if msg.message == WM_SHUTDOWN_TRAY {
-                        PostQuitMessage(0);
-                        continue;
+                        _ => {}
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);

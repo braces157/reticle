@@ -19,9 +19,9 @@ use crate::snip::toolbar::{
     SEL_ACCENT,
 };
 use egui::{
-    Area, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers,
-    Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Vec2,
-    ViewportBuilder, ViewportCommand, ViewportId,
+    Area, Color32, CornerRadius, CursorIcon, FocusDirection, FontId, Frame, Id, Key, Margin,
+    Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
+    TextureOptions, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{POINT, RECT};
@@ -78,6 +78,7 @@ pub struct SnipOverlaySession {
     reposition_attempts: u8,
     window_phys_rect: ScreenRect,
     active_idle_monitor: ScreenRect,
+    last_cursor_phys: ScreenPt,
     mode_bar_id: Id,
     actions_bar_id: Id,
     draw_bar_id: Id,
@@ -106,16 +107,18 @@ pub struct SnipOverlaySession {
 
 impl SnipOverlaySession {
     pub fn new(ctx: &egui::Context, capture: VirtualScreenCapture, mode: SnipMode) -> Self {
-        let rgba = capture.to_rgba();
-        let color_image = ColorImage::from_rgba_unmultiplied(
-            [capture.width as usize, capture.height as usize],
-            &rgba,
-        );
-        let texture = ctx.load_texture("snip-frozen-desktop", color_image, TextureOptions::NEAREST);
-        let monitors = monitor_rects();
         let initial_bounds = capture.bounds();
-        let windows = visible_windows(initial_bounds);
-        let active_idle_monitor = initial_cursor_monitor(&monitors, initial_bounds);
+        // Run BGRA->ColorImage conversion in parallel with Win32 monitor/window enumeration so
+        // DWM window queries add zero wall-clock latency to snip overlay open.
+        let (color_image, (monitors, windows)) = std::thread::scope(|s| {
+            let win_handle = s.spawn(|| (monitor_rects(), visible_windows(initial_bounds)));
+            let img = capture.to_color_image();
+            let env = win_handle.join().unwrap_or_else(|_| (Vec::new(), Vec::new()));
+            (img, env)
+        });
+        let texture = ctx.load_texture("snip-frozen-desktop", color_image, TextureOptions::NEAREST);
+        let (last_cursor_phys, active_idle_monitor) =
+            initial_cursor_state(&monitors, initial_bounds);
 
         Self {
             capture,
@@ -131,6 +134,7 @@ impl SnipOverlaySession {
             reposition_attempts: 0,
             window_phys_rect: initial_bounds,
             active_idle_monitor,
+            last_cursor_phys,
             mode_bar_id: Id::unique("snip-capture-mode-bar"),
             actions_bar_id: Id::unique("snip-actions-bar"),
             draw_bar_id: Id::unique("snip-draw-tools-bar"),
@@ -359,6 +363,7 @@ impl SnipOverlaySession {
                     && let Some(pos) = hover_pos
                 {
                     let pt = logical_to_phys(pos, canvas, bounds);
+                    self.last_cursor_phys = pt;
                     self.active_idle_monitor = monitor_under_point(pt, &self.monitors, bounds).1;
                 }
 
@@ -449,10 +454,10 @@ impl SnipOverlaySession {
                             }
                         }
                         CaptureShape::Window => {
-                            let preview = if !over_mode_bar
-                                && let Some(pos) = hover_pos
-                            {
-                                let pt = logical_to_phys(pos, canvas, bounds);
+                            let preview = if !over_mode_bar {
+                                let pt = hover_pos
+                                    .map(|pos| logical_to_phys(pos, canvas, bounds))
+                                    .unwrap_or(self.last_cursor_phys);
                                 if let Some(win) = window_under_point(pt, &self.windows) {
                                     Some((win.rect, win.title.clone()))
                                 } else {
@@ -473,7 +478,7 @@ impl SnipOverlaySession {
                                 let target_log =
                                     phys_rect_to_logical(target_phys, canvas, bounds);
                                 paint_dimmed_surround(&painter, canvas, target_log);
-                                paint_window_spotlight_frame(&painter, target_log);
+                                paint_window_spotlight_frame(&painter, target_log, canvas);
                                 paint_window_spotlight_tag(
                                     &painter,
                                     target_log,
@@ -502,7 +507,7 @@ impl SnipOverlaySession {
                             };
                             let mon_log = phys_rect_to_logical(target_mon, canvas, bounds);
                             paint_dimmed_surround(&painter, canvas, mon_log);
-                            paint_window_spotlight_frame(&painter, mon_log);
+                            paint_window_spotlight_frame(&painter, mon_log, canvas);
                             let label = if self.monitors.len() > 1 {
                                 format!("Display {idx}")
                             } else {
@@ -514,6 +519,25 @@ impl SnipOverlaySession {
                                 target_mon,
                                 canvas,
                                 &label,
+                            );
+                        }
+                        CaptureShape::AllDisplays => {
+                            if self.monitors.is_empty() {
+                                paint_window_spotlight_frame(&painter, canvas, canvas);
+                            } else {
+                                for &mon in &self.monitors {
+                                    let mon_log = phys_rect_to_logical(mon, canvas, bounds);
+                                    paint_window_spotlight_frame(&painter, mon_log, canvas);
+                                }
+                            }
+                            let tag_mon_log =
+                                phys_rect_to_logical(self.active_idle_monitor, canvas, bounds);
+                            paint_window_spotlight_tag(
+                                &painter,
+                                tag_mon_log,
+                                bounds,
+                                canvas,
+                                "All Displays",
                             );
                         }
                     }
@@ -671,6 +695,19 @@ impl SnipOverlaySession {
         triggered_cmd.map(|cmd| self.finalize_command(cmd))
     }
 
+    fn shape_click_target(&self, pt: ScreenPt, bounds: ScreenRect) -> Option<ScreenRect> {
+        match self.capture_shape {
+            CaptureShape::Area => None,
+            CaptureShape::Window => Some(
+                window_under_point(pt, &self.windows)
+                    .map(|w| w.rect)
+                    .unwrap_or_else(|| monitor_under_point(pt, &self.monitors, bounds).1),
+            ),
+            CaptureShape::FullScreen => Some(monitor_under_point(pt, &self.monitors, bounds).1),
+            CaptureShape::AllDisplays => Some(bounds),
+        }
+    }
+
     fn lock_selection(&mut self, rect: ScreenRect, bounds: ScreenRect) -> Option<SnipCommand> {
         let clamped = rect.clamp_to(bounds);
         if !clamped.is_valid_snip() {
@@ -825,24 +862,45 @@ impl SnipOverlaySession {
         }
 
         if matches!(self.stage, OverlayStage::Idle) {
-            let (a, w, f, enter) = ctx.input(|i| {
+            let (tab_next, tab_prev, a, w, f, enter) = ctx.input_mut(|i| {
                 let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+                let tab_prev =
+                    plain && i.modifiers.shift && i.consume_key(Modifiers::SHIFT, Key::Tab);
+                let tab_next =
+                    plain && !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Tab);
                 (
+                    tab_next,
+                    tab_prev,
                     plain && i.key_pressed(Key::A),
                     plain && i.key_pressed(Key::W),
                     plain && i.key_pressed(Key::F),
-                    i.key_pressed(Key::Enter),
+                    plain && i.consume_key(Modifiers::NONE, Key::Enter),
                 )
             });
             let bounds = self.window_phys_rect;
-            if a {
+            if tab_next || tab_prev {
+                self.capture_shape = self
+                    .capture_shape
+                    .cycle(self.monitors.len() > 1, tab_prev);
+                // Cancel egui's built-in Tab focus traversal so mode-bar buttons never steal
+                // focus or intercept a subsequent Enter key press.
+                ctx.memory_mut(|m| {
+                    m.move_focus(FocusDirection::None);
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                return None;
+            } else if a {
                 self.capture_shape = CaptureShape::Area;
             } else if w {
                 self.capture_shape = CaptureShape::Window;
             } else if f {
                 return self.activate_capture_shape(CaptureShape::FullScreen, bounds);
-            } else if enter && self.capture_shape == CaptureShape::FullScreen {
-                return self.lock_selection(self.active_idle_monitor, bounds);
+            } else if enter
+                && let Some(target) = self.shape_click_target(self.last_cursor_phys, bounds)
+            {
+                return self.lock_selection(target, bounds);
             }
             return None;
         }
@@ -972,7 +1030,9 @@ impl SnipOverlaySession {
         let cursor_icon = match self.stage {
             OverlayStage::Idle => match self.capture_shape {
                 CaptureShape::Area => CursorIcon::Crosshair,
-                CaptureShape::Window | CaptureShape::FullScreen => CursorIcon::PointingHand,
+                CaptureShape::Window | CaptureShape::FullScreen | CaptureShape::AllDisplays => {
+                    CursorIcon::PointingHand
+                }
             },
             OverlayStage::Selecting { .. } => CursorIcon::Crosshair,
             OverlayStage::Adjusting { rect, drag } => {
@@ -1053,26 +1113,13 @@ impl SnipOverlaySession {
             OverlayStage::Idle => {
                 if primary_pressed && let Some(pos) = interact_pos {
                     let pt = logical_to_phys(pos, canvas, bounds);
-                    match self.capture_shape {
-                        CaptureShape::Area => {
-                            self.stage = OverlayStage::Selecting {
-                                anchor: pt,
-                                current: pt,
-                            };
-                        }
-                        CaptureShape::Window => {
-                            let target = window_under_point(pt, &self.windows)
-                                .map(|w| w.rect)
-                                .unwrap_or_else(|| {
-                                    monitor_under_point(pt, &self.monitors, bounds).1
-                                });
-                            return self.lock_selection(target, bounds);
-                        }
-                        CaptureShape::FullScreen => {
-                            let target = monitor_under_point(pt, &self.monitors, bounds).1;
-                            return self.lock_selection(target, bounds);
-                        }
+                    if let Some(target) = self.shape_click_target(pt, bounds) {
+                        return self.lock_selection(target, bounds);
                     }
+                    self.stage = OverlayStage::Selecting {
+                        anchor: pt,
+                        current: pt,
+                    };
                 }
             }
             OverlayStage::Selecting {
@@ -1150,27 +1197,14 @@ impl SnipOverlaySession {
                             };
                         }
                     } else if self.active_tool.is_none() {
-                        match self.capture_shape {
-                            CaptureShape::Area => {
-                                self.doc = AnnotationDoc::default();
-                                self.stage = OverlayStage::Selecting {
-                                    anchor: pt,
-                                    current: pt,
-                                };
-                            }
-                            CaptureShape::Window => {
-                                let target = window_under_point(pt, &self.windows)
-                                    .map(|w| w.rect)
-                                    .unwrap_or_else(|| {
-                                        monitor_under_point(pt, &self.monitors, bounds).1
-                                    });
-                                return self.lock_selection(target, bounds);
-                            }
-                            CaptureShape::FullScreen => {
-                                let target = monitor_under_point(pt, &self.monitors, bounds).1;
-                                return self.lock_selection(target, bounds);
-                            }
+                        if let Some(target) = self.shape_click_target(pt, bounds) {
+                            return self.lock_selection(target, bounds);
                         }
+                        self.doc = AnnotationDoc::default();
+                        self.stage = OverlayStage::Selecting {
+                            anchor: pt,
+                            current: pt,
+                        };
                     }
                 }
             }
@@ -1339,13 +1373,20 @@ pub fn hide_overlay_viewport(ctx: &egui::Context) {
     ctx.send_viewport_cmd_to(overlay_viewport_id(), ViewportCommand::Visible(false));
 }
 
-fn initial_cursor_monitor(monitors: &[ScreenRect], fallback: ScreenRect) -> ScreenRect {
+fn initial_cursor_state(monitors: &[ScreenRect], fallback: ScreenRect) -> (ScreenPt, ScreenRect) {
     let mut pt = POINT::default();
     // SAFETY: Standard read-only Win32 cursor position query.
     if unsafe { GetCursorPos(&mut pt).is_ok() } {
-        return monitor_under_point(ScreenPt { x: pt.x, y: pt.y }, monitors, fallback).1;
+        let cursor = ScreenPt { x: pt.x, y: pt.y };
+        let mon = monitor_under_point(cursor, monitors, fallback).1;
+        return (cursor, mon);
     }
-    monitors.first().copied().unwrap_or(fallback)
+    let mon = monitors.first().copied().unwrap_or(fallback);
+    let center = ScreenPt {
+        x: mon.x + mon.width / 2,
+        y: mon.y + mon.height / 2,
+    };
+    (center, mon)
 }
 
 pub(crate) fn paint_resize_handles(
@@ -1375,18 +1416,15 @@ pub(crate) fn paint_resize_handles(
                 painter.circle_filled(center, outer_r, SEL_ACCENT);
                 painter.circle_filled(center, inner_r, Color32::WHITE);
             }
-            // Top & bottom midpoints: crisp horizontal pill grips
-            ResizeHandle::N | ResizeHandle::S => {
-                if !show_h_edges {
+            // Edge midpoints: crisp horizontal (N/S) or vertical (E/W) pill grips
+            ResizeHandle::N | ResizeHandle::S | ResizeHandle::E | ResizeHandle::W => {
+                let horiz = matches!(handle, ResizeHandle::N | ResizeHandle::S);
+                if (horiz && !show_h_edges) || (!horiz && !show_v_edges) {
                     continue;
                 }
-                let size = if is_active {
-                    Vec2::new(18.0, 5.6)
-                } else {
-                    Vec2::new(14.0, 4.6)
-                };
+                let (long, short) = if is_active { (18.0, 5.6) } else { (14.0, 4.6) };
+                let size = if horiz { Vec2::new(long, short) } else { Vec2::new(short, long) };
                 let pill = Rect::from_center_size(center, size);
-                let radius = CornerRadius::same(3);
                 if is_active {
                     painter.rect_filled(pill.expand(2.5), CornerRadius::same(5), glow_col);
                 } else {
@@ -1396,31 +1434,7 @@ pub(crate) fn paint_resize_handles(
                         shadow_col,
                     );
                 }
-                painter.rect_filled(pill, radius, SEL_ACCENT);
-                painter.rect_filled(pill.shrink(1.25), CornerRadius::same(2), Color32::WHITE);
-            }
-            // Left & right midpoints: crisp vertical pill grips
-            ResizeHandle::E | ResizeHandle::W => {
-                if !show_v_edges {
-                    continue;
-                }
-                let size = if is_active {
-                    Vec2::new(5.6, 18.0)
-                } else {
-                    Vec2::new(4.6, 14.0)
-                };
-                let pill = Rect::from_center_size(center, size);
-                let radius = CornerRadius::same(3);
-                if is_active {
-                    painter.rect_filled(pill.expand(2.5), CornerRadius::same(5), glow_col);
-                } else {
-                    painter.rect_filled(
-                        pill.translate(Vec2::new(0.0, 0.8)).expand(1.0),
-                        CornerRadius::same(4),
-                        shadow_col,
-                    );
-                }
-                painter.rect_filled(pill, radius, SEL_ACCENT);
+                painter.rect_filled(pill, CornerRadius::same(3), SEL_ACCENT);
                 painter.rect_filled(pill.shrink(1.25), CornerRadius::same(2), Color32::WHITE);
             }
         }
@@ -1532,5 +1546,160 @@ mod tests {
         assert!((sub.max.x - 1.0).abs() < 1e-5);
         assert!((sub.min.y - 0.0).abs() < 1e-5);
         assert!((sub.max.y - (1800.0 / 1920.0)).abs() < 1e-5);
+    }
+
+    fn make_test_session(
+        ctx: &egui::Context,
+        monitors: Vec<ScreenRect>,
+        windows: Vec<WindowCandidate>,
+        mode: SnipMode,
+    ) -> SnipOverlaySession {
+        let bounds = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+        };
+        let capture = VirtualScreenCapture {
+            origin_x: bounds.x,
+            origin_y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            bgra: vec![0u8; (bounds.width * bounds.height * 4) as usize],
+        };
+        let mut session = SnipOverlaySession::new(ctx, capture, mode);
+        session.monitors = monitors;
+        session.windows = windows;
+        session.window_phys_rect = bounds;
+        session.active_idle_monitor = session.monitors.first().copied().unwrap_or(bounds);
+        session.last_cursor_phys = ScreenPt { x: 50, y: 50 };
+        session
+    }
+
+    fn press_key(
+        ctx: &egui::Context,
+        session: &mut SnipOverlaySession,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> Option<SnipCommand> {
+        let mut cmd = None;
+        let raw = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            cmd = session.handle_keyboard(ui.ctx());
+            let _ = render_capture_mode_bar(ui, session.capture_shape, session.monitors.len().max(1));
+        });
+        out.textures_delta.clear();
+        cmd
+    }
+
+    #[test]
+    fn tab_cycles_capture_modes_without_auto_locking_single_monitor_fullscreen() {
+        let ctx = egui::Context::default();
+        let mon = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+        };
+        let mut session = make_test_session(&ctx, vec![mon], vec![], SnipMode::QuickCopy);
+        assert_eq!(session.capture_shape, CaptureShape::Area);
+
+        // Tab: Area -> Window
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::Window);
+        assert_eq!(session.stage, OverlayStage::Idle);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "Tab must not move egui keyboard focus onto mode-bar buttons"
+        );
+
+        // Tab: Window -> FullScreen (must preview in Idle, NOT auto-copy/lock on QuickCopy!)
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
+        assert_eq!(session.stage, OverlayStage::Idle);
+
+        // Alt+Tab must NOT change capture mode
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::ALT), None);
+        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
+
+        // Tab: FullScreen -> Area (wraps on single monitor)
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::Area);
+
+        // Shift+Tab: Area -> FullScreen, then Enter confirms QuickCopy
+        assert_eq!(
+            press_key(&ctx, &mut session, Key::Tab, Modifiers::SHIFT),
+            None
+        );
+        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
+        assert_eq!(
+            press_key(&ctx, &mut session, Key::Enter, Modifiers::NONE),
+            Some(SnipCommand::CopyImage)
+        );
+        assert_eq!(session.stage.selection_rect(), Some(mon));
+    }
+
+    #[test]
+    fn tab_includes_all_displays_on_multi_monitor_and_enter_captures_window() {
+        let ctx = egui::Context::default();
+        let mon1 = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 180,
+        };
+        let mon2 = ScreenRect {
+            x: 160,
+            y: 0,
+            width: 160,
+            height: 180,
+        };
+        let win = WindowCandidate {
+            rect: ScreenRect {
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 80,
+            },
+            title: "Editor".to_string(),
+        };
+        let mut session = make_test_session(
+            &ctx,
+            vec![mon1, mon2],
+            vec![win.clone()],
+            SnipMode::Interactive,
+        );
+
+        // Area -> Window -> FullScreen -> AllDisplays -> Area
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::Window);
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::AllDisplays);
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::Area);
+
+        // Tab to Window and press Enter -> locks the window under last_cursor_phys
+        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
+        assert_eq!(session.capture_shape, CaptureShape::Window);
+        assert_eq!(
+            press_key(&ctx, &mut session, Key::Enter, Modifiers::NONE),
+            None
+        );
+        assert_eq!(session.stage.selection_rect(), Some(win.rect));
     }
 }

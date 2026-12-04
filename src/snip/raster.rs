@@ -112,22 +112,24 @@ pub fn composite_annotations(cropped: &mut CroppedImage, doc: &AnnotationDoc) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn blend_pixel(cropped: &mut CroppedImage, x: i32, y: i32, color: [u8; 4], coverage: f32) {
     if x < 0 || y < 0 || x >= cropped.width as i32 || y >= cropped.height as i32 {
         return;
     }
-    let alpha = ((color[3] as f32 / 255.0) * coverage).clamp(0.0, 1.0);
-    if alpha <= 0.001 {
+    let a = ((color[3] as f32 * coverage).round() as i32).clamp(0, 255) as u32;
+    if a == 0 {
         return;
     }
     let idx = ((y as usize) * (cropped.width as usize) + (x as usize)) * 4;
-    let inv = 1.0 - alpha;
-    cropped.rgba[idx] = (color[0] as f32 * alpha + cropped.rgba[idx] as f32 * inv).round() as u8;
-    cropped.rgba[idx + 1] =
-        (color[1] as f32 * alpha + cropped.rgba[idx + 1] as f32 * inv).round() as u8;
-    cropped.rgba[idx + 2] =
-        (color[2] as f32 * alpha + cropped.rgba[idx + 2] as f32 * inv).round() as u8;
+    if a == 255 {
+        cropped.rgba[idx..idx + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+        return;
+    }
+    let inv = 255 - a;
+    for (dst, &src) in cropped.rgba[idx..idx + 3].iter_mut().zip(&color[..3]) {
+        *dst = ((src as u32 * a + *dst as u32 * inv + 127) / 255) as u8;
+    }
     cropped.rgba[idx + 3] = 255;
 }
 
@@ -151,30 +153,24 @@ fn apply_mosaic(
         let mut bx = x0;
         while bx < x1 {
             let bx_end = (bx + block).min(x1);
-            let mut sum_r = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_b = 0u64;
-            let mut count = 0u64;
+            let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
             for py in by..by_end {
-                for px in bx..bx_end {
-                    let idx = (py as usize * w + px as usize) * 4;
-                    sum_r += cropped.rgba[idx] as u64;
-                    sum_g += cropped.rgba[idx + 1] as u64;
-                    sum_b += cropped.rgba[idx + 2] as u64;
+                let row = &cropped.rgba[(py as usize * w + bx as usize) * 4
+                    ..(py as usize * w + bx_end as usize) * 4];
+                for px in row.as_chunks::<4>().0 {
+                    sr += px[0] as u64;
+                    sg += px[1] as u64;
+                    sb += px[2] as u64;
                     count += 1;
                 }
             }
-            if let Some(avg_r) = sum_r.checked_div(count) {
-                let avg = [
-                    avg_r as u8,
-                    (sum_g / count) as u8,
-                    (sum_b / count) as u8,
-                    255,
-                ];
+            if let Some(avg_r) = sr.checked_div(count) {
+                let avg = [avg_r as u8, (sg / count) as u8, (sb / count) as u8, 255];
                 for py in by..by_end {
-                    for px in bx..bx_end {
-                        let idx = (py as usize * w + px as usize) * 4;
-                        cropped.rgba[idx..idx + 4].copy_from_slice(&avg);
+                    let row = &mut cropped.rgba[(py as usize * w + bx as usize) * 4
+                        ..(py as usize * w + bx_end as usize) * 4];
+                    for px in row.as_chunks_mut::<4>().0 {
+                        *px = avg;
                     }
                 }
             }
@@ -194,44 +190,66 @@ fn draw_rect_stroke(
     stroke: f32,
 ) {
     let half = stroke * 0.5;
-    let min_x = (x1 - half - 1.0).floor() as i32;
-    let max_x = (x2 + half + 1.0).ceil() as i32;
-    let min_y = (y1 - half - 1.0).floor() as i32;
-    let max_y = (y2 + half + 1.0).ceil() as i32;
+    let margin = half + 1.0;
+    let max_w = cropped.width as i32 - 1;
+    let max_h = cropped.height as i32 - 1;
+    let min_x = ((x1 - margin).floor() as i32).clamp(0, max_w);
+    let max_x = ((x2 + margin).ceil() as i32).clamp(0, max_w);
+    let min_y = ((y1 - margin).floor() as i32).clamp(0, max_h);
+    let max_y = ((y2 + margin).ceil() as i32).clamp(0, max_h);
+    // Skip empty interior pixels completely for large rectangles.
+    let inner_x0 = (x1 + margin).ceil() as i32;
+    let inner_x1 = (x2 - margin).floor() as i32;
+    let inner_y0 = (y1 + margin).ceil() as i32;
+    let inner_y1 = (y2 - margin).floor() as i32;
+
+    let plot = |cropped: &mut CroppedImage, x: i32, y: i32| {
+        let fx = x as f32 + 0.5;
+        let fy = y as f32 + 0.5;
+        let dx = (x1 - fx).max(0.0).max(fx - x2);
+        let dy = (y1 - fy).max(0.0).max(fy - y2);
+        let edge_dist = if dx > 0.0 || dy > 0.0 {
+            (dx * dx + dy * dy).sqrt()
+        } else {
+            (fx - x1).min(x2 - fx).min(fy - y1).min(y2 - fy).max(0.0)
+        };
+        let cov = (half + 0.5 - edge_dist).clamp(0.0, 1.0);
+        if cov > 0.0 {
+            blend_pixel(cropped, x, y, color, cov);
+        }
+    };
 
     for y in min_y..=max_y {
-        let fy = y as f32 + 0.5;
-        for x in min_x..=max_x {
-            let fx = x as f32 + 0.5;
-            let dx = (x1 - fx).max(0.0).max(fx - x2);
-            let dy = (y1 - fy).max(0.0).max(fy - y2);
-            let outside_dist = (dx * dx + dy * dy).sqrt();
-            let inside_dist = (fx - x1).min(x2 - fx).min(fy - y1).min(y2 - fy);
-            let edge_dist = if outside_dist > 0.0 {
-                outside_dist
-            } else {
-                inside_dist.max(0.0)
-            };
-            let cov = (half + 0.5 - edge_dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(cropped, x, y, color, cov);
+        if y >= inner_y0 && y <= inner_y1 && inner_x0 <= inner_x1 {
+            for x in min_x..inner_x0.min(max_x + 1) {
+                plot(cropped, x, y);
+            }
+            for x in (inner_x1 + 1).max(min_x)..=max_x {
+                plot(cropped, x, y);
+            }
+        } else {
+            for x in min_x..=max_x {
+                plot(cropped, x, y);
             }
         }
     }
 }
 
 fn draw_filled_disc(cropped: &mut CroppedImage, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
-    let min_x = (cx - radius - 1.0).floor() as i32;
-    let max_x = (cx + radius + 1.0).ceil() as i32;
-    let min_y = (cy - radius - 1.0).floor() as i32;
-    let max_y = (cy + radius + 1.0).ceil() as i32;
+    let r_lim = radius + 0.5;
+    let r_lim_sq = r_lim * r_lim;
+    let min_x = ((cx - radius - 1.0).floor() as i32).max(0);
+    let max_x = ((cx + radius + 1.0).ceil() as i32).min(cropped.width as i32 - 1);
+    let min_y = ((cy - radius - 1.0).floor() as i32).max(0);
+    let max_y = ((cy + radius + 1.0).ceil() as i32).min(cropped.height as i32 - 1);
     for y in min_y..=max_y {
+        let dy = (y as f32 + 0.5) - cy;
+        let dy2 = dy * dy;
         for x in min_x..=max_x {
             let dx = (x as f32 + 0.5) - cx;
-            let dy = (y as f32 + 0.5) - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
+            let dist_sq = dx * dx + dy2;
+            if dist_sq < r_lim_sq {
+                let cov = (r_lim - dist_sq.sqrt()).clamp(0.0, 1.0);
                 blend_pixel(cropped, x, y, color, cov);
             }
         }
@@ -247,29 +265,30 @@ fn draw_thick_segment(
     radius: f32,
     color: [u8; 4],
 ) {
-    let min_x = (x1.min(x2) - radius - 1.0).floor() as i32;
-    let max_x = (x1.max(x2) + radius + 1.0).ceil() as i32;
-    let min_y = (y1.min(y2) - radius - 1.0).floor() as i32;
-    let max_y = (y1.max(y2) + radius + 1.0).ceil() as i32;
+    let r_lim = radius + 0.5;
+    let r_lim_sq = r_lim * r_lim;
+    let min_x = ((x1.min(x2) - radius - 1.0).floor() as i32).max(0);
+    let max_x = ((x1.max(x2) + radius + 1.0).ceil() as i32).min(cropped.width as i32 - 1);
+    let min_y = ((y1.min(y2) - radius - 1.0).floor() as i32).max(0);
+    let max_y = ((y1.max(y2) + radius + 1.0).ceil() as i32).min(cropped.height as i32 - 1);
 
     let vx = x2 - x1;
     let vy = y2 - y1;
     let len_sq = vx * vx + vy * vy;
+    let inv_len_sq = if len_sq > 1e-6 { 1.0 / len_sq } else { 0.0 };
 
     for y in min_y..=max_y {
         let py = y as f32 + 0.5;
+        let dpy = py - y1;
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
-            let t = if len_sq > 1e-6 {
-                (((px - x1) * vx + (py - y1) * vy) / len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let cx = x1 + vx * t;
-            let cy = y1 + vy * t;
-            let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
+            let dpx = px - x1;
+            let t = ((dpx * vx + dpy * vy) * inv_len_sq).clamp(0.0, 1.0);
+            let rx = dpx - vx * t;
+            let ry = dpy - vy * t;
+            let dist_sq = rx * rx + ry * ry;
+            if dist_sq < r_lim_sq {
+                let cov = (r_lim - dist_sq.sqrt()).clamp(0.0, 1.0);
                 blend_pixel(cropped, x, y, color, cov);
             }
         }

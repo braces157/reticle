@@ -68,7 +68,7 @@ pub fn render_capture_mode_bar(
                 ui,
                 active_shape == CaptureShape::Area,
                 true,
-                "Area snip (A)",
+                "Area snip (A · Tab)",
                 paint_area_icon,
             ) {
                 event = Some(ModeBarEvent::SelectShape(CaptureShape::Area));
@@ -77,7 +77,7 @@ pub fn render_capture_mode_bar(
                 ui,
                 active_shape == CaptureShape::Window,
                 true,
-                "Window snip (W)",
+                "Window snip (W · Tab)",
                 paint_window_icon,
             ) {
                 event = Some(ModeBarEvent::SelectShape(CaptureShape::Window));
@@ -87,9 +87,9 @@ pub fn render_capture_mode_bar(
                 active_shape == CaptureShape::FullScreen,
                 true,
                 if monitor_count > 1 {
-                    "Full Screen — click a display (F)"
+                    "Full Screen — click a display (F · Tab)"
                 } else {
-                    "Full Screen (F)"
+                    "Full Screen (F · Tab)"
                 },
                 paint_monitor_icon,
             ) {
@@ -97,9 +97,13 @@ pub fn render_capture_mode_bar(
             }
             if square_icon_btn(
                 ui,
-                false,
+                active_shape == CaptureShape::AllDisplays,
                 true,
-                "All displays combined",
+                if monitor_count > 1 {
+                    "All displays combined (Tab)"
+                } else {
+                    "All displays combined"
+                },
                 paint_all_displays_icon,
             ) {
                 event = Some(ModeBarEvent::CaptureAllDisplays);
@@ -371,14 +375,13 @@ fn labeled_action_btn(
     tooltip: &str,
     paint_icon: fn(&egui::Painter, Pos2, Color32),
 ) -> bool {
-    let font = FontId::proportional(13.0);
-    let measure = ui
+    let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+        .layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::PLACEHOLDER);
     let pad_x = 12.0;
     let icon_w = 16.0;
     let gap = 8.0;
-    let width = pad_x * 2.0 + icon_w + gap + measure.size().x;
+    let width = pad_x * 2.0 + icon_w + gap + galley.size().x;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let hovered = response.hovered();
     let down = response.is_pointer_button_down_on();
@@ -400,28 +403,19 @@ fn labeled_action_btn(
         } else {
             Color32::TRANSPARENT
         };
-        let ink = if hovered {
-            Color32::WHITE
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        (fill, ink)
+        (fill, if hovered { Color32::WHITE } else { theme::TEXT_SECONDARY })
     };
 
     let p = ui.painter();
     if bg != Color32::TRANSPARENT {
         p.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), bg);
     }
-
-    let icon_center = Pos2::new(rect.left() + pad_x + icon_w * 0.5, rect.center().y);
-    paint_icon(p, icon_center, fg);
-
-    let galley = p.layout_no_wrap(label.to_string(), font, fg);
-    let text_pos = Pos2::new(
-        rect.left() + pad_x + icon_w + gap,
-        rect.center().y - galley.size().y * 0.5,
+    paint_icon(p, Pos2::new(rect.left() + pad_x + icon_w * 0.5, rect.center().y), fg);
+    p.galley(
+        Pos2::new(rect.left() + pad_x + icon_w + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
     );
-    p.galley(text_pos, galley, fg);
 
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -495,7 +489,7 @@ fn toolbar_divider(ui: &mut egui::Ui) {
 
 // ---------- Crisp 18x18 vector icons matching mock2.html SVG geometry ----------
 
-fn paint_area_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+pub(crate) fn paint_area_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.6, fg);
     let b = Rect::from_center_size(c, Vec2::splat(13.0));
     let arm = 3.5;
@@ -555,14 +549,14 @@ fn paint_stopwatch_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     );
 }
 
-fn paint_close_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+pub(crate) fn paint_close_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.6, fg);
     let r = 4.6;
     p.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], s);
     p.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], s);
 }
 
-fn paint_pin_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+pub(crate) fn paint_pin_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.5, fg);
     p.line_segment([Pos2::new(c.x - 3.2, c.y - 5.5), Pos2::new(c.x + 3.2, c.y - 5.5)], s);
     p.line_segment([Pos2::new(c.x - 2.3, c.y - 5.2), Pos2::new(c.x - 3.0, c.y + 0.5)], s);
@@ -571,7 +565,7 @@ fn paint_pin_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     p.line_segment([Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x, c.y + 6.2)], s);
 }
 
-fn paint_download_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+pub(crate) fn paint_download_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.6, fg);
     p.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 2.2)], s);
     p.line_segment([Pos2::new(c.x - 3.8, c.y - 1.5), Pos2::new(c.x, c.y + 2.5)], s);
@@ -669,7 +663,7 @@ fn paint_pen_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     }
 }
 
-fn paint_highlight_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+pub(crate) fn paint_highlight_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.5, fg);
     // Clean angled chisel highlighter outline matching mock2.html
     let pts = [
@@ -745,20 +739,26 @@ pub fn paint_dimmed_surround(painter: &egui::Painter, canvas: Rect, sel: Rect) {
     }
 }
 
-/// Paints the v2 `.spot` window/display spotlight: soft outer vermilion halo + 2px rounded border.
-pub fn paint_window_spotlight_frame(painter: &egui::Painter, target_log: Rect) {
+/// Paints the v2 `.spot` window/display spotlight: soft vermilion halo + 2px border.
+/// Uses inset square strokes whenever `target_log` touches the canvas edges so Full Screen
+/// and maximized-window frames are never clipped off-screen.
+pub fn paint_window_spotlight_frame(painter: &egui::Painter, target_log: Rect, canvas: Rect) {
+    let touches_edge = target_log.left() <= canvas.left() + 2.0
+        || target_log.top() <= canvas.top() + 2.0
+        || target_log.right() >= canvas.right() - 2.0
+        || target_log.bottom() >= canvas.bottom() - 2.0;
+    let (radius, kind) = if touches_edge {
+        (CornerRadius::ZERO, StrokeKind::Inside)
+    } else {
+        (CornerRadius::same(theme::RADIUS_MD), StrokeKind::Outside)
+    };
     painter.rect_stroke(
         target_log,
-        CornerRadius::same(theme::RADIUS_MD),
+        radius,
         Stroke::new(6.0, Color32::from_rgba_unmultiplied(255, 77, 46, 38)),
-        StrokeKind::Outside,
+        kind,
     );
-    painter.rect_stroke(
-        target_log,
-        CornerRadius::same(theme::RADIUS_MD),
-        Stroke::new(2.0, SEL_ACCENT),
-        StrokeKind::Outside,
-    );
+    painter.rect_stroke(target_log, radius, Stroke::new(2.0, SEL_ACCENT), kind);
 }
 
 /// Paints the v2 `.tag` window badge `8px` above `target_log.top()`, aligned to `target_log.left()`:
