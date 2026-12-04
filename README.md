@@ -4,6 +4,9 @@
   <p><strong>Native Rust snipping, floating pins, annotations, offline OCR, and BYOK AI translation for Windows.</strong></p>
 
   <p>
+    <a href="https://github.com/braces157/reticle/releases/latest">
+      <img src="https://img.shields.io/github/v/release/braces157/reticle?style=flat&color=ff4d2e&label=release" alt="Latest Release" />
+    </a>
     <a href="https://github.com/braces157/reticle/actions/workflows/ci.yml">
       <img src="https://github.com/braces157/reticle/actions/workflows/ci.yml/badge.svg" alt="CI" />
     </a>
@@ -13,11 +16,39 @@
       <img src="https://img.shields.io/badge/license-MIT-0a0a0a?style=flat" alt="MIT License" />
     </a>
   </p>
+
+  <p>
+    <a href="https://github.com/braces157/reticle/releases/latest"><strong>Download Reticle for Windows (.exe)</strong></a>
+  </p>
+
+  <br />
+  <img src="assets/screenshots/snip-overlay.png" alt="Reticle Snip & Annotate Overlay" width="880" />
 </div>
 
 ---
 
-Reticle is a single-binary, system-tray screenshot and screen-reading utility for Windows written in pure Rust (`eframe` / `egui` + Win32 GDI + DWM + `Windows.Media.Ocr`). Press one global hotkey to freeze your monitors with zero white flash, snip, annotate, pin floating references on top of any app, extract full text offline, or translate and explain code with your own AI API key.
+Reticle is a single-binary, system-tray screenshot and screen-reading utility for Windows written in pure Rust (`eframe` / `egui` + Win32 GDI + DWM + `Windows.Media.Ocr`). Press one global hotkey to freeze your monitors with zero white flash, press `Tab` to switch between Area, Window, Full Screen, and All Displays, annotate, pin floating references on top of any app, extract full text offline, or translate and explain code with your own AI API key.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td colspan="2" align="center">
+      <strong>Tab Capture Mode Switching — Window Spotlight</strong><br />
+      <img src="assets/screenshots/window-mode.png" alt="Reticle Window Capture Mode" width="840" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Offline OCR Viewer & Smart Formatter</strong><br />
+      <img src="assets/screenshots/ocr-popover.png" alt="Reticle Offline OCR Popover" width="380" />
+    </td>
+    <td align="center" width="50%">
+      <strong>BYOK AI Code Explain & Follow-Up</strong><br />
+      <img src="assets/screenshots/explain-popover.png" alt="Reticle AI Explain Popover" width="380" />
+    </td>
+  </tr>
+</table>
 
 ## Highlights
 
@@ -35,7 +66,8 @@ Reticle is a single-binary, system-tray screenshot and screen-reading utility fo
 | :--- | :--- | :--- |
 | Global | `Alt+O` (configurable) | Start normal interactive snip overlay |
 | Global | `PrintScreen` (configurable, `quick_copy_hotkey`) | Fast copy screenshot — drag or click to immediately copy image |
-| Snip Overlay (Idle) | `A` / `W` / `F` | Switch capture mode: Area / Window / Full Screen |
+| Snip Overlay (Idle) | `Tab` / `Shift+Tab` | Cycle capture mode (Area / Window / Full Screen / All Displays) |
+| Snip Overlay (Idle) | `A` / `W` / `F` | Jump directly to Area / Window / Full Screen (`Enter` confirms) |
 | Snip Overlay | `1`–`6` | Toggle Rect, Arrow, Pen, Highlighter, Mosaic, Text |
 | Snip Overlay | `Arrow` / `Shift+Arrow` | Nudge selection `1px` / `10px` |
 | Snip Overlay | `Enter` / `Ctrl+C` | Copy annotated image to clipboard |
