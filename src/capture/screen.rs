@@ -1,7 +1,7 @@
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::{resize, FilterType};
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use thiserror::Error;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -123,8 +123,12 @@ impl CroppedImage {
 }
 
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CaptureError> {
-    let mut png_bytes = Vec::with_capacity((width as usize) * (height as usize));
-    let encoder = PngEncoder::new(&mut png_bytes);
+    let mut png_bytes = Vec::with_capacity(((width as usize) * (height as usize)) / 2);
+    let encoder = PngEncoder::new_with_quality(
+        &mut png_bytes,
+        CompressionType::Fast,
+        PngFilterType::Sub,
+    );
     encoder
         .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| CaptureError::PngEncode(e.to_string()))?;
@@ -144,22 +148,18 @@ pub fn encode_rgba_to_vision_jpeg(
         let scale = (MAX_VISION_EDGE as f32 / width.max(height) as f32).min(1.0);
         let target_w = ((width as f32 * scale).round() as u32).max(1);
         let target_h = ((height as f32 * scale).round() as u32).max(1);
-        let src = RgbaImage::from_raw(width, height, rgba.to_vec())
+        let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
             .ok_or_else(|| CaptureError::PngEncode("invalid RGBA buffer length".to_string()))?;
         let resized = resize(&src, target_w, target_h, FilterType::Triangle);
         let mut rgb = Vec::with_capacity((target_w as usize) * (target_h as usize) * 3);
         for px in resized.as_raw().as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
+            rgb.extend_from_slice(&px[..3]);
         }
         (target_w, target_h, rgb)
     } else {
         let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
         for px in rgba.as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
+            rgb.extend_from_slice(&px[..3]);
         }
         (width, height, rgb)
     };
@@ -189,22 +189,17 @@ impl VirtualScreenCapture {
         }
     }
 
-    /// Converts the full virtual desktop capture from BGRA to opaque RGBA for GPU upload.
-    pub fn to_rgba(&self) -> Vec<u8> {
-        let mut rgba = vec![0u8; self.bgra.len()];
-        for (src, dst) in self
+    /// Converts the full virtual desktop capture directly from BGRA into an `egui::ColorImage`
+    /// in a single pass, avoiding a 30MB+ intermediate RGBA allocation + copy on HiDPI multi-monitor setups.
+    pub fn to_color_image(&self) -> egui::ColorImage {
+        let pixels = self
             .bgra
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
-        {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
-        rgba
+            .map(|px| egui::Color32::from_rgb(px[2], px[1], px[0]))
+            .collect();
+        egui::ColorImage::new([self.width as usize, self.height as usize], pixels)
     }
 
     /// Crops a rectangle in virtual-screen coordinates into opaque RGBA pixels.
@@ -224,15 +219,22 @@ impl VirtualScreenCapture {
         let crop_h = clamped.height as usize;
         let full_w = self.width as usize;
 
-        let mut rgba = Vec::with_capacity(crop_w * crop_h * 4);
+        let mut rgba = vec![0u8; crop_w * crop_h * 4];
         for row in 0..crop_h {
             let src_row_start = ((rel_y + row) * full_w + rel_x) * 4;
+            let dst_row_start = row * crop_w * 4;
             let src_slice = &self.bgra[src_row_start..src_row_start + crop_w * 4];
-            for px in src_slice.as_chunks::<4>().0 {
-                rgba.push(px[2]);
-                rgba.push(px[1]);
-                rgba.push(px[0]);
-                rgba.push(255); // Opaque alpha for screenshots
+            let dst_slice = &mut rgba[dst_row_start..dst_row_start + crop_w * 4];
+            for (src, dst) in src_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
             }
         }
 

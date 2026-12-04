@@ -1,5 +1,8 @@
 use crate::providers::SnipAction;
-use crate::snip::toolbar::paint_copy_icon;
+use crate::snip::toolbar::{
+    paint_area_icon, paint_close_icon, paint_copy_icon, paint_download_icon,
+    paint_highlight_tool_icon, paint_pin_icon,
+};
 use crate::ui::ocr_highlight;
 use crate::ui::popup::{
     PopupContent, SnipPopupApp, ToastKind, COPY_FEEDBACK_DURATION, POPUP_HEIGHT_MAX_RESULT,
@@ -243,36 +246,6 @@ fn header_icon_btn(
     response
 }
 
-fn paint_header_close(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let r = 4.2;
-    p.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], s);
-    p.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], s);
-}
-
-fn paint_header_pin(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.4, fg);
-    p.line_segment([Pos2::new(c.x - 2.8, c.y - 4.8), Pos2::new(c.x + 2.8, c.y - 4.8)], s);
-    p.line_segment([Pos2::new(c.x - 2.0, c.y - 4.6), Pos2::new(c.x - 2.6, c.y + 0.5)], s);
-    p.line_segment([Pos2::new(c.x + 2.0, c.y - 4.6), Pos2::new(c.x + 2.6, c.y + 0.5)], s);
-    p.line_segment([Pos2::new(c.x - 4.0, c.y + 0.8), Pos2::new(c.x + 4.0, c.y + 0.8)], s);
-    p.line_segment([Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x, c.y + 5.4)], s);
-}
-
-fn paint_snip_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let b = Rect::from_center_size(c, Vec2::splat(11.5));
-    let arm = 3.0;
-    p.line_segment([b.left_top(), b.left_top() + Vec2::new(arm, 0.0)], s);
-    p.line_segment([b.left_top(), b.left_top() + Vec2::new(0.0, arm)], s);
-    p.line_segment([b.right_top(), b.right_top() + Vec2::new(-arm, 0.0)], s);
-    p.line_segment([b.right_top(), b.right_top() + Vec2::new(0.0, arm)], s);
-    p.line_segment([b.left_bottom(), b.left_bottom() + Vec2::new(arm, 0.0)], s);
-    p.line_segment([b.left_bottom(), b.left_bottom() + Vec2::new(0.0, -arm)], s);
-    p.line_segment([b.right_bottom(), b.right_bottom() + Vec2::new(-arm, 0.0)], s);
-    p.line_segment([b.right_bottom(), b.right_bottom() + Vec2::new(0.0, -arm)], s);
-}
-
 fn paint_join_lines_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.5, fg);
     p.line_segment([Pos2::new(c.x - 5.5, c.y - 3.8), Pos2::new(c.x + 5.5, c.y - 3.8)], s);
@@ -282,18 +255,17 @@ fn paint_join_lines_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
 
 fn paint_shield_check_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     let s = Stroke::new(1.4, fg);
-    let top = Pos2::new(c.x, c.y - 5.8);
-    let tr = Pos2::new(c.x + 4.8, c.y - 3.8);
-    let mr = Pos2::new(c.x + 4.8, c.y + 0.2);
-    let bot = Pos2::new(c.x, c.y + 5.8);
-    let ml = Pos2::new(c.x - 4.8, c.y + 0.2);
-    let tl = Pos2::new(c.x - 4.8, c.y - 3.8);
-    p.line_segment([top, tr], s);
-    p.line_segment([tr, mr], s);
-    p.line_segment([mr, bot], s);
-    p.line_segment([bot, ml], s);
-    p.line_segment([ml, tl], s);
-    p.line_segment([tl, top], s);
+    let pts = [
+        Pos2::new(c.x, c.y - 5.8),
+        Pos2::new(c.x + 4.8, c.y - 3.8),
+        Pos2::new(c.x + 4.8, c.y + 0.2),
+        Pos2::new(c.x, c.y + 5.8),
+        Pos2::new(c.x - 4.8, c.y + 0.2),
+        Pos2::new(c.x - 4.8, c.y - 3.8),
+    ];
+    for i in 0..pts.len() {
+        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+    }
     p.line_segment([Pos2::new(c.x - 2.0, c.y + 0.2), Pos2::new(c.x - 0.5, c.y + 1.8)], s);
     p.line_segment([Pos2::new(c.x - 0.5, c.y + 1.8), Pos2::new(c.x + 2.4, c.y - 1.6)], s);
 }
@@ -318,13 +290,12 @@ fn popover_action_btn(
     primary: bool,
     paint_icon: Option<fn(&egui::Painter, Pos2, Color32)>,
 ) -> egui::Response {
-    let font = FontId::proportional(13.0);
-    let measure = ui
+    let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
-    let icon_space = if paint_icon.is_some() { 16.0 + 8.0 } else { 0.0 };
-    let size = Vec2::new(12.0 * 2.0 + icon_space + measure.size().x, 32.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        .layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::PLACEHOLDER);
+    let icon_space = if paint_icon.is_some() { 24.0 } else { 0.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(24.0 + icon_space + galley.size().x, 32.0), Sense::click());
     let hovered = response.hovered();
     let down = response.is_pointer_button_down_on();
 
@@ -345,29 +316,17 @@ fn popover_action_btn(
         } else {
             theme::BG_PILL
         };
-        let fg = if hovered {
-            Color32::WHITE
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        (bg, fg)
+        (bg, if hovered { Color32::WHITE } else { theme::TEXT_SECONDARY })
     };
 
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), fill);
-
     let mut x = rect.left() + 12.0;
     if let Some(icon_fn) = paint_icon {
         icon_fn(p, Pos2::new(x + 8.0, rect.center().y), ink);
         x += 24.0;
     }
-    let galley = p.layout_no_wrap(label.to_string(), font, ink);
-    p.galley(
-        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        ink,
-    );
-
+    p.galley(Pos2::new(x, rect.center().y - galley.size().y * 0.5), galley, ink);
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -589,14 +548,14 @@ fn render_header(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if header_icon_btn(ui, false, paint_header_close)
+                    if header_icon_btn(ui, false, paint_close_icon)
                         .on_hover_text("Close (Esc)")
                         .clicked()
                     {
                         app.hide_popup(ctx);
                     }
 
-                    if header_icon_btn(ui, app.pinned, paint_header_pin)
+                    if header_icon_btn(ui, app.pinned, paint_pin_icon)
                         .on_hover_text(if app.pinned {
                             "Unpin popup"
                         } else {
@@ -755,31 +714,23 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         // 32px left line-number gutter matching `.ln .g`
-                                        let mut gutter_job = LayoutJob::default();
+                                        let mut gutter = String::with_capacity(line_count * 4);
                                         for n in 1..=line_count {
+                                            use std::fmt::Write;
                                             if n > 1 {
-                                                gutter_job.append(
-                                                    "\n",
-                                                    0.0,
-                                                    TextFormat {
-                                                        font_id: FontId::monospace(12.0),
-                                                        color: theme::TEXT_DISABLED,
-                                                        line_height: Some(20.0),
-                                                        ..Default::default()
-                                                    },
-                                                );
+                                                gutter.push('\n');
                                             }
-                                            gutter_job.append(
-                                                &n.to_string(),
-                                                0.0,
-                                                TextFormat {
-                                                    font_id: FontId::monospace(12.0),
-                                                    color: theme::TEXT_DISABLED,
-                                                    line_height: Some(20.0),
-                                                    ..Default::default()
-                                                },
-                                            );
+                                            let _ = write!(gutter, "{n}");
                                         }
+                                        let gutter_job = LayoutJob::single_section(
+                                            gutter,
+                                            TextFormat {
+                                                font_id: FontId::monospace(12.0),
+                                                color: theme::TEXT_DISABLED,
+                                                line_height: Some(20.0),
+                                                ..Default::default()
+                                            },
+                                        );
                                         ui.add_space(12.0);
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(16.0, 20.0 * line_count as f32),
@@ -902,8 +853,8 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                     measured = Some(r.response.rect.height());
                 }
                 PopupContent::Result { output, .. } => {
-                    let output = output.clone();
                     let is_explain = active_action == SnipAction::ExplainCode || output.is_markdown;
+                    let followup_input = &mut app.followup_input;
                     let scroll_out = ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -1017,7 +968,7 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
 
                                 if is_explain {
                                     ui.add_space(16.0);
-                                    if render_followup_input(ui, &mut app.followup_input) {
+                                    if render_followup_input(ui, followup_input) {
                                         submit_followup = true;
                                     }
                                 }
@@ -1056,12 +1007,11 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
 }
 
 fn segment_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let font = FontId::proportional(12.0);
-    let measure = ui
+    let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::PLACEHOLDER);
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(measure.size().x + 20.0, 24.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 20.0, 24.0), Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
     if active {
@@ -1074,12 +1024,8 @@ fn segment_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     } else {
         theme::TEXT_MUTED
     };
-    let galley = p.layout_no_wrap(label.to_string(), font, ink);
     p.galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
+        Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
         galley,
         ink,
     );
@@ -1390,7 +1336,7 @@ fn render_footer(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
                     {
                         join_ocr = true;
                     }
-                } else if popover_action_btn(ui, "New snip", false, Some(paint_snip_icon))
+                } else if popover_action_btn(ui, "New snip", false, Some(paint_area_icon))
                     .on_hover_text("Capture a new region")
                     .clicked()
                 {
@@ -1524,20 +1470,10 @@ pub(crate) fn render_v2_toast(
                                 if hovered {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
-                                        if toast_icon_btn(
-                                            ui,
-                                            true,
-                                            "Dismiss",
-                                            paint_header_close,
-                                        ) {
+                                        if toast_icon_btn(ui, true, "Dismiss", paint_close_icon) {
                                             dismiss = true;
                                         }
-                                        if toast_icon_btn(
-                                            ui,
-                                            false,
-                                            "New snip",
-                                            paint_snip_icon,
-                                        ) {
+                                        if toast_icon_btn(ui, false, "New snip", paint_area_icon) {
                                             trigger_new_snip = true;
                                         }
                                     });
@@ -1582,76 +1518,24 @@ pub(crate) fn render_v2_toast(
                                 if hovered {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
-                                        if toast_icon_btn(
-                                            ui,
-                                            true,
-                                            "Dismiss",
-                                            paint_header_close,
-                                        ) {
+                                        if toast_icon_btn(ui, true, "Dismiss", paint_close_icon) {
                                             dismiss = true;
                                         }
-                                        if toast_icon_btn(
-                                            ui,
-                                            false,
-                                            "Save PNG",
-                                            paint_toast_download,
-                                        ) {
+                                        if toast_icon_btn(ui, false, "Save PNG", paint_download_icon)
+                                        {
                                             save_copied = true;
                                         }
-                                        if toast_icon_btn(
-                                            ui,
-                                            false,
-                                            "Pin to screen",
-                                            paint_header_pin,
-                                        ) {
+                                        if toast_icon_btn(ui, false, "Pin to screen", paint_pin_icon)
+                                        {
                                             pin_copied = true;
                                         }
                                         if toast_icon_btn(
                                             ui,
                                             false,
                                             "New snip",
-                                            paint_toast_pencil,
+                                            paint_highlight_tool_icon,
                                         ) {
                                             trigger_new_snip = true;
-                                        }
-                                    });
-                                }
-                            }
-                            ToastKind::CopiedText {
-                                line_count,
-                                preview,
-                            } => {
-                                paint_text_toast_badge(ui);
-                                let title = if *line_count == 1 {
-                                    "Copied 1 line".to_string()
-                                } else {
-                                    format!("Copied {line_count} lines")
-                                };
-                                let max_chars = if hovered { 28 } else { 36 };
-                                let snippet = single_line_preview(preview, max_chars);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        RichText::new(title)
-                                            .size(13.5)
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(snippet)
-                                            .font(FontId::monospace(11.5))
-                                            .color(theme::TEXT_TERTIARY),
-                                    );
-                                });
-                                if hovered {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if toast_icon_btn(
-                                            ui,
-                                            true,
-                                            "Dismiss",
-                                            paint_header_close,
-                                        ) {
-                                            dismiss = true;
                                         }
                                     });
                                 }
@@ -1681,12 +1565,7 @@ pub(crate) fn render_v2_toast(
                                 });
                                 if hovered {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if toast_icon_btn(
-                                            ui,
-                                            true,
-                                            "Dismiss",
-                                            paint_header_close,
-                                        ) {
+                                        if toast_icon_btn(ui, true, "Dismiss", paint_close_icon) {
                                             dismiss = true;
                                         }
                                     });
@@ -1773,27 +1652,6 @@ fn paint_image_toast_thumb(ui: &mut egui::Ui, thumb: Option<&egui::TextureHandle
         r,
         Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
         StrokeKind::Inside,
-    );
-    paint_toast_ok_badge(p, rect);
-}
-
-fn paint_text_toast_badge(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-    let p = ui.painter();
-    let r = CornerRadius::same(theme::RADIUS_MD);
-    p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(56, 189, 248, 26));
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-        StrokeKind::Inside,
-    );
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Aa",
-        FontId::monospace(13.0),
-        Color32::from_rgb(125, 211, 252),
     );
     paint_toast_ok_badge(p, rect);
 }
@@ -1889,28 +1747,6 @@ fn toast_icon_btn(
     resp.on_hover_text(tooltip).clicked()
 }
 
-fn paint_toast_pencil(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let pts = [
-        c + Vec2::new(1.5, -5.8),
-        c + Vec2::new(5.6, -1.7),
-        c + Vec2::new(-1.6, 5.6),
-        c + Vec2::new(-5.6, 5.6),
-        c + Vec2::new(-5.6, 1.6),
-    ];
-    for i in 0..pts.len() {
-        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
-    }
-}
-
-fn paint_toast_download(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    p.line_segment([Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 2.0)], s);
-    p.line_segment([Pos2::new(c.x - 3.5, c.y - 1.2), Pos2::new(c.x, c.y + 2.2)], s);
-    p.line_segment([Pos2::new(c.x + 3.5, c.y - 1.2), Pos2::new(c.x, c.y + 2.2)], s);
-    p.line_segment([Pos2::new(c.x - 5.0, c.y + 5.5), Pos2::new(c.x + 5.0, c.y + 5.5)], s);
-}
-
 fn paint_toast_progress_bar(p: &egui::Painter, full_rect: Rect, progress: f32) {
     let x0 = full_rect.left();
     let x1 = x0 + full_rect.width() * progress;
@@ -1927,20 +1763,6 @@ fn paint_toast_progress_bar(p: &egui::Painter, full_rect: Rect, progress: f32) {
     mesh.add_triangle(v0, v0 + 1, v0 + 2);
     mesh.add_triangle(v0, v0 + 2, v0 + 3);
     p.add(egui::Shape::mesh(mesh));
-}
-
-fn single_line_preview(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = collapsed.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
-    }
 }
 
 #[cfg(test)]

@@ -14,8 +14,41 @@ pub enum CaptureShape {
     Area,
     /// Hover any visible window to highlight it and click to capture its bounds.
     Window,
-    /// Capture an entire display monitor (instant on single-monitor, click-to-pick on multi-monitor).
+    /// Capture an entire display monitor (instant on single-monitor via F/click, previewable via Tab).
     FullScreen,
+    /// Capture the full virtual desktop across all displays combined (multi-monitor).
+    AllDisplays,
+}
+
+impl CaptureShape {
+    /// Cycles capture mode on `Tab` (`reverse == false`) or `Shift+Tab` (`reverse == true`).
+    /// On single-monitor setups `AllDisplays` is omitted because it is identical to `FullScreen`.
+    pub fn cycle(self, multi_monitor: bool, reverse: bool) -> Self {
+        match (multi_monitor, reverse) {
+            (false, false) => match self {
+                Self::Area => Self::Window,
+                Self::Window => Self::FullScreen,
+                Self::FullScreen | Self::AllDisplays => Self::Area,
+            },
+            (false, true) => match self {
+                Self::Area => Self::FullScreen,
+                Self::Window => Self::Area,
+                Self::FullScreen | Self::AllDisplays => Self::Window,
+            },
+            (true, false) => match self {
+                Self::Area => Self::Window,
+                Self::Window => Self::FullScreen,
+                Self::FullScreen => Self::AllDisplays,
+                Self::AllDisplays => Self::Area,
+            },
+            (true, true) => match self {
+                Self::Area => Self::AllDisplays,
+                Self::Window => Self::Area,
+                Self::FullScreen => Self::Window,
+                Self::AllDisplays => Self::FullScreen,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,5 +562,46 @@ mod tests {
         let draw_pos = compute_draw_bar_pos(sel, Vec2::new(360.0, 48.0), mon_log, false);
         assert_eq!(draw_pos.x, sel.center().x - 180.0);
         assert_eq!(draw_pos.y, sel.bottom() + 12.0);
+    }
+
+    #[test]
+    fn capture_shape_cycles_forward_and_backward_for_single_and_multi_monitor() {
+        // Single-monitor skips AllDisplays
+        let mut shape = CaptureShape::Area;
+        shape = shape.cycle(false, false);
+        assert_eq!(shape, CaptureShape::Window);
+        shape = shape.cycle(false, false);
+        assert_eq!(shape, CaptureShape::FullScreen);
+        shape = shape.cycle(false, false);
+        assert_eq!(shape, CaptureShape::Area);
+
+        // Single-monitor reverse (Shift+Tab)
+        shape = shape.cycle(false, true);
+        assert_eq!(shape, CaptureShape::FullScreen);
+        shape = shape.cycle(false, true);
+        assert_eq!(shape, CaptureShape::Window);
+        shape = shape.cycle(false, true);
+        assert_eq!(shape, CaptureShape::Area);
+
+        // Multi-monitor includes AllDisplays
+        let mut multi = CaptureShape::Area;
+        multi = multi.cycle(true, false);
+        assert_eq!(multi, CaptureShape::Window);
+        multi = multi.cycle(true, false);
+        assert_eq!(multi, CaptureShape::FullScreen);
+        multi = multi.cycle(true, false);
+        assert_eq!(multi, CaptureShape::AllDisplays);
+        multi = multi.cycle(true, false);
+        assert_eq!(multi, CaptureShape::Area);
+
+        // Multi-monitor reverse (Shift+Tab)
+        multi = multi.cycle(true, true);
+        assert_eq!(multi, CaptureShape::AllDisplays);
+        multi = multi.cycle(true, true);
+        assert_eq!(multi, CaptureShape::FullScreen);
+        multi = multi.cycle(true, true);
+        assert_eq!(multi, CaptureShape::Window);
+        multi = multi.cycle(true, true);
+        assert_eq!(multi, CaptureShape::Area);
     }
 }

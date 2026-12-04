@@ -3,7 +3,8 @@
 mod hard_tests;
 
 use image::imageops::FilterType;
-use image::{ImageFormat, Rgba, RgbaImage};
+use image::{ImageBuffer, ImageFormat, Rgba};
+use std::ops::Deref;
 use thiserror::Error;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -351,24 +352,19 @@ pub fn score_ocr_text(text: &str) -> usize {
     score.max(0) as usize
 }
 
-fn average_luma(img: &RgbaImage) -> f32 {
-    let raw = img.as_raw();
-    if raw.is_empty() {
+fn average_luma(raw: &[u8]) -> f32 {
+    let chunks = raw.as_chunks::<4>().0;
+    if chunks.is_empty() {
         return 255.0;
     }
-    let step = (raw.len() / 4 / 2048).max(1);
-    let mut sum = 0.0f64;
+    let step = (chunks.len() / 2048).max(1);
+    let mut sum = 0u64;
     let mut count = 0u64;
-    for px in raw.as_chunks::<4>().0.iter().step_by(step) {
-        let luma = 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64;
-        sum += luma;
+    for px in chunks.iter().step_by(step) {
+        sum += rgb_luma(px[0], px[1], px[2]) as u64;
         count += 1;
     }
-    if count == 0 {
-        255.0
-    } else {
-        (sum / count as f64) as f32
-    }
+    sum as f32 / count as f32
 }
 
 #[derive(Clone, Copy)]
@@ -378,31 +374,28 @@ enum ContrastMode {
     BinarizeOtsu { invert: bool },
 }
 
+#[inline(always)]
 fn rgb_luma(r: u8, g: u8, b: u8) -> u8 {
-    (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).clamp(0.0, 255.0) as u8
+    ((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8
 }
 
 /// Chroma-aware luminance for dark backgrounds: averages standard luma with `max(R, G, B)`
 /// so syntax-colored blue/violet/red/orange tokens stay bright and crisp after inversion.
+#[inline(always)]
 fn dark_syntax_luma(r: u8, g: u8, b: u8) -> u8 {
-    let l = rgb_luma(r, g, b) as u16;
-    let m = r.max(g).max(b) as u16;
-    ((l + m) / 2) as u8
+    ((rgb_luma(r, g, b) as u16 + r.max(g).max(b) as u16) >> 1) as u8
 }
 
 fn otsu_threshold(hist: &[u32; 256], total: u64) -> u8 {
     if total == 0 {
         return 128;
     }
-    let mut sum_all = 0.0f64;
-    for (i, &count) in hist.iter().enumerate() {
-        sum_all += (i as f64) * (count as f64);
-    }
-    let mut sum_bg = 0.0f64;
-    let mut weight_bg = 0u64;
-    let mut max_var = -1.0f64;
-    let mut best_t = 128u8;
-
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (i as f64) * (c as f64))
+        .sum();
+    let (mut sum_bg, mut weight_bg, mut max_var, mut best_t) = (0.0f64, 0u64, -1.0f64, 128u8);
     for (t, &count) in hist.iter().enumerate() {
         weight_bg += count as u64;
         if weight_bg == 0 {
@@ -413,9 +406,7 @@ fn otsu_threshold(hist: &[u32; 256], total: u64) -> u8 {
             break;
         }
         sum_bg += (t as f64) * (count as f64);
-        let mean_bg = sum_bg / (weight_bg as f64);
-        let mean_fg = (sum_all - sum_bg) / (weight_fg as f64);
-        let diff = mean_bg - mean_fg;
+        let diff = sum_bg / (weight_bg as f64) - (sum_all - sum_bg) / (weight_fg as f64);
         let between_var = (weight_bg as f64) * (weight_fg as f64) * diff * diff;
         if between_var > max_var {
             max_var = between_var;
@@ -425,13 +416,13 @@ fn otsu_threshold(hist: &[u32; 256], total: u64) -> u8 {
     best_t
 }
 
-/// Prepares a screenshot crop for high-accuracy `Windows.Media.Ocr`:
-/// 1. Upscales small UI snips (up to 4x Catmull-Rom) so tiny 11-14px CJK strokes resolve cleanly.
-/// 2. Handles dark-mode / low-contrast gray-on-black text via percentile contrast stretch or Otsu binarization.
-/// 3. Adds generous 40px quiet-zone padding around all edges so edge-touching glyphs aren't dropped.
-fn preprocess_for_ocr(src: &RgbaImage, mode: ContrastMode, max_dim: u32) -> RgbaImage {
+/// Computes the upscale factor once so dark-mode passes share a single Catmull-Rom resize.
+fn scale_for_ocr<C: Deref<Target = [u8]>>(
+    src: &ImageBuffer<Rgba<u8>, C>,
+    max_dim: u32,
+) -> Option<ImageBuffer<Rgba<u8>, Vec<u8>>> {
     let (w, h) = src.dimensions();
-    let desired_scale = if h < 48 || w < 140 {
+    let desired = if h < 48 || w < 140 {
         4u32
     } else if h < 90 || w < 240 {
         3u32
@@ -440,108 +431,120 @@ fn preprocess_for_ocr(src: &RgbaImage, mode: ContrastMode, max_dim: u32) -> Rgba
     } else {
         1u32
     };
-
-    let pad = OCR_BORDER_PAD;
-    let usable_max = max_dim.saturating_sub(pad * 2).max(256);
-    let mut scale = desired_scale;
+    let usable_max = max_dim.saturating_sub(OCR_BORDER_PAD * 2).max(256);
+    let mut scale = desired;
     while scale > 1 && (w * scale > usable_max || h * scale > usable_max) {
         scale -= 1;
     }
+    (scale > 1).then(|| image::imageops::resize(src, w * scale, h * scale, FilterType::CatmullRom))
+}
 
-    let resized = if scale > 1 {
-        image::imageops::resize(src, w * scale, h * scale, FilterType::CatmullRom)
-    } else {
-        src.clone()
+/// Fuses contrast stretch / Otsu binarization, 40px quiet-zone padding, and RGBA->BGRA conversion
+/// into a single direct-to-BGRA allocation using integer luma + 256-entry LUT.
+fn preprocess_to_software_bitmap(
+    raw_rgba: &[u8],
+    rw: u32,
+    rh: u32,
+    mode: ContrastMode,
+) -> Result<SoftwareBitmap, OcrError> {
+    let pad = OCR_BORDER_PAD as usize;
+    let rw_u = rw as usize;
+    let rh_u = rh as usize;
+    let out_w = rw_u + pad * 2;
+    let out_h = rh_u + pad * 2;
+
+    let fill_bgra = match mode {
+        ContrastMode::None if raw_rgba.len() >= 4 => [raw_rgba[2], raw_rgba[1], raw_rgba[0], 255],
+        _ => [255u8, 255, 255, 255],
     };
-
-    let (rw, rh) = resized.dimensions();
-    let fill = match mode {
-        ContrastMode::None => *resized.get_pixel(0, 0),
-        ContrastMode::InvertPercentileStretch | ContrastMode::BinarizeOtsu { .. } => {
-            Rgba([255, 255, 255, 255])
-        }
-    };
-
-    let mut out = RgbaImage::from_pixel(rw + pad * 2, rh + pad * 2, fill);
+    let mut bgra = vec![0u8; out_w * out_h * 4];
+    for px in bgra.as_chunks_mut::<4>().0 {
+        *px = fill_bgra;
+    }
 
     match mode {
         ContrastMode::None => {
-            image::imageops::overlay(&mut out, &resized, pad as i64, pad as i64);
-        }
-        ContrastMode::InvertPercentileStretch => {
-            let mut hist = [0u32; 256];
-            let total = (rw as u64) * (rh as u64);
-            for px in resized.pixels() {
-                let inv_luma = 255 - dark_syntax_luma(px[0], px[1], px[2]);
-                hist[inv_luma as usize] += 1;
-            }
-            // Use 1st..98th percentile so stray 1px window borders don't defeat contrast stretching
-            let lo_target = (total / 100).max(1);
-            let hi_target = ((total * 98) / 100).max(lo_target);
-            let mut acc = 0u64;
-            let mut lo = 0u8;
-            let mut hi = 255u8;
-            for (v, &c) in hist.iter().enumerate() {
-                acc += c as u64;
-                if acc >= lo_target && lo == 0 {
-                    lo = v as u8;
-                }
-                if acc >= hi_target {
-                    hi = v as u8;
-                    break;
+            for y in 0..rh_u {
+                let src_row = &raw_rgba[y * rw_u * 4..(y + 1) * rw_u * 4];
+                let dst_start = ((y + pad) * out_w + pad) * 4;
+                let dst_row = &mut bgra[dst_start..dst_start + rw_u * 4];
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
                 }
             }
-            let span = (hi.saturating_sub(lo)).max(1) as f32;
-            let stretch = span > 16.0;
-
-            for (x, y, px) in resized.enumerate_pixels() {
-                let inv = 255 - dark_syntax_luma(px[0], px[1], px[2]);
-                let mapped = if stretch {
-                    (((inv.saturating_sub(lo)) as f32 / span) * 255.0).clamp(0.0, 255.0) as u8
-                } else {
-                    inv
-                };
-                out.put_pixel(x + pad, y + pad, Rgba([mapped, mapped, mapped, 255]));
-            }
         }
-        ContrastMode::BinarizeOtsu { invert } => {
+        ContrastMode::InvertPercentileStretch | ContrastMode::BinarizeOtsu { .. } => {
+            let total = (rw_u * rh_u) as u64;
+            let mut luma_buf = Vec::with_capacity(rw_u * rh_u);
             let mut hist = [0u32; 256];
-            let total = (rw as u64) * (rh as u64);
-            for px in resized.pixels() {
-                let l = if invert {
-                    dark_syntax_luma(px[0], px[1], px[2])
+            let invert = !matches!(mode, ContrastMode::BinarizeOtsu { invert: false });
+            for px in raw_rgba.as_chunks::<4>().0 {
+                let v = if invert {
+                    255 - dark_syntax_luma(px[0], px[1], px[2])
                 } else {
                     rgb_luma(px[0], px[1], px[2])
                 };
-                let v = if invert { 255 - l } else { l };
+                luma_buf.push(v);
                 hist[v as usize] += 1;
             }
-            let threshold = otsu_threshold(&hist, total);
-            for (x, y, px) in resized.enumerate_pixels() {
-                let l = if invert {
-                    dark_syntax_luma(px[0], px[1], px[2])
-                } else {
-                    rgb_luma(px[0], px[1], px[2])
-                };
-                let v = if invert { 255 - l } else { l };
-                let out_v = if v < threshold { 0 } else { 255 };
-                out.put_pixel(x + pad, y + pad, Rgba([out_v, out_v, out_v, 255]));
+
+            let mut lut = [0u8; 256];
+            match mode {
+                ContrastMode::InvertPercentileStretch => {
+                    // Use 1st..98th percentile so stray 1px window borders don't defeat stretching.
+                    let lo_target = (total / 100).max(1);
+                    let hi_target = ((total * 98) / 100).max(lo_target);
+                    let (mut acc, mut lo, mut hi) = (0u64, 0u8, 255u8);
+                    for (v, &c) in hist.iter().enumerate() {
+                        acc += c as u64;
+                        if acc >= lo_target && lo == 0 {
+                            lo = v as u8;
+                        }
+                        if acc >= hi_target {
+                            hi = v as u8;
+                            break;
+                        }
+                    }
+                    let span = hi.saturating_sub(lo);
+                    for (v, out_v) in lut.iter_mut().enumerate() {
+                        *out_v = if span > 16 {
+                            (((v as u8).saturating_sub(lo) as u32 * 255) / span as u32).min(255)
+                                as u8
+                        } else {
+                            v as u8
+                        };
+                    }
+                }
+                ContrastMode::BinarizeOtsu { .. } => {
+                    let threshold = otsu_threshold(&hist, total);
+                    for (v, out_v) in lut.iter_mut().enumerate() {
+                        *out_v = if (v as u8) < threshold { 0 } else { 255 };
+                    }
+                }
+                ContrastMode::None => unreachable!(),
+            }
+
+            for y in 0..rh_u {
+                let src_row = &luma_buf[y * rw_u..(y + 1) * rw_u];
+                let dst_start = ((y + pad) * out_w + pad) * 4;
+                let dst_row = &mut bgra[dst_start..dst_start + rw_u * 4];
+                for (&v, d) in src_row.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                    let g = lut[v as usize];
+                    d[0] = g;
+                    d[1] = g;
+                    d[2] = g;
+                    d[3] = 255;
+                }
             }
         }
-    }
-
-    out
-}
-
-fn rgba_to_software_bitmap(img: &RgbaImage) -> Result<SoftwareBitmap, OcrError> {
-    let width = img.width() as i32;
-    let height = img.height() as i32;
-    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for px in img.as_raw().as_chunks::<4>().0 {
-        bgra.push(px[2]);
-        bgra.push(px[1]);
-        bgra.push(px[0]);
-        bgra.push(255);
     }
 
     let writer =
@@ -552,9 +555,13 @@ fn rgba_to_software_bitmap(img: &RgbaImage) -> Result<SoftwareBitmap, OcrError> 
     let buffer = writer
         .DetachBuffer()
         .map_err(|e| OcrError::WinRt(format!("DataWriter::DetachBuffer: {e}")))?;
-
-    SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, width, height)
-        .map_err(|e| OcrError::WinRt(format!("SoftwareBitmap::CreateCopyFromBuffer: {e}")))
+    SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Bgra8,
+        out_w as i32,
+        out_h as i32,
+    )
+    .map_err(|e| OcrError::WinRt(format!("SoftwareBitmap::CreateCopyFromBuffer: {e}")))
 }
 
 fn build_candidate_engines() -> Result<Vec<(String, OcrEngine)>, OcrError> {
@@ -619,32 +626,28 @@ fn run_engines_best(engines: &[(String, OcrEngine)], bitmap: &SoftwareBitmap) ->
 }
 
 fn run_single_ocr_pass(
-    decoded: &RgbaImage,
+    engines: &[(String, OcrEngine)],
+    raw_rgba: &[u8],
+    rw: u32,
+    rh: u32,
     mode: ContrastMode,
-    engine_max_dim: u32,
 ) -> Result<(String, usize), OcrError> {
     let _com = ComGuard::init_mta();
-    let engines = build_candidate_engines()?;
-    let img = preprocess_for_ocr(decoded, mode, engine_max_dim);
-    let bmp = rgba_to_software_bitmap(&img)?;
-    Ok(run_engines_best(&engines, &bmp))
+    let bmp = preprocess_to_software_bitmap(raw_rgba, rw, rh, mode)?;
+    Ok(run_engines_best(engines, &bmp))
 }
 
-/// Extract text directly from raw RGBA pixels without any PNG encode/decode overhead.
-/// Automatically upscales small UI text, runs dark-mode inverted & standard passes in parallel,
-/// and evaluates installed Windows OCR language packs (Chinese, English, Japanese, etc.).
+/// Extract text directly from raw RGBA pixels without any PNG encode/decode or buffer clone.
 pub fn extract_text_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<String, OcrError> {
     if width == 0 || height == 0 {
         return Ok(String::new());
     }
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+    let img = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
         .ok_or_else(|| OcrError::ImageDecode("invalid RGBA buffer dimensions".to_string()))?;
     extract_text_from_rgba_image(&img)
 }
 
 /// Extract text from cropped PNG bytes using Windows built-in offline `Windows.Media.Ocr`.
-/// Automatically upscales small UI text, handles dark-mode backgrounds (Spotify/VS Code),
-/// and evaluates installed Windows OCR language packs (Chinese, English, Japanese, etc.).
 pub fn extract_text_from_png(png_bytes: &[u8]) -> Result<String, OcrError> {
     let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
         .map_err(|e| OcrError::ImageDecode(e.to_string()))?
@@ -652,7 +655,9 @@ pub fn extract_text_from_png(png_bytes: &[u8]) -> Result<String, OcrError> {
     extract_text_from_rgba_image(&decoded)
 }
 
-fn extract_text_from_rgba_image(decoded: &RgbaImage) -> Result<String, OcrError> {
+fn extract_text_from_rgba_image<C: Deref<Target = [u8]>>(
+    decoded: &ImageBuffer<Rgba<u8>, C>,
+) -> Result<String, OcrError> {
     let _com = ComGuard::init_mta();
 
     if decoded.width() == 0 || decoded.height() == 0 {
@@ -664,16 +669,28 @@ fn extract_text_from_rgba_image(decoded: &RgbaImage) -> Result<String, OcrError>
         .filter(|&d| d >= 512)
         .unwrap_or(MAX_OCR_DIM)
         .min(MAX_OCR_DIM);
-    let is_dark_bg = average_luma(decoded) < 126.0;
+    let engines = build_candidate_engines()?;
+    let is_dark_bg = average_luma(decoded.as_raw()) < 126.0;
+
+    // Upscale ONCE and reuse the resized buffer across dark-mode and Otsu fallback passes.
+    let upscaled = scale_for_ocr(decoded, engine_max_dim);
+    let (raw_rgba, rw, rh) = match &upscaled {
+        Some(img) => (img.as_raw().as_slice(), img.width(), img.height()),
+        None => (decoded.as_raw().as_ref(), decoded.width(), decoded.height()),
+    };
 
     let (mut best_text, mut best_score) = if is_dark_bg {
-        // Run dark-mode inverted pass and non-inverted pass in parallel to nearly halve latency
-        // while keeping full accuracy across mixed dark/bright UI regions.
+        // Each concurrent thread uses its own OcrEngine instances because WinRT
+        // OcrEngine::RecognizeAsync is not re-entrant across simultaneous calls.
         std::thread::scope(|s| {
             let h1 = s.spawn(|| {
-                run_single_ocr_pass(decoded, ContrastMode::InvertPercentileStretch, engine_max_dim)
+                run_single_ocr_pass(&engines, raw_rgba, rw, rh, ContrastMode::InvertPercentileStretch)
             });
-            let h2 = s.spawn(|| run_single_ocr_pass(decoded, ContrastMode::None, engine_max_dim));
+            let h2 = s.spawn(|| {
+                let _com = ComGuard::init_mta();
+                let pass2_engines = build_candidate_engines()?;
+                run_single_ocr_pass(&pass2_engines, raw_rgba, rw, rh, ContrastMode::None)
+            });
             let r1 = h1
                 .join()
                 .map_err(|_| OcrError::WinRt("OCR pass 1 thread panicked".to_string()))?;
@@ -681,28 +698,23 @@ fn extract_text_from_rgba_image(decoded: &RgbaImage) -> Result<String, OcrError>
                 .join()
                 .map_err(|_| OcrError::WinRt("OCR pass 2 thread panicked".to_string()))?;
             match (r1, r2) {
-                (Ok((t1, s1)), Ok((t2, s2))) => {
-                    if s2 > s1 {
-                        Ok((t2, s2))
-                    } else {
-                        Ok((t1, s1))
-                    }
-                }
+                (Ok((t1, s1)), Ok((t2, s2))) => Ok(if s2 > s1 { (t2, s2) } else { (t1, s1) }),
                 (Ok(ok), Err(_)) | (Err(_), Ok(ok)) => Ok(ok),
                 (Err(err), Err(_)) => Err(err),
             }
         })?
     } else {
-        run_single_ocr_pass(decoded, ContrastMode::None, engine_max_dim)?
+        run_single_ocr_pass(&engines, raw_rgba, rw, rh, ContrastMode::None)?
     };
 
-    // Pass 3: If low-contrast tiny text (e.g. muted #757575 gray Spotify credits on #181818)
-    // still yielded little/no text, run high-contrast Otsu binarized fallback.
+    // Pass 3: If low-contrast tiny text still yielded little/no text, run Otsu binarized fallback.
     if best_score < 12 {
         let (otsu_text, otsu_score) = run_single_ocr_pass(
-            decoded,
+            &engines,
+            raw_rgba,
+            rw,
+            rh,
             ContrastMode::BinarizeOtsu { invert: is_dark_bg },
-            engine_max_dim,
         )?;
         if otsu_score > best_score {
             best_text = otsu_text;

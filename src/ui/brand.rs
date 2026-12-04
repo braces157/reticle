@@ -190,7 +190,9 @@ mod tests {
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         let has_vermilion = icon
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 230 && px[1] < 100 && px[2] < 70 && px[3] > 200);
         assert!(has_vermilion, "window icon must include Leica Vermilion accent");
     }
@@ -201,10 +203,14 @@ mod tests {
         assert_eq!(rgba.len(), 64 * 64 * 4);
         assert_eq!(rgba[3], 0, "top-left corner should be transparent");
         let has_ink = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 235 && px[1] > 235 && px[2] > 235 && px[3] > 220);
         let has_vermilion = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 235 && px[1] < 95 && px[2] < 65 && px[3] > 220);
         assert!(has_ink, "symbol mark must include Optical Ink base");
         assert!(has_vermilion, "symbol mark must include Leica Vermilion quadrant");
