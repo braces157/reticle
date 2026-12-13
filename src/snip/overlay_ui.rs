@@ -185,7 +185,9 @@ impl SnipOverlaySession {
     fn base_viewport_builder() -> ViewportBuilder {
         ViewportBuilder::default()
             .with_title(OVERLAY_VIEWPORT_TITLE)
-            .with_decorations(false)
+            // egui-winit's undecorated shadow moves the client area down one pixel.
+            // Let Win32 calculate it from our borderless popup style instead.
+            .with_decorations(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
@@ -254,8 +256,9 @@ impl SnipOverlaySession {
             let ppp = ctx.pixels_per_point().max(1.0);
             let gl_matches = is_gl_canvas_synced(canvas_logical, ppp, b);
 
-            if !bounds_match && let Some(hwnd) = hwnd {
-                apply_overlay_tool_popup_style(hwnd);
+            // winit restores WS_CAPTION when showing the window, even at the correct size.
+            let style_changed = hwnd.is_some_and(apply_overlay_tool_popup_style);
+            if (style_changed || !bounds_match) && let Some(hwnd) = hwnd {
                 // SAFETY: Sizes our own cloaked overlay viewport in exact physical pixels.
                 // `SWP_NOSENDCHANGING` bypasses `WM_GETMINMAXINFO` single-monitor clamping.
                 unsafe {
@@ -1109,19 +1112,30 @@ impl SnipOverlaySession {
             return None;
         }
 
-        match self.stage {
-            OverlayStage::Idle => {
-                if primary_pressed && let Some(pos) = interact_pos {
-                    let pt = logical_to_phys(pos, canvas, bounds);
-                    if let Some(target) = self.shape_click_target(pt, bounds) {
-                        return self.lock_selection(target, bounds);
-                    }
-                    self.stage = OverlayStage::Selecting {
-                        anchor: pt,
-                        current: pt,
-                    };
-                }
+        if self.stage == OverlayStage::Idle && primary_pressed {
+            let press = ctx.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            })?;
+            let anchor = logical_to_phys(press, canvas, bounds);
+            if let Some(target) = self.shape_click_target(anchor, bounds) {
+                return self.lock_selection(target, bounds);
             }
+            self.stage = OverlayStage::Selecting {
+                anchor,
+                current: anchor,
+            };
+        }
+
+        match self.stage {
+            OverlayStage::Idle => {}
             OverlayStage::Selecting {
                 anchor,
                 mut current,
@@ -1329,7 +1343,7 @@ fn compute_overlay_window_styles(cur_style: u32, cur_ex_style: u32) -> (u32, u32
     (new_style, new_ex_style)
 }
 
-fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) {
+fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: Updates window styles on our own uniquely titled overlay HWND so tiling WMs
     // treat it as an unmanaged fullscreen overlay rather than a tileable application window.
     unsafe {
@@ -1342,6 +1356,7 @@ fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) {
         if new_ex_style != cur_ex_style {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
         }
+        new_style != cur_style || new_ex_style != cur_ex_style
     }
 }
 
