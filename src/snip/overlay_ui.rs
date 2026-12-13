@@ -1576,6 +1576,50 @@ mod tests {
         session
     }
 
+    #[test]
+    fn corner_drag_keeps_the_press_when_events_share_a_frame() {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (start, end, released) in [(0, 80, false), (319, 239, true)] {
+            let ctx = egui::Context::default();
+            let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::QuickCopy);
+            let bounds = session.capture.bounds();
+            let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0));
+            let to = Pos2::new(end as f32, 60.0);
+            let mut events = vec![
+                button(Pos2::new(start as f32, 0.0), true),
+                egui::Event::PointerMoved(to),
+            ];
+            if released {
+                events.push(button(to, false));
+            }
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut command = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+                command = session.handle_pointer(ui.ctx(), &response, canvas, bounds, None);
+            });
+            out.textures_delta.clear();
+            assert_eq!(
+                session.stage.selection_rect(),
+                Some(ScreenRect {
+                    x: start.min(end),
+                    y: 0,
+                    width: 80,
+                    height: 60,
+                })
+            );
+            assert_eq!(command, released.then_some(SnipCommand::CopyImage));
+        }
+    }
+
     fn press_key(
         ctx: &egui::Context,
         session: &mut SnipOverlaySession,
