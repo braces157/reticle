@@ -1112,18 +1112,24 @@ impl SnipOverlaySession {
             return None;
         }
 
-        if self.stage == OverlayStage::Idle && primary_pressed {
-            let press = ctx.input(|i| {
-                i.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        ..
-                    } => Some(*pos),
-                    _ => None,
-                })
-            })?;
+        let (press, release) = ctx.input(|i| {
+            let mut buttons = i.events.iter().filter_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => Some((*pressed, *pos)),
+                _ => None,
+            });
+            let press = match self.stage {
+                OverlayStage::Idle => buttons.find_map(|(down, pos)| down.then_some(pos)),
+                _ => None,
+            };
+            let release = buttons.find_map(|(down, pos)| (!down).then_some(pos));
+            (press, release)
+        });
+        if let Some(press) = press {
             let anchor = logical_to_phys(press, canvas, bounds);
             if let Some(target) = self.shape_click_target(anchor, bounds) {
                 return self.lock_selection(target, bounds);
@@ -1140,10 +1146,10 @@ impl SnipOverlaySession {
                 anchor,
                 mut current,
             } => {
-                if let Some(pos) = interact_pos {
+                if let Some(pos) = release.or(interact_pos) {
                     current = logical_to_phys(pos, canvas, bounds);
                 }
-                if primary_released || !primary_down {
+                if release.is_some() || !primary_down {
                     let rect = ScreenRect::from_points(anchor.x, anchor.y, current.x, current.y)
                         .clamp_to(bounds);
                     if rect.is_valid_snip() {
@@ -1592,25 +1598,26 @@ mod tests {
     }
 
     #[test]
-    fn corner_drag_keeps_the_press_when_events_share_a_frame() {
+    fn corner_drag_uses_press_and_release_positions_when_events_share_a_frame() {
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        for (start, end, released) in [(0, 80, false), (319, 239, true)] {
+        for (start, end, released) in [
+            (Pos2::ZERO, Pos2::ZERO, true),
+            (Pos2::ZERO, Pos2::new(80.0, 60.0), false),
+            (Pos2::new(319.0, 0.0), Pos2::new(239.0, 60.0), true),
+        ] {
             let ctx = egui::Context::default();
             let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::QuickCopy);
             let bounds = session.capture.bounds();
             let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0));
-            let to = Pos2::new(end as f32, 60.0);
-            let mut events = vec![
-                button(Pos2::new(start as f32, 0.0), true),
-                egui::Event::PointerMoved(to),
-            ];
+            let mut events = vec![button(start, true), egui::Event::PointerMoved(end)];
             if released {
-                events.push(button(to, false));
+                events.push(button(end, false));
+                events.push(egui::Event::PointerMoved(Pos2::new(150.0, 100.0)));
             }
             let raw = egui::RawInput {
                 events,
@@ -1622,10 +1629,15 @@ mod tests {
                 command = session.handle_pointer(ui.ctx(), &response, canvas, bounds, None);
             });
             out.textures_delta.clear();
+            if start == end {
+                assert_eq!(command, None);
+                assert_eq!(session.stage, OverlayStage::Idle);
+                continue;
+            }
             assert_eq!(
                 session.stage.selection_rect(),
                 Some(ScreenRect {
-                    x: start.min(end),
+                    x: start.x.min(end.x) as i32,
                     y: 0,
                     width: 80,
                     height: 60,
