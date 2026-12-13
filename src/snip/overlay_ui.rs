@@ -185,7 +185,9 @@ impl SnipOverlaySession {
     fn base_viewport_builder() -> ViewportBuilder {
         ViewportBuilder::default()
             .with_title(OVERLAY_VIEWPORT_TITLE)
-            .with_decorations(false)
+            // egui-winit's undecorated shadow moves the client area down one pixel.
+            // Let Win32 calculate it from our borderless popup style instead.
+            .with_decorations(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
@@ -254,8 +256,9 @@ impl SnipOverlaySession {
             let ppp = ctx.pixels_per_point().max(1.0);
             let gl_matches = is_gl_canvas_synced(canvas_logical, ppp, b);
 
-            if !bounds_match && let Some(hwnd) = hwnd {
-                apply_overlay_tool_popup_style(hwnd);
+            // winit restores WS_CAPTION when showing the window, even at the correct size.
+            let style_changed = hwnd.is_some_and(apply_overlay_tool_popup_style);
+            if (style_changed || !bounds_match) && let Some(hwnd) = hwnd {
                 // SAFETY: Sizes our own cloaked overlay viewport in exact physical pixels.
                 // `SWP_NOSENDCHANGING` bypasses `WM_GETMINMAXINFO` single-monitor clamping.
                 unsafe {
@@ -1109,27 +1112,44 @@ impl SnipOverlaySession {
             return None;
         }
 
-        match self.stage {
-            OverlayStage::Idle => {
-                if primary_pressed && let Some(pos) = interact_pos {
-                    let pt = logical_to_phys(pos, canvas, bounds);
-                    if let Some(target) = self.shape_click_target(pt, bounds) {
-                        return self.lock_selection(target, bounds);
-                    }
-                    self.stage = OverlayStage::Selecting {
-                        anchor: pt,
-                        current: pt,
-                    };
-                }
+        let (press, release) = ctx.input(|i| {
+            let mut buttons = i.events.iter().filter_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => Some((*pressed, *pos)),
+                _ => None,
+            });
+            let press = match self.stage {
+                OverlayStage::Idle => buttons.find_map(|(down, pos)| down.then_some(pos)),
+                _ => None,
+            };
+            let release = buttons.find_map(|(down, pos)| (!down).then_some(pos));
+            (press, release)
+        });
+        if let Some(press) = press {
+            let anchor = logical_to_phys(press, canvas, bounds);
+            if let Some(target) = self.shape_click_target(anchor, bounds) {
+                return self.lock_selection(target, bounds);
             }
+            self.stage = OverlayStage::Selecting {
+                anchor,
+                current: anchor,
+            };
+        }
+
+        match self.stage {
+            OverlayStage::Idle => {}
             OverlayStage::Selecting {
                 anchor,
                 mut current,
             } => {
-                if let Some(pos) = interact_pos {
+                if let Some(pos) = release.or(interact_pos) {
                     current = logical_to_phys(pos, canvas, bounds);
                 }
-                if primary_released || !primary_down {
+                if release.is_some() || !primary_down {
                     let rect = ScreenRect::from_points(anchor.x, anchor.y, current.x, current.y)
                         .clamp_to(bounds);
                     if rect.is_valid_snip() {
@@ -1329,7 +1349,7 @@ fn compute_overlay_window_styles(cur_style: u32, cur_ex_style: u32) -> (u32, u32
     (new_style, new_ex_style)
 }
 
-fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) {
+fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: Updates window styles on our own uniquely titled overlay HWND so tiling WMs
     // treat it as an unmanaged fullscreen overlay rather than a tileable application window.
     unsafe {
@@ -1342,6 +1362,7 @@ fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) {
         if new_ex_style != cur_ex_style {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
         }
+        new_style != cur_style || new_ex_style != cur_ex_style
     }
 }
 
@@ -1574,6 +1595,56 @@ mod tests {
         session.active_idle_monitor = session.monitors.first().copied().unwrap_or(bounds);
         session.last_cursor_phys = ScreenPt { x: 50, y: 50 };
         session
+    }
+
+    #[test]
+    fn corner_drag_uses_press_and_release_positions_when_events_share_a_frame() {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (start, end, released) in [
+            (Pos2::ZERO, Pos2::ZERO, true),
+            (Pos2::ZERO, Pos2::new(80.0, 60.0), false),
+            (Pos2::new(319.0, 0.0), Pos2::new(239.0, 60.0), true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::QuickCopy);
+            let bounds = session.capture.bounds();
+            let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0));
+            let mut events = vec![button(start, true), egui::Event::PointerMoved(end)];
+            if released {
+                events.push(button(end, false));
+                events.push(egui::Event::PointerMoved(Pos2::new(150.0, 100.0)));
+            }
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut command = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+                command = session.handle_pointer(ui.ctx(), &response, canvas, bounds, None);
+            });
+            out.textures_delta.clear();
+            if start == end {
+                assert_eq!(command, None);
+                assert_eq!(session.stage, OverlayStage::Idle);
+                continue;
+            }
+            assert_eq!(
+                session.stage.selection_rect(),
+                Some(ScreenRect {
+                    x: start.x.min(end.x) as i32,
+                    y: 0,
+                    width: 80,
+                    height: 60,
+                })
+            );
+            assert_eq!(command, released.then_some(SnipCommand::CopyImage));
+        }
     }
 
     fn press_key(
