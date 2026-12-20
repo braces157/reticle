@@ -3,8 +3,7 @@ pub mod free_translate;
 pub mod stream;
 
 use crate::config::{AiProviderKind, AppConfig, ProviderMode};
-use std::future::Future;
-use std::pin::Pin;
+use crate::http::{CancelToken, HttpClient};
 use thiserror::Error;
 
 use std::sync::Arc;
@@ -16,10 +15,54 @@ pub enum SnipAction {
     Ocr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskAttachment {
+    Text {
+        content: String,
+        label: String,
+    },
+    Image {
+        b64: Arc<String>,
+        mime: &'static str,
+        label: String,
+    },
+}
+
+impl AskAttachment {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Text { label, .. } | Self::Image { label, .. } => label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskTurn {
+    pub role: AskRole,
+    pub text: String,
+    pub attachment: Option<AskAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AskRequest {
+    pub system_prompt: String,
+    pub turns: Vec<AskTurn>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnipInput {
     pub image_bytes: Vec<u8>,
     pub image_mime: &'static str,
+    pub image_b64: Option<Arc<String>>,
+    pub image_dims: Option<(u32, u32)>,
     pub precomputed_ocr: Option<String>,
     pub action: SnipAction,
     pub target_language: String,
@@ -32,6 +75,8 @@ impl SnipInput {
         Self {
             image_bytes: png_bytes,
             image_mime: "image/png",
+            image_b64: None,
+            image_dims: None,
             precomputed_ocr: None,
             action,
             target_language,
@@ -48,11 +93,19 @@ impl SnipInput {
         Self {
             image_bytes: jpeg_bytes,
             image_mime: "image/jpeg",
+            image_b64: None,
+            image_dims: None,
             precomputed_ocr,
             action,
             target_language,
             custom_prompt: None,
         }
+    }
+
+    pub fn with_preencoded_b64(mut self, b64: Arc<String>, dims: (u32, u32)) -> Self {
+        self.image_b64 = Some(b64);
+        self.image_dims = Some(dims);
+        self
     }
 }
 
@@ -84,20 +137,23 @@ pub enum ProviderKind {
     Byok(AiProviderKind),
 }
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
 pub type DeltaCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub trait SnipProvider: Send + Sync {
     fn name(&self) -> &'static str;
-    fn process<'a>(&'a self, input: SnipInput) -> BoxFuture<'a, Result<SnipOutput, SnipError>>;
-    fn process_streaming<'a>(
-        &'a self,
+    fn process(
+        &self,
+        input: SnipInput,
+        cancel: Option<&CancelToken>,
+    ) -> Result<SnipOutput, SnipError>;
+    fn process_streaming(
+        &self,
         input: SnipInput,
         on_delta: DeltaCallback,
-    ) -> BoxFuture<'a, Result<SnipOutput, SnipError>> {
+        cancel: Option<&CancelToken>,
+    ) -> Result<SnipOutput, SnipError> {
         let _ = on_delta;
-        self.process(input)
+        self.process(input, cancel)
     }
 }
 
@@ -117,7 +173,7 @@ pub fn resolve_provider_kind(config: &AppConfig, action: SnipAction) -> Provider
 pub fn select_provider(
     config: &AppConfig,
     action: SnipAction,
-    http: reqwest::Client,
+    http: HttpClient,
 ) -> Box<dyn SnipProvider> {
     match resolve_provider_kind(config, action) {
         ProviderKind::Free => Box::new(free_translate::FreeTranslateProvider::new(http)),
@@ -128,30 +184,16 @@ pub fn select_provider(
     }
 }
 
-pub fn try_build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(45))
-        .tcp_nodelay(true)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-
-    if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let proxy = reqwest::Proxy::all(raw)
-            .map_err(|err| format!("invalid proxy URL '{raw}': {err}"))?;
-        builder = builder.proxy(proxy);
-    }
-
-    builder
-        .build()
-        .map_err(|err| format!("failed to build HTTP client: {err}"))
+pub fn try_build_http_client(proxy_url: Option<&str>) -> Result<HttpClient, String> {
+    HttpClient::new(proxy_url)
 }
 
-pub fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+pub fn build_http_client(proxy_url: Option<&str>) -> HttpClient {
     match try_build_http_client(proxy_url) {
         Ok(client) => client,
         Err(err) => {
             log::warn!("{err}; falling back to default HTTP client");
-            try_build_http_client(None).unwrap_or_else(|_| reqwest::Client::new())
+            try_build_http_client(None).expect("default WinHTTP client config is valid")
         }
     }
 }

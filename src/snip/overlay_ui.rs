@@ -142,7 +142,7 @@ impl SnipOverlaySession {
             text_area_id: Id::unique("snip-inline-text-area"),
             text_edit_id: Id::unique("snip-inline-text-edit"),
             last_mode_bar_size: Vec2::new(260.0, 48.0),
-            last_actions_bar_size: Vec2::new(436.0, 48.0),
+            last_actions_bar_size: Vec2::new(504.0, 48.0),
             last_draw_bar_size: Vec2::new(386.0, 48.0),
             last_color_popover_size: Vec2::new(256.0, 40.0),
             mode_bar_rect: None,
@@ -915,7 +915,7 @@ impl SnipOverlaySession {
             return None;
         }
 
-        let (ctrl, shift, enter, c, s, z, y, o, t, e, p, num, nudge) = ctx.input(|i| {
+        let (ctrl, shift, enter, c, s, z, y, o, t, e, q, p, num, nudge) = ctx.input(|i| {
             let ctrl = i.modifiers.matches_logically(Modifiers::CTRL);
             let shift = i.modifiers.shift;
             let plain = !ctrl && !i.modifiers.alt;
@@ -960,6 +960,7 @@ impl SnipOverlaySession {
                 plain && i.key_pressed(Key::O),
                 plain && i.key_pressed(Key::T),
                 plain && i.key_pressed(Key::E),
+                plain && i.key_pressed(Key::Q),
                 plain && i.key_pressed(Key::P),
                 num,
                 (dx, dy),
@@ -999,6 +1000,9 @@ impl SnipOverlaySession {
         }
         if t {
             return Some(SnipCommand::Translate);
+        }
+        if q {
+            return Some(SnipCommand::QuickAsk);
         }
         if e {
             return Some(SnipCommand::ExplainCode);

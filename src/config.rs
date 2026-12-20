@@ -6,6 +6,7 @@ use thiserror::Error;
 
 pub const DEFAULT_HOTKEY: &str = "Alt+O";
 pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "PrintScreen";
+pub const DEFAULT_QUICK_ASK_HOTKEY: &str = "Alt+A";
 pub const DEFAULT_TARGET_LANGUAGE: &str = "en";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
@@ -97,6 +98,10 @@ fn default_quick_copy_hotkey() -> Option<String> {
     Some(DEFAULT_QUICK_COPY_HOTKEY.to_string())
 }
 
+fn default_quick_ask_hotkey() -> Option<String> {
+    Some(DEFAULT_QUICK_ASK_HOTKEY.to_string())
+}
+
 fn default_override_print_screen() -> bool {
     true
 }
@@ -159,6 +164,9 @@ pub struct AppConfig {
     pub quick_copy_hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_translate_hotkey: Option<String>,
+    /// Global hotkey to summon Quick AI Ask directly. Set to `null` or `""` to disable.
+    #[serde(default = "default_quick_ask_hotkey")]
+    pub quick_ask_hotkey: Option<String>,
     /// Intercept bare PrintScreen (`VK_SNAPSHOT`) via a low-level Windows keyboard hook
     /// so pressing PrintScreen triggers Reticle even when Windows Snipping Tool claims it.
     #[serde(default = "default_override_print_screen")]
@@ -191,6 +199,7 @@ impl Default for AppConfig {
             hotkey: DEFAULT_HOTKEY.to_string(),
             quick_copy_hotkey: default_quick_copy_hotkey(),
             quick_translate_hotkey: None,
+            quick_ask_hotkey: default_quick_ask_hotkey(),
             override_print_screen: default_override_print_screen(),
             save_dir: None,
             target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
@@ -247,6 +256,13 @@ impl AppConfig {
             .is_some_and(|s| s.trim().is_empty())
         {
             cfg.quick_translate_hotkey = None;
+        }
+        if cfg
+            .quick_ask_hotkey
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            cfg.quick_ask_hotkey = None;
         }
         if cfg.save_dir.as_deref().is_some_and(|s| s.trim().is_empty()) {
             cfg.save_dir = None;
@@ -360,6 +376,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.hotkey, "Alt+O");
         assert_eq!(cfg.quick_copy_hotkey.as_deref(), Some("PrintScreen"));
+        assert_eq!(cfg.quick_ask_hotkey.as_deref(), Some("Alt+A"));
         assert!(cfg.override_print_screen);
         assert_eq!(cfg.target_language, "en");
         assert_eq!(cfg.mode, ProviderMode::Free);
@@ -372,6 +389,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(parsed["hotkey"], "Alt+O");
         assert_eq!(parsed["quick_copy_hotkey"], "PrintScreen");
+        assert_eq!(parsed["quick_ask_hotkey"], "Alt+A");
         assert_eq!(parsed["target_language"], "en");
         assert_eq!(parsed["mode"], "free");
         assert_eq!(parsed["override_print_screen"], true);
@@ -485,13 +503,18 @@ mod tests {
         assert_eq!(cfg.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
 
         let blank = AppConfig::from_json_str(
-            r#"{"quick_copy_hotkey":"  ","quick_translate_hotkey":"   ","save_dir":"","proxy":"  "}"#,
+            r#"{"quick_copy_hotkey":"  ","quick_translate_hotkey":"   ","quick_ask_hotkey":"  ","save_dir":"","proxy":"  "}"#,
         )
         .expect("normalize blank optionals");
         assert_eq!(blank.quick_copy_hotkey, None);
         assert_eq!(blank.quick_translate_hotkey, None);
+        assert_eq!(blank.quick_ask_hotkey, None);
         assert_eq!(blank.save_dir, None);
         assert_eq!(blank.proxy, None);
+
+        let custom_ask = AppConfig::from_json_str(r#"{"quick_ask_hotkey":"Ctrl+Alt+A"}"#)
+            .expect("parse custom quick_ask_hotkey");
+        assert_eq!(custom_ask.quick_ask_hotkey.as_deref(), Some("Ctrl+Alt+A"));
     }
 
     #[test]

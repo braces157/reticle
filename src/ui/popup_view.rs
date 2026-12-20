@@ -1,11 +1,12 @@
-use crate::providers::SnipAction;
+use crate::providers::{AskAttachment, AskRole, SnipAction};
 use crate::snip::toolbar::{
     paint_area_icon, paint_close_icon, paint_copy_icon, paint_download_icon,
     paint_highlight_tool_icon, paint_pin_icon,
 };
 use crate::ui::ocr_highlight;
 use crate::ui::popup::{
-    PopupContent, SnipPopupApp, ToastKind, COPY_FEEDBACK_DURATION, POPUP_HEIGHT_MAX_RESULT,
+    PopupContent, QuickAskPreview, QuickAskState, SnipPopupApp, ToastKind, COPY_FEEDBACK_DURATION,
+    POPUP_HEIGHT_MAX_RESULT, QUICK_ASK_HEIGHT_MAX,
 };
 use crate::ui::theme;
 use egui::text::{LayoutJob, TextFormat};
@@ -169,6 +170,10 @@ pub fn render_popup(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         ai_enhancing: true,
                         ..
                     }
+                    | PopupContent::QuickAsk(QuickAskState {
+                        is_streaming: true,
+                        ..
+                    })
             );
             if is_streaming_bar {
                 render_loading_shimmer(ui);
@@ -535,6 +540,21 @@ fn render_header(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
                                 .color(theme::TEXT_PRIMARY),
                         );
                     }
+                    PopupContent::QuickAsk(state) => {
+                        ui.label(
+                            RichText::new("Quick Ask")
+                                .size(14.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if let Some(ref provider) = state.provider_label {
+                            ui.label(
+                                RichText::new(short_provider_display(provider))
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    }
                     _ => {
                         ui.label(
                             RichText::new("Reticle")
@@ -711,6 +731,8 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     let line_count = text.lines().count().max(1);
+                                    let card_inner_w = ui.available_width();
+                                    let edit_w = (card_inner_w - 36.0).max(80.0);
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         // 32px left line-number gutter matching `.ln .g`
@@ -747,7 +769,7 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                                                             wrap_width: f32| {
                                             let job = ocr_highlight::build_ocr_layout_job(
                                                 string.as_str(),
-                                                wrap_width,
+                                                wrap_width.min(edit_w),
                                                 active_kind,
                                             );
                                             ui.fonts_mut(|f| f.layout_job(job))
@@ -755,7 +777,7 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                                         let edit = egui::TextEdit::multiline(text)
                                             .id(editor_id)
                                             .frame(Frame::NONE)
-                                            .desired_width(f32::INFINITY)
+                                            .desired_width(edit_w)
                                             .desired_rows(line_count.clamp(3, 14))
                                             .layouter(&mut layouter);
                                         let resp = ui.add(edit);
@@ -773,8 +795,16 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                 return;
             }
 
+            if matches!(app.content, PopupContent::QuickAsk(_)) {
+                measured = render_quick_ask_body(app, ui, ctx);
+                return;
+            }
+
             match &app.content {
-                PopupContent::Hidden | PopupContent::Ocr { .. } | PopupContent::Toast { .. } => {}
+                PopupContent::Hidden
+                | PopupContent::Ocr { .. }
+                | PopupContent::QuickAsk(_)
+                | PopupContent::Toast { .. } => {}
                 PopupContent::Loading { action } => {
                     let verb = match action {
                         SnipAction::Translate => "Translating…",
@@ -855,10 +885,13 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                 PopupContent::Result { output, .. } => {
                     let is_explain = active_action == SnipAction::ExplainCode || output.is_markdown;
                     let followup_input = &mut app.followup_input;
+                    let body_w = ui.available_width().max(120.0);
                     let scroll_out = ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.set_max_width(body_w);
                             let inner = ui.vertical(|ui| {
+                                ui.set_max_width(body_w);
                                 // Top chip row (28px tall, 12px margin-bottom)
                                 ui.horizontal(|ui| {
                                     ui.set_height(28.0);
@@ -935,7 +968,7 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                                                 ..Default::default()
                                             },
                                         );
-                                        ui.add(egui::Label::new(job).selectable(true));
+                                        ui.add(egui::Label::new(job).wrap().selectable(true));
                                     }
                                 }
 
@@ -962,7 +995,7 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
                                                     ..Default::default()
                                                 },
                                             );
-                                            ui.add(egui::Label::new(job).selectable(true));
+                                            ui.add(egui::Label::new(job).wrap().selectable(true));
                                         });
                                 }
 
@@ -1004,6 +1037,589 @@ fn render_body(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) -
     }
 
     measured
+}
+
+fn quick_ask_chip_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.5),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 24.0), Sense::click());
+    let hovered = resp.hovered();
+    let fill = if active {
+        theme::ACCENT_TINT
+    } else if hovered {
+        theme::BG_PILL_HOVER
+    } else {
+        theme::BG_PILL
+    };
+    let ink = if active {
+        theme::ACCENT_INLINE_CODE
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), fill);
+    if active {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 77, 46, 90)),
+            StrokeKind::Inside,
+        );
+    }
+    p.galley(
+        Pos2::new(
+            rect.left() + 8.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        ink,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+const QUICK_ASK_PREVIEW_MAX_W: f32 = 180.0;
+const QUICK_ASK_PREVIEW_MAX_H: f32 = 64.0;
+
+pub(crate) fn fit_preview_size(img_w: u32, img_h: u32, max_w: f32, max_h: f32) -> Vec2 {
+    if img_w == 0 || img_h == 0 || max_w <= 0.0 || max_h <= 0.0 {
+        return Vec2::new(24.0_f32.min(max_w.max(0.0)), 16.0_f32.min(max_h.max(0.0)));
+    }
+    let wf = img_w as f32;
+    let hf = img_h as f32;
+    let scale = (max_w / wf).min(max_h / hf).min(1.0);
+    let w = (wf * scale).clamp(24.0_f32.min(max_w), max_w);
+    let h = (hf * scale).clamp(16.0_f32.min(max_h), max_h);
+    Vec2::new(w, h)
+}
+
+fn quick_ask_preview_title(raw_label: &str) -> &str {
+    if raw_label.starts_with("Snip") {
+        "Snip"
+    } else if raw_label.starts_with("Clipboard") {
+        "Clipboard image"
+    } else {
+        raw_label
+    }
+}
+
+fn render_quick_ask_image_preview(
+    ui: &mut egui::Ui,
+    body_w: f32,
+    raw_label: &str,
+    preview: Option<&QuickAskPreview>,
+) -> bool {
+    let mut removed = false;
+    let thumb_size = preview
+        .map(|p| {
+            fit_preview_size(
+                p.dims.0,
+                p.dims.1,
+                QUICK_ASK_PREVIEW_MAX_W,
+                QUICK_ASK_PREVIEW_MAX_H,
+            )
+        })
+        .unwrap_or_else(|| Vec2::new(64.0, 44.0));
+    let row_h = thumb_size.y.max(36.0);
+    Frame::new()
+        .fill(theme::BG_CARD)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let inner_w = (body_w - 22.0).max(80.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+
+                    let (thumb_rect, _) = ui.allocate_exact_size(thumb_size, Sense::hover());
+                    let p = ui.painter();
+                    let r = CornerRadius::same(theme::RADIUS_SM);
+                    p.rect_filled(thumb_rect, r, theme::BG_WINDOW);
+                    if let Some(prev) = preview {
+                        let inner = thumb_rect.shrink(1.0);
+                        if inner.width() > 0.0 && inner.height() > 0.0 {
+                            p.image(
+                                prev.texture.id(),
+                                inner,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                    } else {
+                        let bar = Color32::from_rgb(58, 61, 77);
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                thumb_rect.min + Vec2::new(8.0, 10.0),
+                                Vec2::new(28.0, 4.0),
+                            ),
+                            CornerRadius::same(2),
+                            bar,
+                        );
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                thumb_rect.min + Vec2::new(8.0, 19.0),
+                                Vec2::new(42.0, 4.0),
+                            ),
+                            CornerRadius::same(2),
+                            bar,
+                        );
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                thumb_rect.min + Vec2::new(8.0, 28.0),
+                                Vec2::new(22.0, 4.0),
+                            ),
+                            CornerRadius::same(2),
+                            Color32::from_rgb(45, 79, 122),
+                        );
+                    }
+                    p.rect_stroke(
+                        thumb_rect,
+                        r,
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        StrokeKind::Inside,
+                    );
+
+                    let title = quick_ask_preview_title(raw_label);
+                    let dims_text = preview
+                        .map(|p| format!("{} × {} px", p.dims.0, p.dims.1))
+                        .unwrap_or_else(|| raw_label.to_string());
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(title)
+                                .size(12.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(dims_text)
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        let hovered = btn_resp.hovered();
+                        let p = ui.painter();
+                        if hovered {
+                            p.rect_filled(
+                                btn_rect,
+                                CornerRadius::same(theme::RADIUS_SM),
+                                theme::BG_PILL_HOVER,
+                            );
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        paint_close_icon(
+                            p,
+                            btn_rect.center(),
+                            if hovered {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                        );
+                        if btn_resp.on_hover_text("Remove attached image").clicked() {
+                            removed = true;
+                        }
+                    });
+                },
+            );
+        });
+    removed
+}
+
+fn render_quick_ask_body(
+    app: &mut SnipPopupApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+) -> Option<f32> {
+    let body_w = ui.available_width().max(120.0);
+    let has_last_crop = app.last_crop.is_some();
+    let just_copied = app
+        .copied_at
+        .map(|t| t.elapsed() < COPY_FEEDBACK_DURATION)
+        .unwrap_or(false);
+
+    let mut escape_pressed = false;
+    let mut submit_prompt = false;
+    let mut stop_streaming = false;
+    let mut attach_clipboard = false;
+    let mut attach_last_snip = false;
+    let mut remove_attachment = false;
+    let mut copy_latest = false;
+    let mut open_config = false;
+
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        escape_pressed = true;
+    }
+
+    let measured_h = if let PopupContent::QuickAsk(state) = &mut app.content {
+        let input_id = ui.make_persistent_id("quick_ask_prompt_input");
+        let input_focused = ui.memory(|m| m.has_focus(input_id));
+
+        if input_focused {
+            ui.input_mut(|i| {
+                let mut idx = 0;
+                while idx < i.events.len() {
+                    let is_plain_enter = matches!(
+                        &i.events[idx],
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.matches_exact(egui::Modifiers::NONE)
+                    );
+                    if is_plain_enter {
+                        i.events.remove(idx);
+                        submit_prompt = true;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            });
+        }
+
+        let has_thread = !state.turns.is_empty() || state.is_streaming;
+        let has_answer = state.latest_assistant_text().is_some();
+        let image_attachment_label = match &state.pending_attachment {
+            Some(AskAttachment::Image { label, .. }) => Some(label.clone()),
+            _ => None,
+        };
+        let has_image_preview = image_attachment_label.is_some();
+        let outer = ui.vertical(|ui| {
+            ui.set_max_width(body_w);
+
+            if has_thread {
+                let preview_reserve = if has_image_preview { 96.0 } else { 0.0 };
+                let max_thread_h = (QUICK_ASK_HEIGHT_MAX - 236.0 - preview_reserve).max(140.0);
+                ScrollArea::vertical()
+                    .id_salt("quick_ask_thread_scroll")
+                    .max_height(max_thread_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_max_width(body_w);
+                        for (idx, turn) in state.turns.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(10.0);
+                            }
+                            match turn.role {
+                                AskRole::User => {
+                                    Frame::new()
+                                        .fill(theme::BG_PILL)
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            let inner_w = (body_w - 20.0).max(80.0);
+                                            ui.set_max_width(inner_w);
+                                            if let Some(ref att) = turn.attachment {
+                                                ui.label(
+                                                    RichText::new(att.label())
+                                                        .size(11.0)
+                                                        .color(theme::ACCENT_INLINE_CODE),
+                                                );
+                                                ui.add_space(3.0);
+                                            }
+                                            let mut job = LayoutJob::default();
+                                            job.wrap.max_width = inner_w;
+                                            job.append(
+                                                &turn.text,
+                                                0.0,
+                                                TextFormat {
+                                                    font_id: FontId::proportional(13.0),
+                                                    color: theme::TEXT_PRIMARY,
+                                                    line_height: Some(20.0),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                                        });
+                                }
+                                AskRole::Assistant => {
+                                    render_v2_markdown(ui, &turn.text);
+                                }
+                            }
+                        }
+
+                        if state.is_streaming {
+                            ui.add_space(10.0);
+                            if let Some(ref partial) = state.streaming_text
+                                && !partial.is_empty()
+                            {
+                                render_v2_markdown(ui, partial);
+                            } else {
+                                ui.label(
+                                    RichText::new("Thinking…")
+                                        .size(13.0)
+                                        .color(theme::TEXT_TERTIARY),
+                                );
+                            }
+                        }
+
+                        if state.needs_scroll_to_bottom {
+                            ui.scroll_to_cursor(Some(Align::BOTTOM));
+                            state.needs_scroll_to_bottom = false;
+                        }
+                    });
+                ui.add_space(10.0);
+            }
+
+            if let Some(ref err) = state.error {
+                let needs_config = err.to_ascii_lowercase().contains("config.json")
+                    || err.to_ascii_lowercase().contains("api key");
+                Frame::new()
+                    .fill(theme::WARN_BANNER_BG)
+                    .stroke(Stroke::new(1.0, theme::WARN_BANNER_BORDER))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width((body_w - 20.0).max(80.0));
+                        ui.set_max_width((body_w - 20.0).max(80.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err)
+                                    .size(12.0)
+                                    .color(theme::WARN_BANNER_TEXT),
+                            )
+                            .wrap(),
+                        );
+                        if needs_config {
+                            ui.add_space(6.0);
+                            if quick_ask_chip_btn(ui, "Open config.json", true).clicked() {
+                                open_config = true;
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+            }
+
+            // Context attachment chips + stop/copy utility controls
+            let show_chip_row = !has_image_preview || state.is_streaming || has_answer;
+            if show_chip_row {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if !has_image_preview {
+                        if let Some(ref att) = state.pending_attachment {
+                            let chip_text = format!("{}  ×", att.label());
+                            if quick_ask_chip_btn(ui, &chip_text, true)
+                                .on_hover_text("Remove attached context")
+                                .clicked()
+                            {
+                                remove_attachment = true;
+                            }
+                        } else {
+                            if quick_ask_chip_btn(ui, "+ Clipboard", false)
+                                .on_hover_text("Attach text or image from clipboard")
+                                .clicked()
+                            {
+                                attach_clipboard = true;
+                            }
+                            let snip_tip = if has_last_crop {
+                                "Attach your most recent snip"
+                            } else {
+                                "No recent snip yet"
+                            };
+                            if quick_ask_chip_btn(ui, "+ Last Snip", false)
+                                .on_hover_text(snip_tip)
+                                .clicked()
+                            {
+                                attach_last_snip = true;
+                            }
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if state.is_streaming {
+                            if quick_ask_chip_btn(ui, "Stop", true)
+                                .on_hover_text("Stop streaming (Esc)")
+                                .clicked()
+                            {
+                                stop_streaming = true;
+                            }
+                        } else if has_answer {
+                            let label = if just_copied { "Copied" } else { "Copy" };
+                            if quick_ask_chip_btn(ui, label, just_copied)
+                                .on_hover_text("Copy latest answer")
+                                .clicked()
+                            {
+                                copy_latest = true;
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+            }
+
+            if let Some(ref img_label) = image_attachment_label {
+                if render_quick_ask_image_preview(
+                    ui,
+                    body_w,
+                    img_label,
+                    state.pending_preview.as_ref(),
+                ) {
+                    remove_attachment = true;
+                }
+                ui.add_space(8.0);
+            }
+
+            // Auto-expanding multiline prompt composer
+            let composer_stroke = if input_focused {
+                Stroke::new(1.0, theme::BORDER_HIGHLIGHT)
+            } else {
+                Stroke::new(1.0, theme::BORDER_SUBTLE)
+            };
+            Frame::new()
+                .fill(theme::BG_CARD)
+                .stroke(composer_stroke)
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 8,
+                    top: 8,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+                    let inner_w = (body_w - 22.0).max(80.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let edit_w = (inner_w - 38.0).max(80.0);
+                        let edit_box = ui.allocate_ui_with_layout(
+                            Vec2::new(edit_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(edit_w);
+                                ScrollArea::vertical()
+                                    .id_salt("quick_ask_input_scroll")
+                                    .max_width(edit_w)
+                                    .max_height(120.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let resp = ui.add(
+                                            egui::TextEdit::multiline(&mut state.draft)
+                                                .id(input_id)
+                                                .frame(Frame::NONE)
+                                                .font(FontId::proportional(13.5))
+                                                .text_color(theme::TEXT_PRIMARY)
+                                                .hint_text(
+                                                    RichText::new("Ask anything…")
+                                                        .size(13.0)
+                                                        .color(theme::TEXT_MUTED),
+                                                )
+                                                .desired_rows(2)
+                                                .desired_width(edit_w)
+                                                .return_key(Some(egui::KeyboardShortcut::new(
+                                                    egui::Modifiers::SHIFT,
+                                                    egui::Key::Enter,
+                                                ))),
+                                        );
+                                        if state.needs_input_focus {
+                                            resp.request_focus();
+                                            if ui.memory(|m| m.has_focus(input_id)) {
+                                                state.needs_input_focus = false;
+                                                if !state.focus_logged {
+                                                    state.focus_logged = true;
+                                                    if let Some(t0) = state.summoned_at {
+                                                        log::info!(
+                                                            "[QuickAsk] summon-to-focused-caret={}ms",
+                                                            t0.elapsed().as_millis()
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+
+                        let can_send = !state.draft.trim().is_empty();
+                        let top_pad = (edit_box.response.rect.height() - 28.0).max(0.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if top_pad > 0.0 {
+                                ui.add_space(top_pad);
+                            }
+                            let (btn_rect, btn_resp) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                            let fill = if !can_send {
+                                theme::BG_PILL
+                            } else if btn_resp.hovered() {
+                                Color32::from_rgb(255, 96, 68)
+                            } else {
+                                theme::ACCENT_PICK
+                            };
+                            let icon_col = if can_send {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_MUTED
+                            };
+                            let p = ui.painter();
+                            p.rect_filled(btn_rect, CornerRadius::same(theme::RADIUS_SM), fill);
+                            paint_send_arrow(p, btn_rect.center(), icon_col);
+                            if can_send && btn_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if btn_resp
+                                .on_hover_text("Send (Enter · Shift+Enter for newline)")
+                                .clicked()
+                                && can_send
+                            {
+                                submit_prompt = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+        if remove_attachment {
+            state.pending_attachment = None;
+            state.pending_preview = None;
+            state.needs_input_focus = true;
+        }
+
+        Some(outer.response.rect.height())
+    } else {
+        None
+    };
+
+    if escape_pressed {
+        app.handle_quick_ask_escape(ctx);
+    } else if stop_streaming {
+        app.abort_active_ask();
+    } else if submit_prompt {
+        app.submit_quick_ask(ctx);
+    }
+    if attach_clipboard {
+        app.attach_clipboard_to_quick_ask(ctx);
+    } else if attach_last_snip {
+        app.attach_last_snip_to_quick_ask(ctx);
+    }
+    if copy_latest {
+        app.copy_primary_result(ctx);
+    }
+    if open_config {
+        app.open_config();
+    }
+
+    measured_h
 }
 
 fn segment_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
@@ -1093,6 +1709,7 @@ fn render_followup_input(ui: &mut egui::Ui, text: &mut String) -> bool {
 /// Renders Explain Markdown matching v2 mock: crisp white headings, vermilion bullet dots,
 /// vermilion-tinted inline `code` pills, and `#131317` syntax-highlighted fenced code blocks.
 fn render_v2_markdown(ui: &mut egui::Ui, md: &str) {
+    let content_w = ui.available_width().max(80.0);
     let lines: Vec<&str> = md.lines().collect();
     let mut i = 0usize;
     let mut first_block = true;
@@ -1126,12 +1743,11 @@ fn render_v2_markdown(ui: &mut egui::Ui, md: &str) {
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let job = ocr_highlight::build_code_block_layout_job(
-                        &code,
-                        ui.available_width(),
-                    );
-                    ui.add(egui::Label::new(job).selectable(true));
+                    let code_w = (content_w - 24.0).max(60.0);
+                    ui.set_min_width(code_w);
+                    ui.set_max_width(code_w);
+                    let job = ocr_highlight::build_code_block_layout_job(&code, code_w);
+                    ui.add(egui::Label::new(job).wrap().selectable(true));
                 });
             continue;
         }
@@ -1147,7 +1763,7 @@ fn render_v2_markdown(ui: &mut egui::Ui, md: &str) {
             }
             first_block = false;
             let mut job = LayoutJob::default();
-            job.wrap.max_width = ui.available_width();
+            job.wrap.max_width = content_w;
             job.append(
                 heading.trim(),
                 0.0,
@@ -1158,7 +1774,7 @@ fn render_v2_markdown(ui: &mut egui::Ui, md: &str) {
                     ..Default::default()
                 },
             );
-            ui.add(egui::Label::new(job).selectable(true));
+            ui.add(egui::Label::new(job).wrap().selectable(true));
             i += 1;
             continue;
         }
@@ -1188,8 +1804,16 @@ fn render_v2_markdown(ui: &mut egui::Ui, md: &str) {
                         2.5,
                         theme::ACCENT_PICK,
                     );
-                    let job = build_inline_md_job(item_text, ui.available_width());
-                    ui.add(egui::Label::new(job).selectable(true));
+                    let text_w = (content_w - 16.0).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(text_w);
+                            let job = build_inline_md_job(item_text, text_w);
+                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                        },
+                    );
                 });
                 i += 1;
             }
@@ -1218,8 +1842,8 @@ fn render_v2_markdown(ui: &mut egui::Ui, md: &str) {
         }
         first_block = false;
         let joined = para.join(" ");
-        let job = build_inline_md_job(&joined, ui.available_width());
-        ui.add(egui::Label::new(job).selectable(true));
+        let job = build_inline_md_job(&joined, content_w);
+        ui.add(egui::Label::new(job).wrap().selectable(true));
     }
 }
 
@@ -1769,16 +2393,14 @@ fn paint_toast_progress_bar(p: &egui::Painter, full_rect: Rect, progress: f32) {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::ui::popup::POPUP_WIDTH;
+    use crate::ui::popup::{
+        build_quick_ask_preview, POPUP_WIDTH, QUICK_ASK_HEIGHT_MAX, QUICK_ASK_POPUP_WIDTH,
+    };
     use crate::ui::tray::TrayController;
     use crate::ui::UiEvent;
     use std::sync::{mpsc, Arc, OnceLock};
 
-    fn test_popup_with_error(ctx: &egui::Context) -> (SnipPopupApp, tokio::runtime::Runtime) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
+    fn test_popup_with_error(ctx: &egui::Context) -> (SnipPopupApp, ()) {
         let (tx, rx) = mpsc::channel::<UiEvent>();
         let slot = Arc::new(OnceLock::new());
         let _ = slot.set(ctx.clone());
@@ -1789,14 +2411,13 @@ mod tests {
             tx,
             rx,
             slot,
-            rt.handle().clone(),
             TrayController::noop(),
         );
         app.content = PopupContent::Error {
             title: "API Key Required".to_string(),
             message: "Explain Code requires a BYOK API key in config.json".to_string(),
         };
-        (app, rt)
+        (app, ())
     }
 
     fn run_frame(ctx: &egui::Context, app: &mut SnipPopupApp, input: egui::RawInput) {
@@ -1932,5 +2553,529 @@ mod tests {
             Some("Rust")
         );
         assert_eq!(short_provider_display("OpenRouter · Claude"), "Claude");
+    }
+
+    #[test]
+    fn explain_long_bullets_wrap_within_popup_width() {
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        app.active_action = SnipAction::ExplainCode;
+        app.content = PopupContent::Result {
+            output: crate::providers::SnipOutput {
+                primary_text: "\
+**What it does**: Reports that a `wincast` instance was stopped.\n\
+\n\
+**How it works**:\n\
+- Terminated the running `wincast` process with PID `35316` and verified clean shutdown.\n\
+- Compared it with the startup target `C:\\Users\\PC\\Desktop\\very-long-folder-name\\wincast.exe` before replacing.\n\
+- The startup entry still launches the stale binary until the Desktop copy is overwritten."
+                    .to_string(),
+                original_text: None,
+                detected_language: None,
+                provider_label: "OpenAI (hy4flash)".to_string(),
+                warning: None,
+                is_markdown: true,
+            },
+            is_streaming: false,
+        };
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(POPUP_WIDTH, 520.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| render_popup(&mut app, ui, &ctx.clone()),
+        );
+        out.textures_delta.clear();
+
+        let max_shape_right = out
+            .shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect().right())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_shape_right <= POPUP_WIDTH + 1.0,
+            "wrapped markdown bullets and follow-up bar must stay within POPUP_WIDTH ({POPUP_WIDTH}px), got max right={max_shape_right:.1}px"
+        );
+        assert!(
+            app.current_height > 290.0,
+            "multi-line wrapped bullets should expand popup height beyond single-line height, got {:.1}",
+            app.current_height
+        );
+    }
+
+    #[test]
+    fn quick_ask_focuses_input_on_frame_one_and_distinguishes_enter_vs_shift_enter() {
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        app.content = PopupContent::QuickAsk(QuickAskState::new(None, None));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(POPUP_WIDTH, 220.0));
+
+        // Frame 1: needs_input_focus focuses the Quick Ask TextEdit
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+        let focused_id = ctx.memory(|m| m.focused());
+        assert!(
+            focused_id.is_some(),
+            "Quick Ask TextEdit must receive focus on frame 1"
+        );
+
+        // Type text + Shift+Enter -> inserts newline without submitting
+        if let PopupContent::QuickAsk(state) = &mut app.content {
+            state.draft = "line1".to_string();
+        }
+        let mut shift_enter = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        shift_enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        run_frame(&ctx, &mut app, shift_enter);
+        match &app.content {
+            PopupContent::QuickAsk(state) => {
+                assert!(
+                    state.turns.is_empty(),
+                    "Shift+Enter must NOT submit the prompt"
+                );
+                assert!(
+                    state.draft.contains('\n'),
+                    "Shift+Enter must insert a newline into draft, got {:?}",
+                    state.draft
+                );
+            }
+            _ => panic!("expected QuickAsk content"),
+        }
+
+        // Plain Enter -> submits (here without API key, sets friendly error) and retains focus
+        let mut plain_enter = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        plain_enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_frame(&ctx, &mut app, plain_enter);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "Plain Enter submit must retain input focus"
+        );
+        match &app.content {
+            PopupContent::QuickAsk(state) => {
+                assert!(
+                    state
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("config.json")),
+                    "Plain Enter should trigger submit_quick_ask (showing missing-key error when unconfigured)"
+                );
+            }
+            _ => panic!("expected QuickAsk content"),
+        }
+    }
+
+    #[test]
+    fn quick_ask_escape_cancels_streaming_first_then_closes_popup() {
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        let mut state = QuickAskState::new(None, None);
+        state.is_streaming = true;
+        state.streaming_text = Some("Partial answer".to_string());
+        app.content = PopupContent::QuickAsk(state);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(POPUP_WIDTH, 260.0));
+
+        // First Escape while streaming -> stops streaming, stays open
+        let mut esc1 = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        esc1.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_frame(&ctx, &mut app, esc1);
+        match &app.content {
+            PopupContent::QuickAsk(state) => {
+                assert!(!state.is_streaming, "First Escape must abort streaming");
+            }
+            _ => panic!("Popup should stay open after cancelling an active stream"),
+        }
+
+        // Second Escape while idle -> closes popup
+        let mut esc2 = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        esc2.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_frame(&ctx, &mut app, esc2);
+        assert!(
+            matches!(app.content, PopupContent::Hidden),
+            "Second Escape while idle must hide popup"
+        );
+    }
+
+    #[test]
+    fn quick_ask_long_markdown_and_code_wrap_within_popup_width() {
+        use crate::providers::AskTurn;
+
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        let mut state = QuickAskState::new(None, None);
+        state.turns.push(AskTurn {
+            role: AskRole::User,
+            text: "explain what test() does with very_long_identifier_name_that_should_wrap_cleanly".to_string(),
+            attachment: None,
+        });
+        state.turns.push(AskTurn {
+            role: AskRole::Assistant,
+            text: "\
+**Summary**: `test()` initializes the worker pool and drains pending jobs.\n\
+\n\
+- Uses `Arc<Mutex<Vec<String>>>` to share state across spawned Tokio tasks without data races.\n\
+- Logs completion timing for `C:\\Users\\PC\\Desktop\\very-long-workspace-folder\\reticle.exe`.\n\
+\n\
+```rust\n\
+pub fn test_very_long_function_signature_for_wrapping(input: &str) -> Result<String, std::io::Error> {\n\
+    Ok(input.trim().to_string())\n\
+}\n\
+```"
+                .to_string(),
+            attachment: None,
+        });
+        app.content = PopupContent::QuickAsk(state);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(POPUP_WIDTH, 520.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| render_popup(&mut app, ui, &ctx.clone()),
+        );
+        out.textures_delta.clear();
+
+        let max_shape_right = out
+            .shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect().right())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_shape_right <= POPUP_WIDTH + 1.0,
+            "Quick Ask thread and code blocks must stay within POPUP_WIDTH ({POPUP_WIDTH}px), got max right={max_shape_right:.1}px"
+        );
+    }
+
+    #[test]
+    fn quick_ask_preview_preserves_aspect_ratio_and_bounds_for_wide_normal_and_tall() {
+        let wide = fit_preview_size(1200, 120, QUICK_ASK_PREVIEW_MAX_W, QUICK_ASK_PREVIEW_MAX_H);
+        assert_eq!(wide, Vec2::new(180.0, 18.0));
+        assert!((wide.x / wide.y - 10.0).abs() < 0.01);
+
+        let normal = fit_preview_size(600, 400, QUICK_ASK_PREVIEW_MAX_W, QUICK_ASK_PREVIEW_MAX_H);
+        assert_eq!(normal, Vec2::new(96.0, 64.0));
+        assert!((normal.x / normal.y - 1.5).abs() < 0.01);
+
+        let tall = fit_preview_size(240, 900, QUICK_ASK_PREVIEW_MAX_W, QUICK_ASK_PREVIEW_MAX_H);
+        assert_eq!(tall, Vec2::new(24.0, 64.0));
+
+        for (w, h, expected) in [
+            (1200u32, 120u32, wide),
+            (600u32, 400u32, normal),
+            (240u32, 900u32, tall),
+        ] {
+            let ctx = egui::Context::default();
+            let (mut app, _rt) = test_popup_with_error(&ctx);
+            let rgba = vec![90u8; (w as usize) * (h as usize) * 4];
+            let preview = build_quick_ask_preview(&ctx, w, h, &rgba);
+            let tex_id = preview.texture.id();
+            let mut state = QuickAskState::new(
+                Some(AskAttachment::Image {
+                    b64: Arc::new("AAAA".to_string()),
+                    mime: "image/jpeg",
+                    label: format!("Snip ({w}×{h})"),
+                }),
+                None,
+            );
+            state.pending_preview = Some(preview);
+            app.content = PopupContent::QuickAsk(state);
+
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(QUICK_ASK_POPUP_WIDTH, 320.0));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| render_popup(&mut app, ui, &ctx.clone()),
+            );
+            out.textures_delta.clear();
+
+            let mut preview_rect: Option<Rect> = None;
+            let mut max_shape_right = 0.0f32;
+            for clipped in &out.shapes {
+                let r = clipped.shape.visual_bounding_rect();
+                max_shape_right = max_shape_right.max(r.right());
+                if let egui::epaint::Shape::Mesh(mesh) = &clipped.shape
+                    && mesh.texture_id == tex_id
+                {
+                    preview_rect = Some(r);
+                }
+            }
+
+            let pr = preview_rect.expect("preview texture mesh must be painted");
+            assert!(
+                pr.width() <= QUICK_ASK_PREVIEW_MAX_W + 0.5
+                    && pr.height() <= QUICK_ASK_PREVIEW_MAX_H + 0.5,
+                "rendered preview ({w}x{h}) exceeded cap 180x64: got {:.1}x{:.1}",
+                pr.width(),
+                pr.height()
+            );
+            // inner = thumb_rect.shrink(1.0) so painted mesh is (expected - 2.0)
+            assert!(
+                (pr.width() - (expected.x - 2.0)).abs() <= 1.5
+                    && (pr.height() - (expected.y - 2.0)).abs() <= 1.5,
+                "rendered preview ({w}x{h}) expected ~{:.1}x{:.1}, got {:.1}x{:.1}",
+                expected.x - 2.0,
+                expected.y - 2.0,
+                pr.width(),
+                pr.height()
+            );
+            assert!(
+                max_shape_right <= QUICK_ASK_POPUP_WIDTH + 1.0,
+                "Quick Ask preview ({w}x{h}) must stay within QUICK_ASK_POPUP_WIDTH ({QUICK_ASK_POPUP_WIDTH}px), got {max_shape_right:.1}px"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_ask_preview_remove_button_clears_attachment_and_preview() {
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        let rgba = vec![120u8; 600 * 400 * 4];
+        let preview = build_quick_ask_preview(&ctx, 600, 400, &rgba);
+        let mut state = QuickAskState::new(
+            Some(AskAttachment::Image {
+                b64: Arc::new("AAAA".to_string()),
+                mime: "image/jpeg",
+                label: "Snip (600×400)".to_string(),
+            }),
+            None,
+        );
+        state.pending_preview = Some(preview);
+        app.content = PopupContent::QuickAsk(state);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(QUICK_ASK_POPUP_WIDTH, 300.0));
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+
+        // Preview card starts at y = HEADER_HEIGHT (52), inner_margin (10, 8), thumb height 64 ->
+        // centered vertically around y = 52 + 8 + 32 = 92; right-aligned 24x24 button at
+        // x = QUICK_ASK_POPUP_WIDTH - 16 (body right) - 10 (card right) - 12 (half btn) = 422.
+        let remove_pos = Pos2::new(QUICK_ASK_POPUP_WIDTH - 16.0 - 10.0 - 12.0, HEADER_HEIGHT + 8.0 + 32.0);
+        let mut down = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        down.events.push(egui::Event::PointerMoved(remove_pos));
+        down.events.push(egui::Event::PointerButton {
+            pos: remove_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_frame(&ctx, &mut app, down);
+
+        let mut up = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        up.events.push(egui::Event::PointerMoved(remove_pos));
+        up.events.push(egui::Event::PointerButton {
+            pos: remove_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_frame(&ctx, &mut app, up);
+
+        match &app.content {
+            PopupContent::QuickAsk(state) => {
+                assert!(
+                    state.pending_attachment.is_none(),
+                    "Clicking × on preview card must clear pending_attachment"
+                );
+                assert!(
+                    state.pending_preview.is_none(),
+                    "Clicking × on preview card must clear pending_preview"
+                );
+            }
+            _ => panic!("expected QuickAsk content"),
+        }
+    }
+
+    #[test]
+    fn quick_ask_initial_composer_is_two_rows_tall_and_fits_width() {
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        app.content = PopupContent::QuickAsk(QuickAskState::new(None, None));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(QUICK_ASK_POPUP_WIDTH, 260.0));
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| render_popup(&mut app, ui, &ctx.clone()),
+        );
+        out.textures_delta.clear();
+
+        let max_shape_right = out
+            .shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect().right())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_shape_right <= QUICK_ASK_POPUP_WIDTH + 1.0,
+            "Initial Quick Ask composer must stay within QUICK_ASK_POPUP_WIDTH ({QUICK_ASK_POPUP_WIDTH}px), got {max_shape_right:.1}px"
+        );
+
+        // Composer card is the BG_CARD rounded rect below the chip row (y > HEADER_HEIGHT + 24)
+        let composer_rect = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r) if r.fill == theme::BG_CARD && r.rect.top() > HEADER_HEIGHT + 20.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("composer frame rect must be painted");
+
+        assert!(
+            composer_rect.height() >= 44.0,
+            "Initial 2-row Quick Ask composer frame must be >= 44px tall, got {:.1}px",
+            composer_rect.height()
+        );
+    }
+
+    #[test]
+    fn quick_ask_multiturn_thread_with_preview_and_composer_stays_within_bounds() {
+        use crate::providers::AskTurn;
+
+        let ctx = egui::Context::default();
+        let (mut app, _rt) = test_popup_with_error(&ctx);
+        let rgba = vec![80u8; 600 * 400 * 4];
+        let preview = build_quick_ask_preview(&ctx, 600, 400, &rgba);
+        let mut state = QuickAskState::new(
+            Some(AskAttachment::Image {
+                b64: Arc::new("AAAA".to_string()),
+                mime: "image/jpeg",
+                label: "Clipboard (600×400)".to_string(),
+            }),
+            None,
+        );
+        state.pending_preview = Some(preview);
+        for idx in 0..4 {
+            state.turns.push(AskTurn {
+                role: AskRole::User,
+                text: format!("Question #{idx}: inspect this layout and verify wrapping at 460px."),
+                attachment: None,
+            });
+            state.turns.push(AskTurn {
+                role: AskRole::Assistant,
+                text: format!(
+                    "**Answer #{idx}**: Multi-turn response with `inline_code` and a bullet list.\n\
+                     - Ensures `ScrollArea` clamps the thread height cleanly.\n\
+                     - Keeps the preview card and 2-row composer visible without clipping."
+                ),
+                attachment: None,
+            });
+        }
+        app.content = PopupContent::QuickAsk(state);
+
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(QUICK_ASK_POPUP_WIDTH, QUICK_ASK_HEIGHT_MAX),
+        );
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| render_popup(&mut app, ui, &ctx.clone()),
+        );
+        out.textures_delta.clear();
+
+        let max_shape_right = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let vis = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+                vis.is_positive().then_some(vis.right())
+            })
+            .fold(0.0f32, f32::max);
+        let max_shape_bottom = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let vis = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+                vis.is_positive().then_some(vis.bottom())
+            })
+            .fold(0.0f32, f32::max);
+        let composer_bottom = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r) if r.fill == theme::BG_CARD => Some(r.rect.bottom()),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_shape_right <= QUICK_ASK_POPUP_WIDTH + 1.0,
+            "Multi-turn Quick Ask + preview must stay within {QUICK_ASK_POPUP_WIDTH}px width, got {max_shape_right:.1}px"
+        );
+        assert!(
+            max_shape_bottom <= QUICK_ASK_HEIGHT_MAX + 1.0,
+            "Multi-turn Quick Ask + preview must stay within {QUICK_ASK_HEIGHT_MAX}px height, got {max_shape_bottom:.1}px"
+        );
+        assert!(
+            composer_bottom <= QUICK_ASK_HEIGHT_MAX,
+            "Composer bottom must stay visible inside {QUICK_ASK_HEIGHT_MAX}px, got {composer_bottom:.1}px"
+        );
+        assert!(
+            app.current_height <= QUICK_ASK_HEIGHT_MAX,
+            "Synced Quick Ask height must not exceed {QUICK_ASK_HEIGHT_MAX}px, got {:.1}px",
+            app.current_height
+        );
     }
 }

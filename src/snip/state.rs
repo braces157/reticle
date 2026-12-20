@@ -69,6 +69,7 @@ pub enum SnipCommand {
     OcrCopy,
     Translate,
     ExplainCode,
+    QuickAsk,
     Cancel,
 }
 

@@ -1,6 +1,6 @@
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Style, TextStyle,
-    Visuals,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Stroke, Style,
+    TextStyle, Visuals,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -72,9 +72,37 @@ fn load_font_if_exists(fonts: &mut FontDefinitions, name: &str, path: &str) -> b
     false
 }
 
-/// Loads native Windows 11 Segoe UI + Cascadia Mono + multi-script fallbacks for crisp Unicode.
-fn install_windows_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
+const SCRIPT_THAI: u8 = 1 << 0;
+const SCRIPT_INDIC: u8 = 1 << 1;
+const SCRIPT_CJK: u8 = 1 << 2;
+const SCRIPT_JP: u8 = 1 << 3;
+const SCRIPT_KR: u8 = 1 << 4;
+const SCRIPT_SYMBOL: u8 = 1 << 5;
+
+fn required_script_mask(text: &str) -> u8 {
+    let mut mask = 0u8;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp < 0x0590 {
+            continue;
+        }
+        match cp {
+            0x0E00..=0x0E7F => mask |= SCRIPT_THAI,
+            0x0900..=0x0D7F => mask |= SCRIPT_INDIC,
+            0x3040..=0x30FF => mask |= SCRIPT_JP,
+            0xAC00..=0xD7AF | 0x1100..=0x11FF => mask |= SCRIPT_KR,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF => {
+                mask |= SCRIPT_CJK;
+            }
+            0x2600..=0x27BF | 0x1F000..=0x1FAFF => mask |= SCRIPT_SYMBOL,
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn build_font_definitions(script_mask: u8) -> FontDefinitions {
+    let mut fonts = FontDefinitions::empty();
     let mut proportional_chain = Vec::new();
     let mut mono_chain = Vec::new();
 
@@ -91,37 +119,51 @@ fn install_windows_fonts(ctx: &egui::Context) {
         mono_chain.push("cascadia_mono".to_owned());
     } else if load_font_if_exists(&mut fonts, "consolas", r"C:\Windows\Fonts\consola.ttf") {
         mono_chain.push("consolas".to_owned());
+    } else if !proportional_chain.is_empty() {
+        mono_chain.push(proportional_chain[0].clone());
     }
 
-    for (name, path) in [
-        ("leelawadee", r"C:\Windows\Fonts\LeelawUI.ttf"),
-        ("nirmala", r"C:\Windows\Fonts\Nirmala.ttc"),
-        ("msyh", r"C:\Windows\Fonts\msyh.ttc"),
-        ("yugothic", r"C:\Windows\Fonts\YuGothR.ttc"),
-        ("malgun", r"C:\Windows\Fonts\malgun.ttf"),
-    ] {
-        if load_font_if_exists(&mut fonts, name, path) {
+    let optional_scripts = [
+        (SCRIPT_THAI, "leelawadee", r"C:\Windows\Fonts\LeelawUI.ttf"),
+        (SCRIPT_INDIC, "nirmala", r"C:\Windows\Fonts\Nirmala.ttc"),
+        (SCRIPT_CJK, "msyh", r"C:\Windows\Fonts\msyh.ttc"),
+        (SCRIPT_JP, "yugothic", r"C:\Windows\Fonts\YuGothR.ttc"),
+        (SCRIPT_KR, "malgun", r"C:\Windows\Fonts\malgun.ttf"),
+        (SCRIPT_SYMBOL, "segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
+    ];
+    for (bit, name, path) in optional_scripts {
+        if (script_mask & bit) != 0 && load_font_if_exists(&mut fonts, name, path) {
             proportional_chain.push(name.to_owned());
             mono_chain.push(name.to_owned());
         }
     }
 
-    if !proportional_chain.is_empty()
-        && let Some(family) = fonts.families.get_mut(&FontFamily::Proportional)
-    {
-        for (idx, name) in proportional_chain.into_iter().enumerate() {
-            family.insert(idx, name);
-        }
-    }
-    if !mono_chain.is_empty()
-        && let Some(family) = fonts.families.get_mut(&FontFamily::Monospace)
-    {
-        for (idx, name) in mono_chain.into_iter().enumerate() {
-            family.insert(idx, name);
-        }
-    }
+    fonts.families.insert(FontFamily::Proportional, proportional_chain);
+    fonts.families.insert(FontFamily::Monospace, mono_chain);
+    fonts
+}
 
-    ctx.set_fonts(fonts);
+/// Loads only lean Latin + Monospace Windows system fonts at startup (~3.4 MB instead of 53.7 MB).
+/// Non-Latin CJK/Thai/Indic/symbol fonts load lazily via `ensure_script_fonts_for_text`.
+fn install_windows_fonts(ctx: &egui::Context) {
+    let id = Id::unique("reticle_loaded_script_fonts_mask");
+    ctx.data_mut(|d| d.insert_temp(id, 0u8));
+    ctx.set_fonts(build_font_definitions(0));
+}
+
+/// Lazily loads only the Windows system fallback font files needed to render scripts in `text`.
+pub fn ensure_script_fonts_for_text(ctx: &egui::Context, text: &str) {
+    let needed = required_script_mask(text);
+    if needed == 0 {
+        return;
+    }
+    let id = Id::unique("reticle_loaded_script_fonts_mask");
+    let loaded = ctx.data_mut(|d| d.get_temp::<u8>(id).unwrap_or(0));
+    let next = loaded | needed;
+    if next != loaded {
+        ctx.data_mut(|d| d.insert_temp(id, next));
+        ctx.set_fonts(build_font_definitions(next));
+    }
 }
 
 pub fn apply_theme(ctx: &egui::Context) {

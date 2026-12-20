@@ -76,6 +76,28 @@ body {
   backdrop-filter: saturate(1.4) blur(12px);
   border-bottom-color: var(--color-line);
 }
+.scroll-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--color-accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  transition: opacity 200ms var(--ease-out);
+  pointer-events: none;
+}
+.site-header.is-scrolled .scroll-progress {
+  opacity: 0.9;
+}
+.logo-mark .logo-corner {
+  transition: transform 240ms var(--ease-out);
+}
+.logo-mark:hover .logo-corner {
+  transform: translate(8px, -8px);
+}
 
 /* ---------- Type ---------- */
 .display {
@@ -98,29 +120,37 @@ body {
   max-width: 60ch;
   text-wrap: pretty;
 }
+.hero-lead {
+  max-width: 44ch;
+  text-wrap: balance;
+}
 
 /* ---------- Buttons & controls ---------- */
 .btn-primary {
   background: var(--color-ink);
   color: var(--color-canvas);
   border: 1px solid var(--color-ink);
-  transition: transform 140ms var(--ease-out), opacity 140ms var(--ease-out), background-color 160ms var(--ease-out);
+  transition: transform 180ms var(--ease-out), opacity 160ms var(--ease-out), background-color 160ms var(--ease-out), box-shadow 220ms var(--ease-out);
 }
 .btn-primary:hover {
-  opacity: 0.88;
+  opacity: 0.92;
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px -10px rgba(12, 13, 16, 0.45);
 }
 .btn-primary:active {
   transform: translateY(1px);
+  box-shadow: none;
 }
 
 .btn-outline {
   background: transparent;
   color: var(--color-ink);
   border: 1px solid var(--color-line-strong);
-  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 140ms var(--ease-out);
+  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 160ms var(--ease-out);
 }
 .btn-outline:hover {
   background: var(--color-surface-2);
+  transform: translateY(-1px);
 }
 .btn-outline:active {
   transform: translateY(1px);
@@ -143,6 +173,17 @@ body {
   border: 1px solid var(--color-line-strong);
   box-shadow: 0 1.5px 0 var(--color-line-strong);
   white-space: nowrap;
+  transition: transform 140ms var(--ease-out), box-shadow 140ms var(--ease-out), border-color 180ms var(--ease-out), color 180ms var(--ease-out);
+}
+button.keycap:hover,
+.key-card:hover .keycap {
+  border-color: var(--color-accent);
+  transform: translateY(1px);
+  box-shadow: 0 0.5px 0 var(--color-accent);
+}
+button.keycap:active {
+  transform: translateY(2px);
+  box-shadow: none;
 }
 .keycap-lg {
   font-size: 1rem;
@@ -167,6 +208,12 @@ body {
   height: 6px;
   border-radius: 9999px;
   background: var(--color-accent);
+  box-shadow: 0 0 0 0 rgba(255, 77, 46, 0.55);
+  animation: ledPulse 2.4s var(--ease-out) infinite;
+}
+@keyframes ledPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 77, 46, 0.5); }
+  55% { box-shadow: 0 0 0 5px rgba(255, 77, 46, 0); }
 }
 
 .transport-group {
@@ -228,36 +275,101 @@ body {
   display: none;
 }
 
-/* ---------- Hero background art ---------- */
+/* ---------- Hero background & "The Freeze" stage ---------- */
 .hero-bg {
   position: absolute;
   inset: 0 0 auto 0;
-  /* Box matches the art's ~2.33:1 ratio on wide screens; narrower windows keep a min height and crop the sides (cover) so the art always fills the box and the bottom fade never shows a hard edge. */
-  height: max(500px, calc(100vw / 2.333));
+  /* Frame the optical hardware around the hero copy and fade seamlessly into the canvas below. */
+  height: max(560px, calc(100vw / 2.2));
   z-index: -1;
   overflow: hidden;
   pointer-events: none;
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
+}
+.hero-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 34% 62% at 50% 48%,
+    rgba(241, 242, 244, 0.72) 0%,
+    rgba(241, 242, 244, 0.34) 56%,
+    rgba(241, 242, 244, 0) 100%
+  );
+}
+.hero-bg-stage {
+  position: absolute;
+  inset: -24px;
+  transform: perspective(1200px) translate3d(0, 0, 0) scale(1.035);
+  will-change: transform;
+  animation: heroBgIn 950ms var(--ease-out) both;
 }
 .hero-bg-img {
   position: absolute;
-  inset: -16px;
-  background: url("/hero-bg.webp") center top / cover no-repeat;
-  /* Lift the art's grey (~#DCDADF) toward the page canvas (#F1F2F4) so the fade has no seam. */
-  filter: brightness(1.07);
-  transform: translate3d(var(--px, 0px), var(--py, 0px), 0) scale(1.03);
-  transition: transform 600ms var(--ease-out);
-  will-change: transform;
-  animation: heroBgIn 1200ms var(--ease-out) both;
+  inset: 0;
+  background: url("/hero-bg.webp") center 54% / cover no-repeat;
+  filter: brightness(1.04) contrast(1.02);
+}
+.hero-freeze-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 54%;
+  filter: brightness(1.04) contrast(1.02);
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out);
+  pointer-events: none;
+}
+.hero-freeze-video.is-ready {
+  opacity: 1;
+}
+.hero-freeze-dim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    ellipse 72% 68% at 50% 42%,
+    rgba(12, 13, 16, 0.0) 0%,
+    rgba(12, 13, 16, 0.12) 100%
+  );
+  transition: opacity 420ms var(--ease-out);
+}
+.hero-freeze-dim.is-frozen {
+  opacity: 1;
+}
+.hero-shutter-flash {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background: #FFFFFF;
+}
+.hero-shutter-flash.is-flashing {
+  animation: shutterFlash 260ms var(--ease-out) both;
+}
+@keyframes shutterFlash {
+  0% { opacity: 0.72; }
+  100% { opacity: 0; }
 }
 @keyframes heroBgIn {
-  from { opacity: 0; scale: 1.06; }
-  to { opacity: 1; scale: 1; }
+  from {
+    opacity: 0;
+    scale: 1.05;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
 }
 @media (max-width: 767px) {
   .hero-bg { height: 620px; }
-  .hero-bg-img { background-position: 6% top; background-size: auto 100%; opacity: 0.5; }
+  .hero-bg-img { background-position: center 54%; background-size: cover; opacity: 0.45; }
+  .hero-freeze-video.is-ready { opacity: 0.52; }
 }
 
 /* ---------- Product window frame ---------- */
@@ -326,10 +438,14 @@ body {
   position: relative;
   display: inline-block;
   padding: 0 0.12em 0.06em;
-  outline: 1.5px solid var(--color-accent);
+  outline: 1.5px solid transparent;
   outline-offset: 0.06em;
   cursor: copy;
-  --scan-x: 64%;
+  --scan-x: 0%;
+  transition: outline-color 280ms var(--ease-out);
+}
+.ocr-hero-marquee.is-frozen {
+  outline-color: var(--color-accent);
 }
 .marquee-handle {
   position: absolute;
@@ -340,6 +456,11 @@ body {
   background: #FFFFFF;
   border: 1.5px solid var(--color-accent);
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 240ms var(--ease-out);
+}
+.ocr-hero-marquee.is-frozen .marquee-handle {
+  opacity: 1;
 }
 .marquee-handle.tl { top: -0.06em; left: -0.06em; transform: translate(-50%, -50%); }
 .marquee-handle.tr { top: -0.06em; right: -0.06em; transform: translate(50%, -50%); }
@@ -348,8 +469,8 @@ body {
 
 .ocr-word-raw {
   display: block;
-  color: rgba(12, 13, 16, 0.16);
-  filter: blur(1.2px);
+  color: rgba(12, 13, 16, 0.34);
+  filter: blur(0.6px);
   user-select: none;
 }
 .ocr-word-decoded {
@@ -363,7 +484,7 @@ body {
   content: "";
   position: absolute;
   inset: 0;
-  background: rgba(255, 77, 46, 0.1);
+  background: rgba(255, 77, 46, 0.09);
   clip-path: inset(0 calc(100% - var(--scan-x)) 0 0);
   pointer-events: none;
 }
@@ -375,6 +496,41 @@ body {
   width: 2px;
   background: var(--color-accent);
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out);
+}
+.ocr-hero-marquee.is-scanning .hero-word-beam {
+  opacity: 1;
+}
+
+/* ---------- Live lifted pinned card ---------- */
+.live-pinned-card {
+  position: fixed;
+  z-index: 45;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #F1F2F4;
+  box-shadow:
+    0 0 0 1.5px var(--color-accent),
+    0 24px 48px -12px rgba(12, 13, 16, 0.38),
+    0 8px 20px -6px rgba(12, 13, 16, 0.22);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  animation: pinLiftIn 260ms var(--ease-out) both;
+}
+.live-pinned-card:active {
+  cursor: grabbing;
+}
+@keyframes pinLiftIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
 }
 
 /* ---------- Screenshot -> clipboard ---------- */
@@ -409,15 +565,101 @@ body {
   transition: width 900ms var(--ease-out);
 }
 
-/* ---------- Reveal ---------- */
+/* ---------- Reveal & choreography ---------- */
+@keyframes heroRise {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes heroWindowIn {
+  from {
+    opacity: 0;
+    transform: translateY(26px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.hero-enter {
+  animation: heroRise 680ms var(--ease-out) var(--d, 0ms) both;
+}
+.hero-window-enter {
+  animation: heroWindowIn 820ms var(--ease-out) 280ms both;
+}
+
 .fade-in {
   opacity: 0;
-  transform: translateY(14px);
-  transition: opacity 520ms var(--ease-out), transform 520ms var(--ease-out);
+  transform: translateY(16px);
+  transition: opacity 560ms var(--ease-out), transform 560ms var(--ease-out);
 }
 .fade-in.is-shown {
   opacity: 1;
   transform: none;
+}
+
+/* Staggered child cascade inside revealed grids/lists */
+.stagger-grid > * {
+  opacity: 0;
+  transform: translateY(14px);
+  transition: opacity 480ms var(--ease-out), transform 480ms var(--ease-out);
+}
+.stagger-grid.is-shown > * {
+  opacity: 1;
+  transform: none;
+}
+.stagger-grid.is-shown > *:nth-child(1) { transition-delay: 0ms; }
+.stagger-grid.is-shown > *:nth-child(2) { transition-delay: 55ms; }
+.stagger-grid.is-shown > *:nth-child(3) { transition-delay: 110ms; }
+.stagger-grid.is-shown > *:nth-child(4) { transition-delay: 165ms; }
+.stagger-grid.is-shown > *:nth-child(5) { transition-delay: 220ms; }
+.stagger-grid.is-shown > *:nth-child(6) { transition-delay: 275ms; }
+
+/* Floating pin gentle ambient hover */
+@keyframes pinFloat {
+  0%, 100% { margin-top: 0px; }
+  50% { margin-top: -5px; }
+}
+.pin-float {
+  animation: pinFloat 4.2s ease-in-out infinite;
+}
+.pin-float:hover,
+.pin-float:active {
+  animation-play-state: paused;
+}
+
+/* Closing CTA sequential hotkey tap */
+@keyframes keyTap {
+  0%, 12%, 100% {
+    transform: translateY(0);
+    border-color: var(--color-line-strong);
+    box-shadow: 0 1.5px 0 var(--color-line-strong);
+  }
+  5% {
+    transform: translateY(2px);
+    border-color: var(--color-accent);
+    box-shadow: 0 0 0 3px rgba(255, 77, 46, 0.18);
+  }
+}
+.cta-hotkey .keycap {
+  animation: keyTap 4.2s var(--ease-out) infinite;
+}
+.cta-hotkey .keycap:nth-child(1) { animation-delay: 0s; }
+.cta-hotkey .keycap:nth-child(2) { animation-delay: 0.14s; }
+.cta-hotkey .keycap:nth-child(3) { animation-delay: 0.28s; }
+
+/* Copy-text arrow badge subtle nudge */
+.split-arrow-badge {
+  transition: transform 240ms var(--ease-out), box-shadow 240ms var(--ease-out);
+}
+.split-arrow-badge:hover {
+  transform: translate(-50%, -50%) scale(1.08);
+  box-shadow: 0 10px 24px -6px rgba(255, 77, 46, 0.55);
 }
 
 /* ---------- Modals & toast ---------- */
@@ -449,9 +691,19 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .fade-in { opacity: 1; transform: none; transition: none; }
+  .fade-in,
+  .stagger-grid > * { opacity: 1; transform: none; transition: none; }
+  .hero-enter,
+  .hero-window-enter,
+  .pin-float,
+  .led-dot,
+  .cta-hotkey .keycap { animation: none; }
   .ocr-sweep-line { animation: none; display: none; }
   .snip-box, .bench-bar { transition: none; }
-  .hero-bg-img { animation: none; transition: none; transform: none; }
+  .hero-bg-stage { animation: none; transition: none; transform: none; filter: none; }
+  .hero-bg-img { background-image: url("/hero-freeze-poster.webp"); filter: brightness(1.04) contrast(1.02); }
+  .hero-freeze-video, .hero-freeze-dim, .hero-shutter-flash { display: none; }
+  .ocr-hero-marquee { outline-color: var(--color-accent); --scan-x: 100%; }
+  .ocr-hero-marquee .marquee-handle { opacity: 1; }
   .modal-backdrop .modal-box { transform: none; }
 }

@@ -151,13 +151,6 @@ fn parse_key_code(token: &str) -> Option<Code> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct FallbackShortcut {
-    pub id: u32,
-    pub vk: u32,
-    pub modifiers: u32,
-}
-
 pub fn fallback_shortcut_from_spec(spec: &str, id: u32) -> Option<FallbackShortcut> {
     let mut modifiers = 0u32;
     let mut vk = None;
@@ -175,7 +168,10 @@ pub fn fallback_shortcut_from_spec(spec: &str, id: u32) -> Option<FallbackShortc
             token if token.strip_prefix('F').is_some_and(|n| n.parse::<u32>().is_ok_and(|n| (1..=24).contains(&n))) => {
                 vk = token.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).map(|n| 0x70 + n - 1);
             }
-            _ if part.len() == 1 && (part.as_bytes()[0].is_ascii_uppercase() || part.as_bytes()[0].is_ascii_digit()) => {
+            _ if part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase() => {
+                vk = Some(part.as_bytes()[0] as u32)
+            }
+            _ if part.len() == 1 && part.as_bytes()[0].is_ascii_digit() => {
                 vk = Some(part.as_bytes()[0] as u32)
             }
             _ => return None,
@@ -189,6 +185,7 @@ pub struct HotkeyRegistration {
     active: Option<HotKey>,
     quick_copy: Option<HotKey>,
     secondary: Option<HotKey>,
+    quick_ask: Option<HotKey>,
 }
 
 impl HotkeyRegistration {
@@ -200,6 +197,7 @@ impl HotkeyRegistration {
             active: None,
             quick_copy: None,
             secondary: None,
+            quick_ask: None,
         })
     }
 
@@ -289,6 +287,45 @@ impl HotkeyRegistration {
         self.secondary = Some(hotkey);
         Ok(Some(hotkey))
     }
+
+    pub fn register_quick_ask_from_str(
+        &mut self,
+        spec: Option<&str>,
+    ) -> Result<Option<HotKey>, HotkeyError> {
+        if let Some(prev) = self.quick_ask.take() {
+            let _ = self.manager.unregister(prev);
+        }
+        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let hotkey = parse_hotkey(raw)?;
+        if self.active.is_some_and(|primary| primary == hotkey) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: "matches the primary snip hotkey".to_string(),
+            });
+        }
+        if self.quick_copy.is_some_and(|qc| qc == hotkey) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: "matches the fast copy hotkey".to_string(),
+            });
+        }
+        if self.secondary.is_some_and(|sec| sec == hotkey) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: "matches the quick translate hotkey".to_string(),
+            });
+        }
+        self.manager
+            .register(hotkey)
+            .map_err(|e| HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: e.to_string(),
+            })?;
+        self.quick_ask = Some(hotkey);
+        Ok(Some(hotkey))
+    }
 }
 
 impl Drop for HotkeyRegistration {
@@ -300,6 +337,9 @@ impl Drop for HotkeyRegistration {
             let _ = self.manager.unregister(prev);
         }
         if let Some(prev) = self.secondary.take() {
+            let _ = self.manager.unregister(prev);
+        }
+        if let Some(prev) = self.quick_ask.take() {
             let _ = self.manager.unregister(prev);
         }
     }
@@ -316,6 +356,13 @@ thread_local! {
 }
 
 const SHORTCUT_DEDUP_WINDOW: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy)]
+pub struct FallbackShortcut {
+    pub id: u32,
+    pub vk: u32,
+    pub modifiers: u32,
+}
 
 struct ShortcutHookState {
     bindings: Vec<FallbackShortcut>,
@@ -341,9 +388,13 @@ fn fallback_modifier_match(required: u32, flags: u32) -> bool {
         && (required & MOD_WIN.0 != 0) == win
 }
 
-unsafe extern "system" fn shortcut_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn shortcut_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
-        // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
+        // SAFETY: WH_KEYBOARD_LL provides a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let msg = wparam.0 as u32;
         SHORTCUT_HOOK_STATE.with(|slot| {
@@ -357,11 +408,20 @@ unsafe extern "system" fn shortcut_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 return;
             }
             let now = Instant::now();
-            let ids: Vec<u32> = state.bindings.iter().filter_map(|binding| {
-                (binding.vk == kb.vkCode && fallback_modifier_match(binding.modifiers, kb.flags.0)).then_some(binding.id)
-            }).collect();
+            let ids: Vec<u32> = state
+                .bindings
+                .iter()
+                .filter_map(|binding| {
+                    (binding.vk == kb.vkCode && fallback_modifier_match(binding.modifiers, kb.flags.0))
+                        .then_some(binding.id)
+                })
+                .collect();
             for id in ids {
-                if state.last_delivery.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < SHORTCUT_DEDUP_WINDOW) {
+                if state
+                    .last_delivery
+                    .get(&id)
+                    .is_some_and(|at| now.saturating_duration_since(*at) < SHORTCUT_DEDUP_WINDOW)
+                {
                     continue;
                 }
                 state.last_delivery.insert(id, now);
@@ -415,7 +475,9 @@ impl ShortcutFallbackHook {
 impl Drop for ShortcutFallbackHook {
     fn drop(&mut self) {
         // SAFETY: Unhooking the HHOOK installed by `install` on this thread.
-        unsafe { let _ = UnhookWindowsHookEx(self.handle); }
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.handle);
+        }
         SHORTCUT_HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
     }
 }
@@ -587,6 +649,8 @@ mod tests {
             hk,
             HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyO)
         );
+        let ask = parse_hotkey(crate::config::DEFAULT_QUICK_ASK_HOTKEY).expect("parse Alt+A");
+        assert_eq!(ask, HotKey::new(Some(Modifiers::ALT), Code::KeyA));
     }
 
     #[test]

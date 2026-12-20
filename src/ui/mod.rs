@@ -24,6 +24,7 @@ pub fn wake_ui(slot: &EguiContextSlot) {
 #[derive(Debug)]
 pub enum UiEvent {
     TriggerSnip(SnipMode),
+    TriggerQuickAsk,
     OcrCopyFinished {
         request_id: u64,
         screen_rect: ScreenRect,
@@ -39,6 +40,16 @@ pub enum UiEvent {
         request_id: u64,
         action: SnipAction,
         result: Result<SnipOutput, SnipError>,
+    },
+    AskDelta {
+        request_id: u64,
+        provider_label: String,
+        text: String,
+    },
+    AskFinished {
+        request_id: u64,
+        provider_label: String,
+        result: Result<String, SnipError>,
     },
     ConfigUpdated {
         config: AppConfig,

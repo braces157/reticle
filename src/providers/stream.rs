@@ -1,10 +1,29 @@
-use crate::providers::byok_ai::{extract_api_error, parse_gemini_response, parse_openai_response};
+use crate::providers::byok_ai::{
+    extract_api_error_from_value, parse_gemini_response, parse_openai_response,
+};
 use serde_json::Value;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseProviderKind {
     OpenAi,
     Gemini,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStats {
+    pub ttft_ms: Option<u128>,
+    pub reasoning_chunks: usize,
+    pub reasoning_chars: usize,
+    pub content_chunks: usize,
+    pub content_chars: usize,
+    pub is_sse: bool,
+}
+
+#[derive(Debug, Default)]
+struct SseDelta {
+    content: Option<String>,
+    reasoning_chars: usize,
 }
 
 /// Incremental SSE line decoder safe across arbitrary chunk boundaries (including split UTF-8).
@@ -42,59 +61,94 @@ impl SseLineDecoder {
     }
 }
 
+fn extract_value_text_len(val: &Value) -> usize {
+    if let Some(s) = val.as_str() {
+        return s.chars().count();
+    }
+    if let Some(parts) = val.as_array() {
+        return parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(|s| s.chars().count())
+            .sum();
+    }
+    0
+}
+
 /// Parses one `data:` payload line from an OpenAI / OpenRouter SSE stream.
 /// Returns `Ok(Some(text))` for token deltas, `Ok(None)` for metadata / `[DONE]`,
 /// or `Err(msg)` if the stream carries an inline JSON error object.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_openai_sse_data(data: &str) -> Result<Option<String>, String> {
+    parse_openai_sse_chunk(data).map(|d| d.content)
+}
+
+fn parse_openai_sse_chunk(data: &str) -> Result<SseDelta, String> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
-        return Ok(None);
+        return Ok(SseDelta::default());
     }
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("invalid OpenAI SSE chunk: {e}"))?;
-    if let Some(err) = extract_api_error(trimmed) {
+    if let Some(err) = extract_api_error_from_value(&root) {
         return Err(err);
     }
 
-    let delta_content = root
+    let Some(delta) = root
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .and_then(|choice| choice.get("delta"))
-        .and_then(|delta| delta.get("content"));
-
-    let Some(content) = delta_content else {
-        return Ok(None);
+    else {
+        return Ok(SseDelta::default());
     };
 
-    if let Some(s) = content.as_str() {
-        return Ok((!s.is_empty()).then(|| s.to_string()));
-    }
-    if let Some(parts) = content.as_array() {
-        let mut out = String::new();
-        for part in parts {
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                out.push_str(t);
+    let reasoning_chars = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .map(extract_value_text_len)
+        .unwrap_or(0);
+
+    let content = match delta.get("content") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
             }
+            (!out.is_empty()).then_some(out)
         }
-        return Ok((!out.is_empty()).then_some(out));
-    }
-    Ok(None)
+        _ => None,
+    };
+
+    Ok(SseDelta {
+        content,
+        reasoning_chars,
+    })
 }
 
 /// Parses one `data:` payload line from a Gemini `:streamGenerateContent?alt=sse` stream.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn parse_gemini_sse_data(data: &str) -> Result<Option<String>, String> {
+    parse_gemini_sse_chunk(data).map(|d| d.content)
+}
+
+fn parse_gemini_sse_chunk(data: &str) -> Result<SseDelta, String> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
-        return Ok(None);
+        return Ok(SseDelta::default());
     }
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("invalid Gemini SSE chunk: {e}"))?;
-    if let Some(err) = extract_api_error(trimmed) {
+    if let Some(err) = extract_api_error_from_value(&root) {
         return Err(err);
     }
 
     let mut out = String::new();
+    let mut reasoning_chars = 0usize;
     if let Some(parts) = root
         .get("candidates")
         .and_then(Value::as_array)
@@ -104,105 +158,143 @@ pub fn parse_gemini_sse_data(data: &str) -> Result<Option<String>, String> {
         .and_then(Value::as_array)
     {
         for part in parts {
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                out.push_str(t);
+            let Some(t) = part.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                reasoning_chars += t.chars().count();
+                continue;
             }
+            out.push_str(t);
         }
     }
-    Ok((!out.is_empty()).then_some(out))
+    Ok(SseDelta {
+        content: (!out.is_empty()).then_some(out),
+        reasoning_chars,
+    })
 }
 
-/// Consumes an HTTP 2xx streaming SSE response, emitting every token delta immediately via
-/// `on_delta`. Transparently falls back to single-shot JSON parsing if a proxy ignores `stream: true`.
-pub async fn consume_sse_or_json(
-    mut response: reqwest::Response,
+/// Incremental SSE/JSON stream consumer for blocking WinHTTP chunk callbacks.
+pub struct SseStreamConsumer<'a> {
     kind: SseProviderKind,
-    on_delta: &(dyn Fn(&str) + Send + Sync),
-) -> Result<String, String> {
-    let is_json = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let lower = ct.to_ascii_lowercase();
-            lower.contains("application/json") && !lower.contains("text/event-stream")
-        });
+    started: Instant,
+    on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    is_json: bool,
+    json_buf: Vec<u8>,
+    decoder: SseLineDecoder,
+    accumulated: String,
+    raw_fallback: String,
+    saw_sse_data: bool,
+    stats: StreamStats,
+}
 
-    if is_json {
-        let text = response
-            .text()
-            .await
-            .map_err(|e| format!("failed to read JSON response: {e}"))?;
-        let parsed = match kind {
-            SseProviderKind::OpenAi => parse_openai_response(&text)?,
-            SseProviderKind::Gemini => parse_gemini_response(&text)?,
-        };
-        if !parsed.is_empty() {
-            on_delta(&parsed);
+impl<'a> SseStreamConsumer<'a> {
+    pub fn new(
+        content_type: &str,
+        kind: SseProviderKind,
+        started: Instant,
+        on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    ) -> Self {
+        let lower = content_type.to_ascii_lowercase();
+        let is_json = lower.contains("application/json") && !lower.contains("text/event-stream");
+        Self {
+            kind,
+            started,
+            on_delta,
+            is_json,
+            json_buf: Vec::new(),
+            decoder: SseLineDecoder::default(),
+            accumulated: String::new(),
+            raw_fallback: String::new(),
+            saw_sse_data: false,
+            stats: StreamStats::default(),
         }
-        return Ok(parsed);
     }
 
-    let mut decoder = SseLineDecoder::default();
-    let mut accumulated = String::new();
-    let mut raw_fallback = String::new();
-    let mut saw_sse_data = false;
-
-    let mut emit = |piece: &str| on_delta(piece);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("stream read error: {e}"))?
-    {
-        for line in decoder.push_bytes(&chunk) {
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        if self.is_json {
+            self.json_buf.extend_from_slice(chunk);
+            return Ok(());
+        }
+        let mut emit = |piece: &str| (self.on_delta)(piece);
+        for line in self.decoder.push_bytes(chunk) {
             process_sse_line(
                 &line,
-                kind,
+                self.kind,
+                self.started,
                 &mut emit,
-                &mut accumulated,
-                &mut raw_fallback,
-                &mut saw_sse_data,
+                &mut self.accumulated,
+                &mut self.raw_fallback,
+                &mut self.saw_sse_data,
+                &mut self.stats,
             )?;
         }
+        Ok(())
     }
 
-    if let Some(tail) = decoder.finish() {
-        process_sse_line(
-            &tail,
-            kind,
-            &mut emit,
-            &mut accumulated,
-            &mut raw_fallback,
-            &mut saw_sse_data,
-        )?;
-    }
-
-    if !accumulated.is_empty() {
-        return Ok(accumulated);
-    }
-
-    // Some proxies omit Content-Type or send non-SSE JSON despite stream=true.
-    if !saw_sse_data && !raw_fallback.trim().is_empty() {
-        let parsed = match kind {
-            SseProviderKind::OpenAi => parse_openai_response(&raw_fallback)?,
-            SseProviderKind::Gemini => parse_gemini_response(&raw_fallback)?,
-        };
-        if !parsed.is_empty() {
-            on_delta(&parsed);
+    pub fn finish(mut self) -> Result<(String, StreamStats), String> {
+        if self.is_json {
+            let text = String::from_utf8_lossy(&self.json_buf);
+            let parsed = match self.kind {
+                SseProviderKind::OpenAi => parse_openai_response(&text)?,
+                SseProviderKind::Gemini => parse_gemini_response(&text)?,
+            };
+            if !parsed.is_empty() {
+                self.stats.ttft_ms = Some(self.started.elapsed().as_millis());
+                self.stats.content_chunks = 1;
+                self.stats.content_chars = parsed.chars().count();
+                (self.on_delta)(&parsed);
+            }
+            return Ok((parsed, self.stats));
         }
-        return Ok(parsed);
-    }
 
-    Err("AI stream ended without text content".to_string())
+        if let Some(tail) = self.decoder.finish() {
+            let mut emit = |piece: &str| (self.on_delta)(piece);
+            process_sse_line(
+                &tail,
+                self.kind,
+                self.started,
+                &mut emit,
+                &mut self.accumulated,
+                &mut self.raw_fallback,
+                &mut self.saw_sse_data,
+                &mut self.stats,
+            )?;
+        }
+
+        self.stats.is_sse = self.saw_sse_data;
+        if !self.accumulated.is_empty() {
+            return Ok((self.accumulated, self.stats));
+        }
+
+        if !self.saw_sse_data && !self.raw_fallback.trim().is_empty() {
+            let parsed = match self.kind {
+                SseProviderKind::OpenAi => parse_openai_response(&self.raw_fallback)?,
+                SseProviderKind::Gemini => parse_gemini_response(&self.raw_fallback)?,
+            };
+            if !parsed.is_empty() {
+                self.stats.ttft_ms = Some(self.started.elapsed().as_millis());
+                self.stats.content_chunks = 1;
+                self.stats.content_chars = parsed.chars().count();
+                (self.on_delta)(&parsed);
+            }
+            return Ok((parsed, self.stats));
+        }
+
+        Err("AI stream ended without text content".to_string())
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_sse_line(
     line: &str,
     kind: SseProviderKind,
+    started: Instant,
     on_delta: &mut dyn FnMut(&str),
     accumulated: &mut String,
     raw_fallback: &mut String,
     saw_sse_data: &mut bool,
+    stats: &mut StreamStats,
 ) -> Result<(), String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -212,11 +304,20 @@ fn process_sse_line(
 
     if let Some(data) = trimmed.strip_prefix("data:") {
         *saw_sse_data = true;
-        let parsed = match kind {
-            SseProviderKind::OpenAi => parse_openai_sse_data(data)?,
-            SseProviderKind::Gemini => parse_gemini_sse_data(data)?,
+        let delta = match kind {
+            SseProviderKind::OpenAi => parse_openai_sse_chunk(data)?,
+            SseProviderKind::Gemini => parse_gemini_sse_chunk(data)?,
         };
-        if let Some(piece) = parsed {
+        if delta.reasoning_chars > 0 {
+            stats.reasoning_chunks += 1;
+            stats.reasoning_chars += delta.reasoning_chars;
+        }
+        if let Some(piece) = delta.content {
+            if stats.ttft_ms.is_none() {
+                stats.ttft_ms = Some(started.elapsed().as_millis());
+            }
+            stats.content_chunks += 1;
+            stats.content_chars += piece.chars().count();
             accumulated.push_str(&piece);
             on_delta(&piece);
         }
@@ -254,21 +355,26 @@ mod tests {
         let mut acc = String::new();
         let mut fallback = String::new();
         let mut saw_sse = false;
+        let mut stats = StreamStats::default();
         let mut chunks = Vec::new();
+        let started = Instant::now();
         let mut push_line = |line: &str| {
             let mut collect = |d: &str| chunks.push(d.to_string());
             process_sse_line(
                 line,
                 SseProviderKind::OpenAi,
+                started,
                 &mut collect,
                 &mut acc,
                 &mut fallback,
                 &mut saw_sse,
+                &mut stats,
             )
         };
 
         push_line(": OPENROUTER PROCESSING").unwrap();
         push_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#).unwrap();
+        push_line(r#"data: {"choices":[{"delta":{"reasoning_content":"hidden thought"}}]}"#).unwrap();
         push_line(r#"data: {"choices":[{"delta":{"content":"Hello "}}]}"#).unwrap();
         push_line(r#"data: {"choices":[{"delta":{"content":"world"}}]}"#).unwrap();
         push_line("data: [DONE]").unwrap();
@@ -276,6 +382,10 @@ mod tests {
         assert!(saw_sse);
         assert_eq!(acc, "Hello world");
         assert_eq!(chunks, vec!["Hello ", "world"]);
+        assert_eq!(stats.reasoning_chunks, 1);
+        assert_eq!(stats.reasoning_chars, "hidden thought".chars().count());
+        assert_eq!(stats.content_chunks, 2);
+        assert!(stats.ttft_ms.is_some());
     }
 
     #[test]
@@ -286,11 +396,10 @@ mod tests {
     }
 
     #[test]
-    fn gemini_sse_extracts_candidate_parts() {
-        let payload = r#"{"candidates":[{"content":{"parts":[{"text":"Step 1: "},{"text":"parse input"}]}}]}"#;
-        let delta = parse_gemini_sse_data(payload)
-            .expect("valid gemini sse")
-            .expect("has text");
-        assert_eq!(delta, "Step 1: parse input");
+    fn gemini_sse_extracts_candidate_parts_and_skips_thoughts() {
+        let payload = r#"{"candidates":[{"content":{"parts":[{"text":"internal plan","thought":true},{"text":"Step 1: "},{"text":"parse input"}]}}]}"#;
+        let chunk = parse_gemini_sse_chunk(payload).expect("valid gemini sse");
+        assert_eq!(chunk.content.as_deref(), Some("Step 1: parse input"));
+        assert_eq!(chunk.reasoning_chars, "internal plan".chars().count());
     }
 }

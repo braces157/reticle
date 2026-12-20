@@ -1,5 +1,6 @@
+use crate::http::{append_query_pairs, form_urlencode, CancelToken, HttpClient};
 use crate::ocr;
-use crate::providers::{BoxFuture, SnipAction, SnipError, SnipInput, SnipOutput, SnipProvider};
+use crate::providers::{SnipAction, SnipError, SnipInput, SnipOutput, SnipProvider};
 use serde_json::Value;
 
 const GOOGLE_CLIENTS5_ENDPOINT: &str = "https://clients5.google.com/translate_a/t";
@@ -7,14 +8,14 @@ const GOOGLE_GTX_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/
 const MYMEMORY_ENDPOINT: &str = "https://api.mymemory.translated.net/get";
 
 pub struct FreeTranslateProvider {
-    http: reqwest::Client,
+    http: HttpClient,
     clients5_endpoint: String,
     gtx_endpoint: String,
     mymemory_endpoint: String,
 }
 
 impl FreeTranslateProvider {
-    pub fn new(http: reqwest::Client) -> Self {
+    pub fn new(http: HttpClient) -> Self {
         Self {
             http,
             clients5_endpoint: GOOGLE_CLIENTS5_ENDPOINT.to_string(),
@@ -25,7 +26,7 @@ impl FreeTranslateProvider {
 
     #[cfg(test)]
     fn with_endpoints(
-        http: reqwest::Client,
+        http: HttpClient,
         clients5: impl Into<String>,
         gtx: impl Into<String>,
         mymemory: impl Into<String>,
@@ -38,124 +39,104 @@ impl FreeTranslateProvider {
         }
     }
 
-    async fn translate_via_clients5(
+    fn translate_via_clients5(
         &self,
         text: &str,
         target_language: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<(String, Option<String>), String> {
-        let mut url = reqwest::Url::parse(&self.clients5_endpoint)
-            .map_err(|e| format!("invalid clients5 URL: {e}"))?;
-        url.query_pairs_mut()
-            .append_pair("client", "dict-chrome-ex")
-            .append_pair("sl", "auto")
-            .append_pair("tl", target_language);
-
-        let encoded_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("q", text)
-            .finish();
-
-        let response = self
-            .http
-            .post(url)
-            .header(
-                reqwest::header::CONTENT_TYPE,
+        let url = append_query_pairs(
+            &self.clients5_endpoint,
+            &[
+                ("client", "dict-chrome-ex"),
+                ("sl", "auto"),
+                ("tl", target_language),
+            ],
+        );
+        let encoded_body = format!("q={}", form_urlencode(text));
+        let (status, body) = self.http.post_bytes(
+            &url,
+            &[(
+                "Content-Type",
                 "application/x-www-form-urlencoded; charset=utf-8",
-            )
-            .body(encoded_body)
-            .send()
-            .await
-            .map_err(|e| format!("network error: {e}"))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("failed to read response body: {e}"))?;
-        if !status.is_success() {
+            )],
+            encoded_body.as_bytes(),
+            cancel,
+        )?;
+        if !(200..300).contains(&status) {
             return Err(format!("HTTP {status}"));
         }
         parse_clients5_response(&body)
     }
 
-    async fn translate_via_gtx(
+    fn translate_via_gtx(
         &self,
         text: &str,
         target_language: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<(String, Option<String>), String> {
-        let mut url = reqwest::Url::parse(&self.gtx_endpoint)
-            .map_err(|e| format!("invalid gtx URL: {e}"))?;
-        url.query_pairs_mut()
-            .append_pair("client", "gtx")
-            .append_pair("sl", "auto")
-            .append_pair("tl", target_language)
-            .append_pair("dt", "t")
-            .append_pair("q", text);
-
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("network error: {e}"))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("failed to read response body: {e}"))?;
-        if !status.is_success() {
+        let url = append_query_pairs(
+            &self.gtx_endpoint,
+            &[
+                ("client", "gtx"),
+                ("sl", "auto"),
+                ("tl", target_language),
+                ("dt", "t"),
+                ("q", text),
+            ],
+        );
+        let (status, body) = self.http.get(&url, &[], cancel)?;
+        if !(200..300).contains(&status) {
             return Err(format!("HTTP {status}"));
         }
         parse_google_translate_response(&body)
     }
 
-    async fn translate_via_mymemory(
+    fn translate_via_mymemory(
         &self,
         text: &str,
         target_language: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<(String, Option<String>), String> {
         // MyMemory free GET endpoint expects <= 500 chars and an explicit source/autodetect pair.
         let truncated: String = text.chars().take(480).collect();
-        let mut url = reqwest::Url::parse(&self.mymemory_endpoint)
-            .map_err(|e| format!("invalid MyMemory URL: {e}"))?;
-        url.query_pairs_mut()
-            .append_pair("q", &truncated)
-            .append_pair("langpair", &format!("autodetect|{target_language}"));
-
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("network error: {e}"))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("failed to read response body: {e}"))?;
-        if !status.is_success() {
+        let langpair = format!("autodetect|{target_language}");
+        let url = append_query_pairs(
+            &self.mymemory_endpoint,
+            &[("q", &truncated), ("langpair", &langpair)],
+        );
+        let (status, body) = self.http.get(&url, &[], cancel)?;
+        if !(200..300).contains(&status) {
             return Err(format!("HTTP {status}"));
         }
         parse_mymemory_response(&body)
     }
 
-    async fn translate_text(
+    fn translate_text(
         &self,
         text: &str,
         target_language: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<(String, Option<String>, &'static str), String> {
-        match self.translate_via_clients5(text, target_language).await {
+        match self.translate_via_clients5(text, target_language, cancel) {
             Ok((translated, lang)) => return Ok((translated, lang, "Google Translate")),
             Err(err) => log::info!("clients5 translate fallback triggered: {err}"),
         }
 
-        match self.translate_via_gtx(text, target_language).await {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("request cancelled".to_string());
+        }
+
+        match self.translate_via_gtx(text, target_language, cancel) {
             Ok((translated, lang)) => return Ok((translated, lang, "Google Translate")),
             Err(err) => log::info!("gtx translate fallback triggered: {err}"),
         }
 
-        match self.translate_via_mymemory(text, target_language).await {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("request cancelled".to_string());
+        }
+
+        match self.translate_via_mymemory(text, target_language, cancel) {
             Ok((translated, lang)) => Ok((translated, lang, "MyMemory (Free)")),
             Err(err) => Err(err),
         }
@@ -167,53 +148,52 @@ impl SnipProvider for FreeTranslateProvider {
         "Free · Google Translate"
     }
 
-    fn process<'a>(&'a self, input: SnipInput) -> BoxFuture<'a, Result<SnipOutput, SnipError>> {
-        Box::pin(async move {
-            if matches!(input.action, SnipAction::ExplainCode | SnipAction::Ocr) {
-                return Err(SnipError::UnsupportedAction(
-                    "This action requires a BYOK API key in config.json".to_string(),
-                ));
-            }
+    fn process(
+        &self,
+        input: SnipInput,
+        cancel: Option<&CancelToken>,
+    ) -> Result<SnipOutput, SnipError> {
+        if matches!(input.action, SnipAction::ExplainCode | SnipAction::Ocr) {
+            return Err(SnipError::UnsupportedAction(
+                "This action requires a BYOK API key in config.json".to_string(),
+            ));
+        }
 
-            let ocr_text = if let Some(pre) = input.precomputed_ocr {
-                pre
-            } else {
-                let img_bytes = input.image_bytes;
-                tokio::task::spawn_blocking(move || ocr::extract_text_from_png(&img_bytes))
-                    .await
-                    .map_err(|e| SnipError::OcrFailed(format!("OCR task panicked: {e}")))?
-                    .map_err(|e| SnipError::OcrFailed(e.to_string()))?
-            };
+        let ocr_text = if let Some(pre) = input.precomputed_ocr {
+            pre
+        } else {
+            ocr::extract_text_from_png(&input.image_bytes)
+                .map_err(|e| SnipError::OcrFailed(e.to_string()))?
+        };
 
-            let trimmed = ocr_text.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(SnipError::NoTextDetected);
-            }
+        let trimmed = ocr_text.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(SnipError::NoTextDetected);
+        }
 
-            match self.translate_text(&trimmed, &input.target_language).await {
-                Ok((translated, detected_lang, engine_label)) => Ok(SnipOutput {
-                    primary_text: translated,
+        match self.translate_text(&trimmed, &input.target_language, cancel) {
+            Ok((translated, detected_lang, engine_label)) => Ok(SnipOutput {
+                primary_text: translated,
+                original_text: Some(trimmed),
+                detected_language: detected_lang,
+                provider_label: format!("Windows OCR · {engine_label}"),
+                warning: None,
+                is_markdown: false,
+            }),
+            Err(err) => {
+                log::warn!("All free translation endpoints failed; returning raw OCR fallback: {err}");
+                Ok(SnipOutput {
+                    primary_text: String::new(),
                     original_text: Some(trimmed),
-                    detected_language: detected_lang,
-                    provider_label: format!("Windows OCR · {engine_label}"),
-                    warning: None,
+                    detected_language: None,
+                    provider_label: self.name().to_string(),
+                    warning: Some(format!(
+                        "Translation failed ({err}). Showing raw OCR text below."
+                    )),
                     is_markdown: false,
-                }),
-                Err(err) => {
-                    log::warn!("All free translation endpoints failed; returning raw OCR fallback: {err}");
-                    Ok(SnipOutput {
-                        primary_text: String::new(),
-                        original_text: Some(trimmed),
-                        detected_language: None,
-                        provider_label: self.name().to_string(),
-                        warning: Some(format!(
-                            "Translation failed ({err}). Showing raw OCR text below."
-                        )),
-                        is_markdown: false,
-                    })
-                }
+                })
             }
-        })
+        }
     }
 }
 
@@ -384,30 +364,25 @@ mod tests {
         assert!(parse_mymemory_response(r#"{"quotaFinished": true}"#).is_err());
     }
 
-    #[tokio::test]
-    async fn blank_image_returns_no_text_detected_without_calling_network() {
+    #[test]
+    fn blank_image_returns_no_text_detected_without_calling_network() {
         let provider = FreeTranslateProvider::with_endpoints(
-            reqwest::Client::new(),
+            HttpClient::new(None).unwrap(),
             "http://127.0.0.1:1/c5",
             "http://127.0.0.1:1/gtx",
             "http://127.0.0.1:1/mm",
         );
         let blank_png = crate::ocr::tests::render_text_png("", 220, 80);
-        let res = provider
-            .process(SnipInput::from_png(
-                blank_png,
-                SnipAction::Translate,
-                "en".to_string(),
-            ))
-            .await;
+        let res = provider.process(
+            SnipInput::from_png(blank_png, SnipAction::Translate, "en".to_string()),
+            None,
+        );
         assert_eq!(res, Err(SnipError::NoTextDetected));
     }
 
-    #[tokio::test]
-    async fn network_failure_preserves_raw_ocr_text_with_warning() {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(2))
-            .build()
+    #[test]
+    fn network_failure_preserves_raw_ocr_text_with_warning() {
+        let http = HttpClient::with_timeout(None, std::time::Duration::from_secs(2))
             .expect("http client");
         let provider = FreeTranslateProvider::with_endpoints(
             http,
@@ -417,12 +392,10 @@ mod tests {
         );
         let text_png = crate::ocr::tests::render_text_png("Hello Rust OCR", 460, 120);
         let output = provider
-            .process(SnipInput::from_png(
-                text_png,
-                SnipAction::Translate,
-                "vi".to_string(),
-            ))
-            .await
+            .process(
+                SnipInput::from_png(text_png, SnipAction::Translate, "vi".to_string()),
+                None,
+            )
             .expect("must gracefully return OCR fallback on network error");
 
         assert!(output.primary_text.is_empty());
