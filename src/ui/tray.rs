@@ -1,6 +1,9 @@
 use crate::autostart;
 use crate::config::{self, AppConfig};
-use crate::hotkey::{is_bare_print_screen_spec, HotkeyRegistration, PrintScreenHook};
+use crate::hotkey::{
+    fallback_shortcut_from_spec, is_bare_print_screen_spec, mark_native_shortcut_delivery,
+    FallbackShortcut, HotkeyRegistration, PrintScreenHook, ShortcutFallbackHook,
+};
 use crate::snip::SnipMode;
 use crate::ui::brand::build_tray_icon;
 use crate::ui::{wake_ui, EguiContextSlot, UiEvent};
@@ -22,6 +25,36 @@ const WM_SHUTDOWN_TRAY: u32 = WM_APP + 2;
 const WM_TOGGLE_AUTOSTART: u32 = WM_APP + 3;
 const WM_TOGGLE_SSH_TUNNEL: u32 = WM_APP + 4;
 const WM_TOGGLE_PRINT_SCREEN: u32 = WM_APP + 5;
+
+fn fallback_bindings(
+    cfg: &AppConfig,
+    print_screen_active: bool,
+    active_id: u32,
+    quick_copy_id: u32,
+    quick_translate_id: u32,
+) -> Vec<FallbackShortcut> {
+    let mut bindings = Vec::new();
+    if active_id != 0
+        && !(print_screen_active && is_bare_print_screen_spec(&cfg.hotkey))
+        && let Some(binding) = fallback_shortcut_from_spec(&cfg.hotkey, active_id)
+    {
+        bindings.push(binding);
+    }
+    if quick_copy_id != 0
+        && !(print_screen_active && cfg.quick_copy_hotkey.as_deref().is_some_and(is_bare_print_screen_spec))
+        && let Some(spec) = cfg.quick_copy_hotkey.as_deref()
+        && let Some(binding) = fallback_shortcut_from_spec(spec, quick_copy_id)
+    {
+        bindings.push(binding);
+    }
+    if quick_translate_id != 0
+        && let Some(spec) = cfg.quick_translate_hotkey.as_deref()
+        && let Some(binding) = fallback_shortcut_from_spec(spec, quick_translate_id)
+    {
+        bindings.push(binding);
+    }
+    bindings
+}
 
 fn format_hotkey_label(spec: &str, print_screen_active: bool) -> String {
     if print_screen_active && !is_bare_print_screen_spec(spec) {
@@ -386,6 +419,47 @@ pub fn spawn_tray_and_hotkey_thread(
                 send_toast(&ui_tx, &egui_slot, "Hotkey Conflict", startup_warnings.join("\n"), true);
             }
 
+            // Keep a low-level fallback for chords swallowed while an elevated Task Manager
+            // window owns focus. Native and fallback delivery share a short deduplication window.
+            let fallback_ui_tx = ui_tx.clone();
+            let fallback_egui_slot = Arc::clone(&egui_slot);
+            let fallback_active_id = Arc::clone(&active_hotkey_id);
+            let fallback_fast_copy_id = Arc::clone(&quick_copy_hotkey_id);
+            let fallback_quick_id = Arc::clone(&quick_translate_hotkey_id);
+            let mut shortcut_hook = match ShortcutFallbackHook::install(
+                fallback_bindings(
+                    &latest_config,
+                    print_screen_hook.is_some(),
+                    active_hotkey_id.load(Ordering::SeqCst),
+                    quick_copy_hotkey_id.load(Ordering::SeqCst),
+                    quick_translate_hotkey_id.load(Ordering::SeqCst),
+                ),
+                move |event_id| {
+                    let primary = fallback_active_id.load(Ordering::SeqCst);
+                    let fast_copy = fallback_fast_copy_id.load(Ordering::SeqCst);
+                    let quick = fallback_quick_id.load(Ordering::SeqCst);
+                    let event = if event_id == primary {
+                        Some(UiEvent::TriggerSnip(SnipMode::Interactive))
+                    } else if event_id == fast_copy {
+                        Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
+                    } else if event_id == quick {
+                        Some(UiEvent::TriggerSnip(SnipMode::QuickTranslate))
+                    } else {
+                        None
+                    };
+                    if let Some(event) = event {
+                        let _ = fallback_ui_tx.send(event);
+                        wake_ui(&fallback_egui_slot);
+                    }
+                },
+            ) {
+                Ok(hook) => Some(hook),
+                Err(err) => {
+                    log::warn!("Failed to install low-level shortcut fallback hook: {err}");
+                    None
+                }
+            };
+
             // Menu event callback (runs synchronously inside Win32 message dispatch)
             let menu_ui_tx = ui_tx.clone();
             let menu_egui_slot = Arc::clone(&egui_slot);
@@ -448,6 +522,7 @@ pub fn spawn_tray_and_hotkey_thread(
             let hk_quick_id_slot = Arc::clone(&quick_translate_hotkey_id);
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 if event.state == HotKeyState::Pressed {
+                    mark_native_shortcut_delivery(event.id);
                     let primary = hk_id_slot.load(Ordering::SeqCst);
                     let fast_copy = hk_fast_copy_id_slot.load(Ordering::SeqCst);
                     let quick = hk_quick_id_slot.load(Ordering::SeqCst);
@@ -625,6 +700,15 @@ pub fn spawn_tray_and_hotkey_thread(
                                         print_screen_hook.is_some(),
                                     ) {
                                         warns.push(hk_warn);
+                                    }
+                                    if let Some(hook) = shortcut_hook.as_mut() {
+                                        hook.update(fallback_bindings(
+                                            &new_cfg,
+                                            print_screen_hook.is_some(),
+                                            active_hotkey_id.load(Ordering::SeqCst),
+                                            quick_copy_hotkey_id.load(Ordering::SeqCst),
+                                            quick_translate_hotkey_id.load(Ordering::SeqCst),
+                                        ));
                                     }
                                     match autostart::sync(new_cfg.auto_start) {
                                         Ok(()) => auto_start_item.set_checked(new_cfg.auto_start),

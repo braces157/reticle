@@ -1,11 +1,14 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::GlobalHotKeyManager;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::marker::PhantomData;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
@@ -148,6 +151,39 @@ fn parse_key_code(token: &str) -> Option<Code> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct FallbackShortcut {
+    pub id: u32,
+    pub vk: u32,
+    pub modifiers: u32,
+}
+
+pub fn fallback_shortcut_from_spec(spec: &str, id: u32) -> Option<FallbackShortcut> {
+    let mut modifiers = 0u32;
+    let mut vk = None;
+    for raw in spec.trim().split('+') {
+        let part = raw.trim().to_ascii_uppercase();
+        match part.as_str() {
+            "CTRL" | "CONTROL" => modifiers |= MOD_CONTROL.0,
+            "SHIFT" => modifiers |= MOD_SHIFT.0,
+            "ALT" => modifiers |= MOD_ALT.0,
+            "SUPER" | "WIN" | "META" | "CMD" => modifiers |= MOD_WIN.0,
+            "SPACE" => vk = Some(0x20),
+            "TAB" => vk = Some(0x09),
+            "ENTER" | "RETURN" => vk = Some(0x0D),
+            "PRINTSCREEN" | "PRTSC" => vk = Some(u32::from(VK_SNAPSHOT.0)),
+            token if token.strip_prefix('F').is_some_and(|n| n.parse::<u32>().is_ok_and(|n| (1..=24).contains(&n))) => {
+                vk = token.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).map(|n| 0x70 + n - 1);
+            }
+            _ if part.len() == 1 && (part.as_bytes()[0].is_ascii_uppercase() || part.as_bytes()[0].is_ascii_digit()) => {
+                vk = Some(part.as_bytes()[0] as u32)
+            }
+            _ => return None,
+        }
+    }
+    vk.map(|vk| FallbackShortcut { id, vk, modifiers })
+}
+
 pub struct HotkeyRegistration {
     manager: GlobalHotKeyManager,
     active: Option<HotKey>,
@@ -277,6 +313,119 @@ struct PrintScreenHookState {
 
 thread_local! {
     static PRINT_SCREEN_STATE: RefCell<PrintScreenHookState> = RefCell::new(PrintScreenHookState::default());
+}
+
+const SHORTCUT_DEDUP_WINDOW: Duration = Duration::from_millis(120);
+
+struct ShortcutHookState {
+    bindings: Vec<FallbackShortcut>,
+    held_vks: HashSet<u32>,
+    last_delivery: std::collections::HashMap<u32, Instant>,
+    on_trigger: Option<Box<dyn Fn(u32) + 'static>>,
+}
+
+thread_local! {
+    static SHORTCUT_HOOK_STATE: RefCell<Option<ShortcutHookState>> = const { RefCell::new(None) };
+}
+
+fn fallback_modifier_match(required: u32, flags: u32) -> bool {
+    let alt = (flags & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+    let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+    let win = unsafe {
+        GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+    };
+    (required & MOD_ALT.0 != 0) == alt
+        && (required & MOD_CONTROL.0 != 0) == ctrl
+        && (required & MOD_SHIFT.0 != 0) == shift
+        && (required & MOD_WIN.0 != 0) == win
+}
+
+unsafe extern "system" fn shortcut_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        // SAFETY: WH_KEYBOARD_LL supplies a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let msg = wparam.0 as u32;
+        SHORTCUT_HOOK_STATE.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else { return };
+            let Some(state) = guard.as_mut() else { return };
+            if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+                state.held_vks.remove(&kb.vkCode);
+                return;
+            }
+            if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || !state.held_vks.insert(kb.vkCode) {
+                return;
+            }
+            let now = Instant::now();
+            let ids: Vec<u32> = state.bindings.iter().filter_map(|binding| {
+                (binding.vk == kb.vkCode && fallback_modifier_match(binding.modifiers, kb.flags.0)).then_some(binding.id)
+            }).collect();
+            for id in ids {
+                if state.last_delivery.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < SHORTCUT_DEDUP_WINDOW) {
+                    continue;
+                }
+                state.last_delivery.insert(id, now);
+                if let Some(callback) = state.on_trigger.as_ref() {
+                    callback(id);
+                }
+            }
+        });
+    }
+    // SAFETY: Preserve the system-wide low-level keyboard hook chain.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+pub struct ShortcutFallbackHook {
+    handle: HHOOK,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ShortcutFallbackHook {
+    pub fn install<F>(bindings: Vec<FallbackShortcut>, on_trigger: F) -> Result<Self, HotkeyError>
+    where
+        F: Fn(u32) + 'static,
+    {
+        SHORTCUT_HOOK_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(ShortcutHookState {
+                bindings,
+                held_vks: HashSet::new(),
+                last_delivery: std::collections::HashMap::new(),
+                on_trigger: Some(Box::new(on_trigger)),
+            });
+        });
+        // SAFETY: Installs the hook on this tray thread, which pumps Win32 messages for its lifetime.
+        let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(shortcut_hook_proc), None, 0) }
+            .map_err(|err| {
+                SHORTCUT_HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
+                HotkeyError::PrintScreenHookFailed(err.to_string())
+            })?;
+        Ok(Self { handle, _not_send: PhantomData })
+    }
+
+    pub fn update(&mut self, bindings: Vec<FallbackShortcut>) {
+        SHORTCUT_HOOK_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.bindings = bindings;
+                state.held_vks.clear();
+            }
+        });
+    }
+}
+
+impl Drop for ShortcutFallbackHook {
+    fn drop(&mut self) {
+        // SAFETY: Unhooking the HHOOK installed by `install` on this thread.
+        unsafe { let _ = UnhookWindowsHookEx(self.handle); }
+        SHORTCUT_HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub fn mark_native_shortcut_delivery(id: u32) {
+    SHORTCUT_HOOK_STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.last_delivery.insert(id, Instant::now());
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
