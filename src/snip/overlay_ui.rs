@@ -1,3 +1,6 @@
+mod keyboard;
+mod pointer;
+
 use crate::capture::{
     monitor_rects, visible_windows, CroppedImage, ScreenRect, VirtualScreenCapture, WindowCandidate,
 };
@@ -7,7 +10,7 @@ use crate::snip::annotate::{
 };
 use crate::snip::raster::composite_annotations;
 use crate::snip::state::{
-    active_monitor_for, apply_drag, compute_actions_bar_pos, compute_draw_bar_pos,
+    active_monitor_for, compute_actions_bar_pos, compute_draw_bar_pos,
     compute_mode_bar_pos, hit_test_handle, logical_to_phys, monitor_under_point,
     phys_rect_to_logical, window_under_point, CaptureShape, DragMode, OverlayStage, ResizeHandle,
     ScreenPt, SnipCommand, SnipMode,
@@ -19,8 +22,8 @@ use crate::snip::toolbar::{
     SEL_ACCENT,
 };
 use egui::{
-    Area, Color32, CornerRadius, CursorIcon, FocusDirection, FontId, Frame, Id, Key, Margin,
-    Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
+    Area, Color32, CornerRadius, FontId, Frame, Id, Key, Margin,
+    Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
     TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
 pub use super::win32::{hide_overlay_viewport, prepare_overlay_window_cloaked};
@@ -592,8 +595,12 @@ impl SnipOverlaySession {
         self.in_progress = None;
         self.pending_text = None;
         self.text_box_rect = None;
+        self.finish_selection(clamped)
+    }
+
+    fn finish_selection(&mut self, rect: ScreenRect) -> Option<SnipCommand> {
         self.stage = OverlayStage::Adjusting {
-            rect: clamped,
+            rect,
             drag: None,
         };
         match self.mode {
@@ -616,16 +623,16 @@ impl SnipOverlaySession {
         None
     }
 
+    fn toggle_tool(&mut self, tool: AnnotationTool) {
+        self.active_tool = (self.active_tool != Some(tool)).then_some(tool);
+    }
+
     fn apply_draw_bar_event(&mut self, event: DrawBarEvent) {
         match event {
             DrawBarEvent::ToggleTool(tool) => {
                 self.commit_pending_text();
                 self.color_popover_open = false;
-                self.active_tool = if self.active_tool == Some(tool) {
-                    None
-                } else {
-                    Some(tool)
-                };
+                self.toggle_tool(tool);
             }
             DrawBarEvent::ToggleColorPopover => {
                 self.color_popover_open = !self.color_popover_open;
@@ -721,389 +728,6 @@ impl SnipOverlaySession {
         } else if commit {
             self.commit_pending_text();
         }
-    }
-
-    fn handle_keyboard(&mut self, ctx: &egui::Context) -> Option<SnipCommand> {
-        // When typing inside inline TextEdit, let it handle Enter/Esc/letters
-        if self.pending_text.is_some() {
-            return None;
-        }
-
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            return Some(SnipCommand::Cancel);
-        }
-
-        if matches!(self.stage, OverlayStage::Idle) {
-            let (tab_next, tab_prev, a, w, f, enter) = ctx.input_mut(|i| {
-                let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
-                let tab_prev =
-                    plain && i.modifiers.shift && i.consume_key(Modifiers::SHIFT, Key::Tab);
-                let tab_next =
-                    plain && !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Tab);
-                (
-                    tab_next,
-                    tab_prev,
-                    plain && i.key_pressed(Key::A),
-                    plain && i.key_pressed(Key::W),
-                    plain && i.key_pressed(Key::F),
-                    plain && i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            let bounds = self.window.bounds;
-            if tab_next || tab_prev {
-                self.capture_shape = self
-                    .capture_shape
-                    .cycle(self.monitors.len() > 1, tab_prev);
-                // Cancel egui's built-in Tab focus traversal so mode-bar buttons never steal
-                // focus or intercept a subsequent Enter key press.
-                ctx.memory_mut(|m| {
-                    m.move_focus(FocusDirection::None);
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-                return None;
-            } else if a {
-                self.capture_shape = CaptureShape::Area;
-            } else if w {
-                self.capture_shape = CaptureShape::Window;
-            } else if f {
-                return self.activate_capture_shape(CaptureShape::FullScreen, bounds);
-            } else if enter
-                && let Some(target) = self.shape_click_target(self.last_cursor_phys, bounds)
-            {
-                return self.lock_selection(target, bounds);
-            }
-            return None;
-        }
-
-        let OverlayStage::Adjusting { mut rect, drag } = self.stage else {
-            return None;
-        };
-        if drag.is_some() || self.in_progress.is_some() {
-            return None;
-        }
-
-        let (ctrl, shift, enter, c, s, z, y, o, t, e, q, p, num, nudge) = ctx.input(|i| {
-            let ctrl = i.modifiers.matches_logically(Modifiers::CTRL);
-            let shift = i.modifiers.shift;
-            let plain = !ctrl && !i.modifiers.alt;
-            let step = if shift { 10 } else { 1 };
-            let dx = if i.key_pressed(Key::ArrowRight) {
-                step
-            } else if i.key_pressed(Key::ArrowLeft) {
-                -step
-            } else {
-                0
-            };
-            let dy = if i.key_pressed(Key::ArrowDown) {
-                step
-            } else if i.key_pressed(Key::ArrowUp) {
-                -step
-            } else {
-                0
-            };
-            let num = if plain && i.key_pressed(Key::Num1) {
-                Some(AnnotationTool::Rect)
-            } else if plain && i.key_pressed(Key::Num2) {
-                Some(AnnotationTool::Arrow)
-            } else if plain && i.key_pressed(Key::Num3) {
-                Some(AnnotationTool::Pen)
-            } else if plain && i.key_pressed(Key::Num4) {
-                Some(AnnotationTool::Highlight)
-            } else if plain && i.key_pressed(Key::Num5) {
-                Some(AnnotationTool::Mosaic)
-            } else if plain && i.key_pressed(Key::Num6) {
-                Some(AnnotationTool::Text)
-            } else {
-                None
-            };
-            (
-                ctrl,
-                shift,
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::C),
-                i.key_pressed(Key::S),
-                i.key_pressed(Key::Z),
-                i.key_pressed(Key::Y),
-                plain && i.key_pressed(Key::O),
-                plain && i.key_pressed(Key::T),
-                plain && i.key_pressed(Key::E),
-                plain && i.key_pressed(Key::Q),
-                plain && i.key_pressed(Key::P),
-                num,
-                (dx, dy),
-            )
-        });
-
-        if ctrl && z && !shift {
-            self.doc.undo();
-            self.doc_revision = self.doc_revision.wrapping_add(1);
-            return None;
-        }
-        if ctrl && (y || (z && shift)) {
-            self.doc.redo();
-            self.doc_revision = self.doc_revision.wrapping_add(1);
-            return None;
-        }
-        if let Some(tool) = num {
-            self.active_tool = if self.active_tool == Some(tool) {
-                None
-            } else {
-                Some(tool)
-            };
-            return None;
-        }
-
-        if enter || (ctrl && c) {
-            return Some(SnipCommand::CopyImage);
-        }
-        if ctrl && s {
-            return Some(SnipCommand::SavePng);
-        }
-        if p {
-            return Some(SnipCommand::PinToScreen);
-        }
-        if o {
-            return Some(SnipCommand::OcrCopy);
-        }
-        if t {
-            return Some(SnipCommand::Translate);
-        }
-        if q {
-            return Some(SnipCommand::QuickAsk);
-        }
-        if e {
-            return Some(SnipCommand::ExplainCode);
-        }
-
-        if nudge != (0, 0) {
-            let bounds = self.capture.bounds();
-            let max_x = (bounds.right() - rect.width).max(bounds.x);
-            let max_y = (bounds.bottom() - rect.height).max(bounds.y);
-            rect.x = (rect.x + nudge.0).clamp(bounds.x, max_x);
-            rect.y = (rect.y + nudge.1).clamp(bounds.y, max_y);
-            self.stage = OverlayStage::Adjusting { rect, drag: None };
-        }
-
-        None
-    }
-
-    fn handle_pointer(
-        &mut self,
-        ctx: &egui::Context,
-        response: &egui::Response,
-        canvas: Rect,
-        bounds: ScreenRect,
-        hover_pos: Option<Pos2>,
-    ) -> Option<SnipCommand> {
-        let primary_down = ctx.input(|i| i.pointer.primary_down());
-        let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
-        let primary_released = ctx.input(|i| i.pointer.primary_released());
-        let secondary_clicked = ctx.input(|i| i.pointer.secondary_clicked());
-        let interact_pos = ctx.input(|i| i.pointer.interact_pos()).or(hover_pos);
-
-        let cursor_icon = match self.stage {
-            OverlayStage::Idle => match self.capture_shape {
-                CaptureShape::Area => CursorIcon::Crosshair,
-                CaptureShape::Window | CaptureShape::FullScreen | CaptureShape::AllDisplays => {
-                    CursorIcon::PointingHand
-                }
-            },
-            OverlayStage::Selecting { .. } => CursorIcon::Crosshair,
-            OverlayStage::Adjusting { rect, drag } => {
-                if self.in_progress.is_some() {
-                    CursorIcon::Crosshair
-                } else if let Some(d) = drag {
-                    match d {
-                        DragMode::Move { .. } => CursorIcon::Grabbing,
-                        DragMode::Resize { handle, .. } => handle_cursor(handle),
-                    }
-                } else if let Some(p) = hover_pos {
-                    let sel_log = phys_rect_to_logical(rect, canvas, bounds);
-                    if let Some(h) = hit_test_handle(p, sel_log, HANDLE_HIT_RADIUS) {
-                        handle_cursor(h)
-                    } else if sel_log.contains(p) {
-                        if self.active_tool == Some(AnnotationTool::Text) {
-                            CursorIcon::Text
-                        } else if self.active_tool.is_some() {
-                            CursorIcon::Crosshair
-                        } else {
-                            CursorIcon::Grab
-                        }
-                    } else {
-                        CursorIcon::Crosshair
-                    }
-                } else {
-                    CursorIcon::Crosshair
-                }
-            }
-        };
-        ctx.set_cursor_icon(cursor_icon);
-
-        if secondary_clicked {
-            if self.pending_text.is_some() {
-                self.pending_text = None;
-                self.text_box_rect = None;
-                return None;
-            }
-            if self.in_progress.is_some() {
-                self.in_progress = None;
-                return None;
-            }
-            if self.active_tool.is_some() {
-                self.active_tool = None;
-                return None;
-            }
-            return match self.stage {
-                OverlayStage::Idle => Some(SnipCommand::Cancel),
-                OverlayStage::Selecting { .. } | OverlayStage::Adjusting { .. } => {
-                    self.doc = AnnotationDoc::default();
-                    self.stage = OverlayStage::Idle;
-                    if self.capture_shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {
-                        self.capture_shape = CaptureShape::Area;
-                    }
-                    None
-                }
-            };
-        }
-
-        // Handle active in-progress annotation stroke
-        if let Some(mut draft) = self.in_progress.take() {
-            if let Some(pos) = interact_pos {
-                let pt = logical_to_phys(pos, canvas, bounds);
-                draft.update(pt);
-            }
-            if primary_released || !primary_down {
-                if draft.is_meaningful() {
-                    self.doc.push(draft.op);
-                    self.doc_revision = self.doc_revision.wrapping_add(1);
-                }
-            } else {
-                self.in_progress = Some(draft);
-            }
-            return None;
-        }
-
-        let (press, release) = ctx.input(|i| {
-            let mut buttons = i.events.iter().filter_map(|event| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    ..
-                } => Some((*pressed, *pos)),
-                _ => None,
-            });
-            let press = match self.stage {
-                OverlayStage::Idle => buttons.find_map(|(down, pos)| down.then_some(pos)),
-                _ => None,
-            };
-            let release = buttons.find_map(|(down, pos)| (!down).then_some(pos));
-            (press, release)
-        });
-        if let Some(press) = press {
-            let anchor = logical_to_phys(press, canvas, bounds);
-            if let Some(target) = self.shape_click_target(anchor, bounds) {
-                return self.lock_selection(target, bounds);
-            }
-            self.stage = OverlayStage::Selecting {
-                anchor,
-                current: anchor,
-            };
-        }
-
-        match self.stage {
-            OverlayStage::Idle => {}
-            OverlayStage::Selecting {
-                anchor,
-                mut current,
-            } => {
-                if let Some(pos) = release.or(interact_pos) {
-                    current = logical_to_phys(pos, canvas, bounds);
-                }
-                if release.is_some() || !primary_down {
-                    let rect = ScreenRect::from_points(anchor.x, anchor.y, current.x, current.y)
-                        .clamp_to(bounds);
-                    if rect.is_valid_snip() {
-                        self.stage = OverlayStage::Adjusting { rect, drag: None };
-                        match self.mode {
-                            SnipMode::QuickCopy => return Some(SnipCommand::CopyImage),
-                            SnipMode::QuickTranslate => return Some(SnipCommand::Translate),
-                            SnipMode::Interactive => {}
-                        }
-                    } else {
-                        self.stage = OverlayStage::Idle;
-                    }
-                } else {
-                    self.stage = OverlayStage::Selecting { anchor, current };
-                }
-            }
-            OverlayStage::Adjusting { rect, drag } => {
-                let sel_log = phys_rect_to_logical(rect, canvas, bounds);
-                if drag.is_none()
-                    && self.active_tool.is_none()
-                    && response.double_clicked()
-                    && interact_pos.is_some_and(|p| sel_log.contains(p))
-                {
-                    return Some(SnipCommand::CopyImage);
-                }
-
-                if let Some(active_drag) = drag {
-                    if let Some(pos) = interact_pos {
-                        let cursor = logical_to_phys(pos, canvas, bounds);
-                        let next_rect = apply_drag(active_drag, cursor, bounds);
-                        self.stage = OverlayStage::Adjusting {
-                            rect: next_rect,
-                            drag: if primary_released || !primary_down {
-                                None
-                            } else {
-                                Some(active_drag)
-                            },
-                        };
-                    } else if primary_released || !primary_down {
-                        self.stage = OverlayStage::Adjusting { rect, drag: None };
-                    }
-                } else if primary_pressed && let Some(pos) = interact_pos {
-                    self.color_popover_open = false;
-                    self.commit_pending_text();
-                    let pt: ScreenPt = logical_to_phys(pos, canvas, bounds);
-                    if let Some(handle) = hit_test_handle(pos, sel_log, HANDLE_HIT_RADIUS) {
-                        self.stage = OverlayStage::Adjusting {
-                            rect,
-                            drag: Some(DragMode::Resize {
-                                handle,
-                                original: rect,
-                            }),
-                        };
-                    } else if sel_log.contains(pos) {
-                        if let Some(tool) = self.active_tool {
-                            self.begin_tool_at(tool, pt);
-                        } else {
-                            self.stage = OverlayStage::Adjusting {
-                                rect,
-                                drag: Some(DragMode::Move {
-                                    grab_x: pt.x - rect.x,
-                                    grab_y: pt.y - rect.y,
-                                    original: rect,
-                                }),
-                            };
-                        }
-                    } else if self.active_tool.is_none() {
-                        if let Some(target) = self.shape_click_target(pt, bounds) {
-                            return self.lock_selection(target, bounds);
-                        }
-                        self.doc = AnnotationDoc::default();
-                        self.stage = OverlayStage::Selecting {
-                            anchor: pt,
-                            current: pt,
-                        };
-                    }
-                }
-            }
-        }
-
-        None
     }
 
     fn begin_tool_at(&mut self, tool: AnnotationTool, pt: ScreenPt) {
@@ -1208,20 +832,11 @@ pub(crate) fn paint_resize_handles(
     }
 }
 
-fn handle_cursor(handle: ResizeHandle) -> CursorIcon {
-    match handle {
-        ResizeHandle::Nw | ResizeHandle::Se => CursorIcon::ResizeNwSe,
-        ResizeHandle::Ne | ResizeHandle::Sw => CursorIcon::ResizeNeSw,
-        ResizeHandle::N | ResizeHandle::S => CursorIcon::ResizeVertical,
-        ResizeHandle::E | ResizeHandle::W => CursorIcon::ResizeHorizontal,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::snip::win32::{compute_overlay_window_styles, is_gl_canvas_synced};
-    use egui::ViewportCommand;
+    use egui::{Modifiers, ViewportCommand};
     use windows::Win32::UI::WindowsAndMessaging::{
         WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
         WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
