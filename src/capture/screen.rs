@@ -147,33 +147,29 @@ pub fn encode_rgba_to_vision_jpeg_sized(
     max_edge: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32), CaptureError> {
-    let resized;
-    let (enc_w, enc_h, rgba) = if width > max_edge || height > max_edge {
+    let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
+        .ok_or_else(|| CaptureError::PngEncode("invalid RGBA buffer length".to_string()))?;
+    let (enc_w, enc_h, resized) = if width > max_edge || height > max_edge {
         let scale = (max_edge as f32 / width.max(height) as f32).min(1.0);
         let target_w = ((width as f32 * scale).round() as u32).max(1);
         let target_h = ((height as f32 * scale).round() as u32).max(1);
-        let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
-            .ok_or_else(|| CaptureError::PngEncode("invalid RGBA buffer length".to_string()))?;
-        resized = resize(&src, target_w, target_h, FilterType::Triangle);
-        (target_w, target_h, resized.as_raw().as_slice())
+        (
+            target_w,
+            target_h,
+            Some(resize(&src, target_w, target_h, FilterType::Triangle)),
+        )
     } else {
-        (width, height, rgba)
+        (width, height, None)
     };
 
-    let pixel_count = enc_w as usize * enc_h as usize;
-    let pixels = rgba.as_chunks::<4>().0;
-    if pixels.len() != pixel_count {
-        return Err(CaptureError::PngEncode("invalid RGBA buffer length".into()));
-    }
-    let mut rgb = vec![0u8; pixel_count * 3];
-    for (src, dst) in pixels.iter().zip(rgb.as_chunks_mut::<3>().0) {
-        dst.copy_from_slice(&src[..3]);
-    }
-    let mut jpeg_bytes = Vec::with_capacity(pixel_count / 4);
+    let mut jpeg_bytes = Vec::with_capacity((enc_w as usize * enc_h as usize) / 4);
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
-    encoder
-        .encode(&rgb, enc_w, enc_h, ExtendedColorType::Rgb8)
-        .map_err(|e| CaptureError::PngEncode(format!("JPEG encode failed: {e}")))?;
+    if let Some(ref resized) = resized {
+        encoder.encode_image(resized)
+    } else {
+        encoder.encode_image(&src)
+    }
+    .map_err(|e| CaptureError::PngEncode(format!("JPEG encode failed: {e}")))?;
     Ok((jpeg_bytes, enc_w, enc_h))
 }
 
@@ -213,16 +209,30 @@ fn desktop_pixels(src: &[[u8; 4]], width: usize) -> Vec<egui::Color32> {
             slot.write(to_color32(pixel));
         }
     };
+    let mut spawn_failed = false;
     std::thread::scope(|scope| {
         let mut bands = src.chunks(band_size).zip(dst.chunks_mut(band_size));
-        let (first, output) = bands.next().unwrap();
+        let Some((first, output)) = bands.next() else {
+            return;
+        };
         for (input, output) in bands {
-            scope.spawn(move || convert(input, output));
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || convert(input, output))
+                .is_err()
+            {
+                spawn_failed = true;
+                break;
+            }
         }
-        convert(first, output);
+        if !spawn_failed {
+            convert(first, output);
+        }
     });
+    if spawn_failed {
+        return src.iter().map(to_color32).collect();
+    }
     // SAFETY: Both slices have equal length and identical chunk boundaries.
-    // The scope joins every writer before we expose the initialized pixels.
+    // `spawn_failed` is false, so every worker joined before exposing the initialized pixels.
     unsafe {
         pixels.set_len(src.len());
     }
@@ -438,6 +448,26 @@ mod tests {
         assert_eq!(
             encode_rgba_to_vision_jpeg_sized(2, 1, &rgba, 8, 93).unwrap(),
             (expected, 2, 1)
+        );
+
+        let big_rgba: Vec<u8> = (0..16)
+            .flat_map(|i| [(i * 15) as u8, (i * 9) as u8, (255 - i * 10) as u8, (i * 16) as u8])
+            .collect();
+        let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(4, 4, &big_rgba).unwrap();
+        let resized = resize(&src, 2, 2, FilterType::Triangle);
+        let resized_rgb: Vec<u8> = resized
+            .as_raw()
+            .chunks_exact(4)
+            .flat_map(|px| &px[..3])
+            .copied()
+            .collect();
+        let mut expected_resized = Vec::new();
+        JpegEncoder::new_with_quality(&mut expected_resized, 88)
+            .encode(&resized_rgb, 2, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(
+            encode_rgba_to_vision_jpeg_sized(4, 4, &big_rgba, 2, 88).unwrap(),
+            (expected_resized, 2, 2)
         );
     }
 }
