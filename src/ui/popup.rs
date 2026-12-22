@@ -1,3 +1,6 @@
+mod thumbnails;
+pub(crate) use thumbnails::build_quick_ask_preview;
+use thumbnails::build_toast_thumbnail;
 use crate::capture::{capture_virtual_screen, CroppedImage, ScreenRect};
 use crate::clipboard;
 use crate::config::{self, AppConfig, ProviderMode};
@@ -2060,100 +2063,6 @@ impl SnipPopupApp {
             self.pending_quick_ask_focus = false;
             let _ = window::focus_popup_window();
         }
-    }
-}
-
-/// Creates a crisp center-cropped 80×80 (2× HiDPI for 40×40 logical) thumbnail directly from
-/// `&cropped.rgba` via 2×2 supersampling — zero full-screenshot clone (~100x faster on 4K snips).
-fn build_toast_thumbnail(ctx: &egui::Context, cropped: &CroppedImage) -> egui::TextureHandle {
-    const TARGET: usize = 80;
-    let w = cropped.width as usize;
-    let h = cropped.height as usize;
-    let pixels = if w > 0 && h > 0 && cropped.rgba.len() >= w * h * 4 {
-        let side = w.min(h);
-        let x0 = (w - side) / 2;
-        let y0 = (h - side) / 2;
-        let mut out = Vec::with_capacity(TARGET * TARGET);
-        for dy in 0..TARGET {
-            let sy0 = y0 + (dy * side) / TARGET;
-            let sy1 = (y0 + ((dy * 2 + 1) * side) / (TARGET * 2)).min(h - 1);
-            for dx in 0..TARGET {
-                let sx0 = x0 + (dx * side) / TARGET;
-                let sx1 = (x0 + ((dx * 2 + 1) * side) / (TARGET * 2)).min(w - 1);
-                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                for (sy, sx) in [(sy0, sx0), (sy0, sx1), (sy1, sx0), (sy1, sx1)] {
-                    let i = (sy * w + sx) * 4;
-                    r += cropped.rgba[i] as u32;
-                    g += cropped.rgba[i + 1] as u32;
-                    b += cropped.rgba[i + 2] as u32;
-                }
-                out.push(egui::Color32::from_rgb((r >> 2) as u8, (g >> 2) as u8, (b >> 2) as u8));
-            }
-        }
-        out
-    } else {
-        vec![egui::Color32::from_rgb(24, 24, 24); TARGET * TARGET]
-    };
-    ctx.load_texture(
-        "toast-copy-thumb",
-        egui::ColorImage::new([TARGET, TARGET], pixels),
-        egui::TextureOptions::LINEAR,
-    )
-}
-
-/// Downsamples an attached snip or clipboard image aspect-ratio-preservingly into at most
-/// 360×128 (2× HiDPI for the 180×64 logical preview cap) via 2×2 box sampling and uploads once.
-pub(crate) fn build_quick_ask_preview(
-    ctx: &egui::Context,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> QuickAskPreview {
-    const MAX_W: usize = 360;
-    const MAX_H: usize = 128;
-
-    let w = width as usize;
-    let h = height as usize;
-    let (dst_w, dst_h, pixels) = if w > 0 && h > 0 && rgba.len() >= w * h * 4 {
-        let scale = (MAX_W as f32 / w as f32)
-            .min(MAX_H as f32 / h as f32)
-            .min(1.0);
-        let dw = ((w as f32 * scale).round() as usize).clamp(1, MAX_W);
-        let dh = ((h as f32 * scale).round() as usize).clamp(1, MAX_H);
-        let mut out = Vec::with_capacity(dw * dh);
-        for dy in 0..dh {
-            let sy0 = (dy * h) / dh;
-            let sy1 = (((dy * 2 + 1) * h) / (dh * 2)).min(h - 1);
-            for dx in 0..dw {
-                let sx0 = (dx * w) / dw;
-                let sx1 = (((dx * 2 + 1) * w) / (dw * 2)).min(w - 1);
-                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                for (sy, sx) in [(sy0, sx0), (sy0, sx1), (sy1, sx0), (sy1, sx1)] {
-                    let i = (sy * w + sx) * 4;
-                    r += rgba[i] as u32;
-                    g += rgba[i + 1] as u32;
-                    b += rgba[i + 2] as u32;
-                }
-                out.push(egui::Color32::from_rgb(
-                    (r >> 2) as u8,
-                    (g >> 2) as u8,
-                    (b >> 2) as u8,
-                ));
-            }
-        }
-        (dw, dh, out)
-    } else {
-        (32, 24, vec![egui::Color32::from_rgb(24, 24, 28); 32 * 24])
-    };
-
-    let texture = ctx.load_texture(
-        "quick-ask-preview",
-        egui::ColorImage::new([dst_w, dst_h], pixels),
-        egui::TextureOptions::LINEAR,
-    );
-    QuickAskPreview {
-        texture,
-        dims: (width, height),
     }
 }
 
