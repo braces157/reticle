@@ -32,6 +32,7 @@ fn fallback_bindings(
     active_id: u32,
     quick_copy_id: u32,
     quick_translate_id: u32,
+    quick_ask_id: u32,
 ) -> Vec<FallbackShortcut> {
     let mut bindings = Vec::new();
     if active_id != 0
@@ -41,7 +42,11 @@ fn fallback_bindings(
         bindings.push(binding);
     }
     if quick_copy_id != 0
-        && !(print_screen_active && cfg.quick_copy_hotkey.as_deref().is_some_and(is_bare_print_screen_spec))
+        && !(print_screen_active
+            && cfg
+                .quick_copy_hotkey
+                .as_deref()
+                .is_some_and(is_bare_print_screen_spec))
         && let Some(spec) = cfg.quick_copy_hotkey.as_deref()
         && let Some(binding) = fallback_shortcut_from_spec(spec, quick_copy_id)
     {
@@ -50,6 +55,12 @@ fn fallback_bindings(
     if quick_translate_id != 0
         && let Some(spec) = cfg.quick_translate_hotkey.as_deref()
         && let Some(binding) = fallback_shortcut_from_spec(spec, quick_translate_id)
+    {
+        bindings.push(binding);
+    }
+    if quick_ask_id != 0
+        && let Some(spec) = cfg.quick_ask_hotkey.as_deref()
+        && let Some(binding) = fallback_shortcut_from_spec(spec, quick_ask_id)
     {
         bindings.push(binding);
     }
@@ -170,6 +181,12 @@ pub fn spawn_tray_and_hotkey_thread(
                     .unwrap_or_else(|| "Fast Copy Snip".to_string())
             };
             let fast_copy_item = MenuItem::new(fast_copy_label, true, None);
+            let quick_ask_label = initial_config
+                .quick_ask_hotkey
+                .as_deref()
+                .map(|hk| format!("Quick AI Ask ({hk})"))
+                .unwrap_or_else(|| "Quick AI Ask".to_string());
+            let quick_ask_item = MenuItem::new(quick_ask_label, true, None);
             let close_pins_item = MenuItem::new("Close All Pinned Screenshots", true, None);
             let open_snips_item = MenuItem::new("Open Screenshots Folder", true, None);
             let print_screen_item = CheckMenuItem::new(
@@ -188,6 +205,7 @@ pub fn spawn_tray_and_hotkey_thread(
 
             let trigger_id = trigger_item.id().clone();
             let fast_copy_id = fast_copy_item.id().clone();
+            let quick_ask_id = quick_ask_item.id().clone();
             let close_pins_id = close_pins_item.id().clone();
             let open_snips_id = open_snips_item.id().clone();
             let print_screen_id = print_screen_item.id().clone();
@@ -200,6 +218,7 @@ pub fn spawn_tray_and_hotkey_thread(
             let menu = Menu::new();
             let _ = menu.append(&trigger_item);
             let _ = menu.append(&fast_copy_item);
+            let _ = menu.append(&quick_ask_item);
             let _ = menu.append(&close_pins_item);
             let _ = menu.append(&open_snips_item);
             let _ = menu.append(&PredefinedMenuItem::separator());
@@ -285,14 +304,18 @@ pub fn spawn_tray_and_hotkey_thread(
             let active_hotkey_id = Arc::new(AtomicU32::new(0));
             let quick_copy_hotkey_id = Arc::new(AtomicU32::new(0));
             let quick_translate_hotkey_id = Arc::new(AtomicU32::new(0));
+            let quick_ask_hotkey_id = Arc::new(AtomicU32::new(0));
+            #[allow(clippy::too_many_arguments)]
             let register_and_report = |reg: &mut Option<HotkeyRegistration>,
                                        cfg: &AppConfig,
                                        tray_icon: &tray_icon::TrayIcon,
                                        trigger_menu_item: &MenuItem,
                                        fast_copy_menu_item: &MenuItem,
+                                       quick_ask_menu_item: &MenuItem,
                                        id_slot: &Arc<AtomicU32>,
                                        fast_copy_id_slot: &Arc<AtomicU32>,
                                        quick_id_slot: &Arc<AtomicU32>,
+                                       quick_ask_id_slot: &Arc<AtomicU32>,
                                        print_screen_active: bool| {
                 let mut warnings = Vec::new();
                 let prtsc_for_fast_copy = cfg
@@ -386,6 +409,29 @@ pub fn spawn_tray_and_hotkey_thread(
                             warnings.push(format!("Quick-translate hotkey failed: {err}"));
                         }
                     }
+
+                    match manager.register_quick_ask_from_str(cfg.quick_ask_hotkey.as_deref()) {
+                        Ok(Some(hk)) => {
+                            quick_ask_id_slot.store(hk.id(), Ordering::SeqCst);
+                            let label = cfg.quick_ask_hotkey.as_deref().unwrap_or("");
+                            quick_ask_menu_item.set_text(format!("Quick AI Ask ({label})"));
+                            log::info!(
+                                "Registered quick-ask hotkey: {:?} (id={})",
+                                cfg.quick_ask_hotkey,
+                                hk.id()
+                            );
+                        }
+                        Ok(None) => {
+                            quick_ask_id_slot.store(0, Ordering::SeqCst);
+                            quick_ask_menu_item.set_text("Quick AI Ask");
+                        }
+                        Err(err) => {
+                            quick_ask_id_slot.store(0, Ordering::SeqCst);
+                            quick_ask_menu_item.set_text("Quick AI Ask (hotkey conflict)");
+                            log::warn!("Quick-ask hotkey error: {err}");
+                            warnings.push(format!("Quick-ask hotkey failed: {err}"));
+                        }
+                    }
                 }
                 if warnings.is_empty() {
                     None
@@ -408,9 +454,11 @@ pub fn spawn_tray_and_hotkey_thread(
                 &tray,
                 &trigger_item,
                 &fast_copy_item,
+                &quick_ask_item,
                 &active_hotkey_id,
                 &quick_copy_hotkey_id,
                 &quick_translate_hotkey_id,
+                &quick_ask_hotkey_id,
                 print_screen_hook.is_some(),
             ) {
                 startup_warnings.push(warning);
@@ -419,13 +467,15 @@ pub fn spawn_tray_and_hotkey_thread(
                 send_toast(&ui_tx, &egui_slot, "Hotkey Conflict", startup_warnings.join("\n"), true);
             }
 
-            // Keep a low-level fallback for chords swallowed while an elevated Task Manager
-            // window owns focus. Native and fallback delivery share a short deduplication window.
+            // RegisterHotKey can be swallowed while an elevated Task Manager window owns
+            // focus. Keep a low-level fallback for the same chords and deduplicate whichever
+            // path wins the race.
             let fallback_ui_tx = ui_tx.clone();
             let fallback_egui_slot = Arc::clone(&egui_slot);
             let fallback_active_id = Arc::clone(&active_hotkey_id);
             let fallback_fast_copy_id = Arc::clone(&quick_copy_hotkey_id);
             let fallback_quick_id = Arc::clone(&quick_translate_hotkey_id);
+            let fallback_quick_ask_id = Arc::clone(&quick_ask_hotkey_id);
             let mut shortcut_hook = match ShortcutFallbackHook::install(
                 fallback_bindings(
                     &latest_config,
@@ -433,17 +483,21 @@ pub fn spawn_tray_and_hotkey_thread(
                     active_hotkey_id.load(Ordering::SeqCst),
                     quick_copy_hotkey_id.load(Ordering::SeqCst),
                     quick_translate_hotkey_id.load(Ordering::SeqCst),
+                    quick_ask_hotkey_id.load(Ordering::SeqCst),
                 ),
                 move |event_id| {
                     let primary = fallback_active_id.load(Ordering::SeqCst);
                     let fast_copy = fallback_fast_copy_id.load(Ordering::SeqCst);
                     let quick = fallback_quick_id.load(Ordering::SeqCst);
+                    let quick_ask = fallback_quick_ask_id.load(Ordering::SeqCst);
                     let event = if event_id == primary {
                         Some(UiEvent::TriggerSnip(SnipMode::Interactive))
                     } else if event_id == fast_copy {
                         Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
                     } else if event_id == quick {
                         Some(UiEvent::TriggerSnip(SnipMode::QuickTranslate))
+                    } else if event_id == quick_ask {
+                        Some(UiEvent::TriggerQuickAsk)
                     } else {
                         None
                     };
@@ -453,7 +507,10 @@ pub fn spawn_tray_and_hotkey_thread(
                     }
                 },
             ) {
-                Ok(hook) => Some(hook),
+                Ok(hook) => {
+                    log::info!("Installed low-level shortcut fallback hook");
+                    Some(hook)
+                }
                 Err(err) => {
                     log::warn!("Failed to install low-level shortcut fallback hook: {err}");
                     None
@@ -469,6 +526,8 @@ pub fn spawn_tray_and_hotkey_thread(
                     Some(UiEvent::TriggerSnip(SnipMode::Interactive))
                 } else if event.id == fast_copy_id {
                     Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
+                } else if event.id == quick_ask_id {
+                    Some(UiEvent::TriggerQuickAsk)
                 } else if event.id == close_pins_id {
                     Some(UiEvent::CloseAllPins)
                 } else if event.id == open_snips_id {
@@ -520,18 +579,27 @@ pub fn spawn_tray_and_hotkey_thread(
             let hk_id_slot = Arc::clone(&active_hotkey_id);
             let hk_fast_copy_id_slot = Arc::clone(&quick_copy_hotkey_id);
             let hk_quick_id_slot = Arc::clone(&quick_translate_hotkey_id);
+            let hk_quick_ask_id_slot = Arc::clone(&quick_ask_hotkey_id);
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 if event.state == HotKeyState::Pressed {
-                    mark_native_shortcut_delivery(event.id);
+                    if !mark_native_shortcut_delivery(event.id) {
+                        log::debug!(
+                            "Skipping duplicate native hotkey delivery (event_id={})",
+                            event.id
+                        );
+                        return;
+                    }
                     let primary = hk_id_slot.load(Ordering::SeqCst);
                     let fast_copy = hk_fast_copy_id_slot.load(Ordering::SeqCst);
                     let quick = hk_quick_id_slot.load(Ordering::SeqCst);
+                    let quick_ask = hk_quick_ask_id_slot.load(Ordering::SeqCst);
                     log::info!(
-                        "Global hotkey pressed (event_id={}, primary={}, fast_copy={}, quick={})",
+                        "Global hotkey pressed (event_id={}, primary={}, fast_copy={}, quick={}, quick_ask={})",
                         event.id,
                         primary,
                         fast_copy,
-                        quick
+                        quick,
+                        quick_ask
                     );
                     if primary != 0 && event.id == primary {
                         let _ = hk_ui_tx.send(UiEvent::TriggerSnip(SnipMode::Interactive));
@@ -541,6 +609,9 @@ pub fn spawn_tray_and_hotkey_thread(
                         wake_ui(&hk_egui_slot);
                     } else if quick != 0 && event.id == quick {
                         let _ = hk_ui_tx.send(UiEvent::TriggerSnip(SnipMode::QuickTranslate));
+                        wake_ui(&hk_egui_slot);
+                    } else if quick_ask != 0 && event.id == quick_ask {
+                        let _ = hk_ui_tx.send(UiEvent::TriggerQuickAsk);
                         wake_ui(&hk_egui_slot);
                     }
                 }
@@ -572,9 +643,11 @@ pub fn spawn_tray_and_hotkey_thread(
                                             &tray,
                                             &trigger_item,
                                             &fast_copy_item,
+                                            &quick_ask_item,
                                             &active_hotkey_id,
                                             &quick_copy_hotkey_id,
                                             &quick_translate_hotkey_id,
+                                            &quick_ask_hotkey_id,
                                             print_screen_hook.is_some(),
                                         );
                                     } else {
@@ -585,6 +658,16 @@ pub fn spawn_tray_and_hotkey_thread(
                                             active_hotkey_id.load(Ordering::SeqCst) != 0,
                                             print_screen_hook.is_some(),
                                         );
+                                    }
+                                    if let Some(hook) = shortcut_hook.as_mut() {
+                                        hook.update(fallback_bindings(
+                                            &updated,
+                                            print_screen_hook.is_some(),
+                                            active_hotkey_id.load(Ordering::SeqCst),
+                                            quick_copy_hotkey_id.load(Ordering::SeqCst),
+                                            quick_translate_hotkey_id.load(Ordering::SeqCst),
+                                            quick_ask_hotkey_id.load(Ordering::SeqCst),
+                                        ));
                                     }
                                     let _ = ui_tx.send(UiEvent::ConfigUpdated {
                                         config: updated,
@@ -694,9 +777,11 @@ pub fn spawn_tray_and_hotkey_thread(
                                         &tray,
                                         &trigger_item,
                                         &fast_copy_item,
+                                        &quick_ask_item,
                                         &active_hotkey_id,
                                         &quick_copy_hotkey_id,
                                         &quick_translate_hotkey_id,
+                                        &quick_ask_hotkey_id,
                                         print_screen_hook.is_some(),
                                     ) {
                                         warns.push(hk_warn);
@@ -708,6 +793,7 @@ pub fn spawn_tray_and_hotkey_thread(
                                             active_hotkey_id.load(Ordering::SeqCst),
                                             quick_copy_hotkey_id.load(Ordering::SeqCst),
                                             quick_translate_hotkey_id.load(Ordering::SeqCst),
+                                            quick_ask_hotkey_id.load(Ordering::SeqCst),
                                         ));
                                     }
                                     match autostart::sync(new_cfg.auto_start) {

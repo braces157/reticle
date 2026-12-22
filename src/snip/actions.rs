@@ -18,6 +18,7 @@ pub enum ActionOutcome {
         is_warning: bool,
     },
     PinImage(CroppedImage),
+    OpenQuickAsk(CroppedImage),
     ProcessCrop {
         crop: CroppedImage,
         action: SnipAction,
@@ -28,7 +29,6 @@ pub fn execute_snip_command(
     cropped: CroppedImage,
     command: SnipCommand,
     config: &AppConfig,
-    tokio_handle: &tokio::runtime::Handle,
     ocr_request_id: u64,
     ui_tx: &Sender<UiEvent>,
     egui_slot: &EguiContextSlot,
@@ -52,7 +52,7 @@ pub fn execute_snip_command(
             let save_dir = config.save_dir.clone();
             let tx = ui_tx.clone();
             let slot = Arc::clone(egui_slot);
-            tokio_handle.spawn_blocking(move || {
+            std::thread::spawn(move || {
                 let (title, message, is_warning) =
                     match encode_rgba_to_png(cropped.width, cropped.height, &cropped.rgba)
                         .map_err(|e| e.to_string())
@@ -86,13 +86,9 @@ pub fn execute_snip_command(
             let tx = ui_tx.clone();
             let slot = Arc::clone(egui_slot);
             let screen_rect = cropped.screen_rect;
-            tokio_handle.spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    ocr::extract_text_from_rgba(cropped.width, cropped.height, &cropped.rgba)
-                })
-                .await
-                .map_err(|e| format!("OCR task failed: {e}"))
-                .and_then(|inner| inner.map_err(|e| e.to_string()));
+            std::thread::spawn(move || {
+                let res = ocr::extract_text_from_rgba(cropped.width, cropped.height, &cropped.rgba)
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(UiEvent::OcrCopyFinished {
                     request_id: ocr_request_id,
                     screen_rect,
@@ -102,6 +98,7 @@ pub fn execute_snip_command(
             });
             ActionOutcome::None
         }
+        SnipCommand::QuickAsk => ActionOutcome::OpenQuickAsk(cropped),
         SnipCommand::Translate | SnipCommand::ExplainCode => ActionOutcome::ProcessCrop {
             crop: cropped,
             action: if command == SnipCommand::ExplainCode {

@@ -13,16 +13,17 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles/main.css" />
 </head>
 <body class="selection:bg-accent selection:text-white">
 
   <!-- HEADER -->
   <header id="site-header" class="site-header fixed top-0 inset-x-0 z-40">
     <div class="max-w-[1200px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-6">
-      <a href="#top" class="flex items-center gap-2.5 shrink-0" aria-label="Reticle home">
-        <svg width="22" height="22" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+      <a href="#top" class="logo-mark flex items-center gap-2.5 shrink-0" aria-label="Reticle home">
+        <svg width="22" height="22" viewBox="0 0 256 256" fill="none" aria-hidden="true" class="overflow-visible">
           <path fill="currentColor" d="M115 42 H36 A20 20 0 0 0 16 62 V220 A20 20 0 0 0 36 240 H194 A20 20 0 0 0 214 220 V141 H167 A52 52 0 1 1 115 89 V42 Z" />
-          <path fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z" />
+          <path class="logo-corner" fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z" />
         </svg>
         <span class="text-[19px] font-semibold tracking-[-0.03em]">Reticle</span>
       </a>
@@ -52,17 +53,33 @@
         <a href="#pricing" class="py-2.5">Pricing</a>
       </nav>
     </div>
+    <div id="scroll-progress" class="scroll-progress" aria-hidden="true"></div>
   </header>
 
   <main>
     <!-- HERO: monumental headline + live product stage -->
     <section id="top" class="relative isolate pt-32 sm:pt-40 pb-20 sm:pb-28">
-      <div class="hero-bg" aria-hidden="true"><div id="hero-bg-img" class="hero-bg-img"></div></div>
+      <div class="hero-bg" aria-hidden="true">
+        <div id="hero-bg-stage" class="hero-bg-stage">
+          <div id="hero-bg-base" class="hero-bg-img"></div>
+          <video
+            id="hero-freeze-video"
+            class="hero-freeze-video"
+            src="/hero-freeze.mp4"
+            poster="/hero-bg.webp"
+            muted
+            playsinline
+            preload="auto"
+          ></video>
+        </div>
+        <div id="hero-freeze-dim" class="hero-freeze-dim"></div>
+        <div id="hero-shutter-flash" class="hero-shutter-flash"></div>
+      </div>
       <div class="relative max-w-[1200px] mx-auto px-5 sm:px-8">
         <div class="text-center">
           <h1 class="display">
-            <span class="block">Select the</span>
-            <span id="hero-ocr-word" class="ocr-hero-marquee mt-[0.12em]" title="Hover to scan, click to copy">
+            <span class="block hero-enter" style="--d: 0ms">Select the</span>
+            <span id="hero-ocr-word" class="ocr-hero-marquee hero-enter mt-[0.12em]" style="--d: 90ms" title="Hover to scan, click to copy">
               <span class="marquee-handle tl"></span>
               <span class="marquee-handle tr"></span>
               <span class="marquee-handle bl"></span>
@@ -73,25 +90,37 @@
             </span>
           </h1>
 
-          <p class="prose-body mx-auto mt-10 sm:mt-12 text-lg">
+          <p class="prose-body hero-lead hero-enter mx-auto mt-10 sm:mt-12 text-lg" style="--d: 170ms">
             One hotkey freezes your screen. Mark it up, pin it on top, or copy the text out of anything. A native Windows app that weighs 11.4&nbsp;MB.
           </p>
 
-          <div class="mt-8 flex flex-col items-center gap-4">
-            <button type="button" class="open-dl-btn btn-primary inline-flex items-center gap-2.5 px-6 py-3.5 rounded-xl text-base font-medium">
-              <i data-lucide="download" class="w-[18px] h-[18px]"></i>
-              <span>Download for Windows</span>
-            </button>
-            <p class="text-sm text-muted flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1">
-              Free and open source for Windows 10 &amp; 11. Press
-              <button type="button" class="open-snip-btn keycap hover:border-accent" aria-label="Try a live snip on this page">S</button>
-              to snip this page.
+          <div class="hero-enter mt-8 flex flex-col items-center gap-4" style="--d: 240ms">
+            <div class="flex flex-wrap items-center justify-center gap-3">
+              <button type="button" class="open-dl-btn btn-primary inline-flex items-center gap-2.5 px-6 py-3.5 rounded-xl text-base font-medium">
+                <i data-lucide="download" class="w-[18px] h-[18px]"></i>
+                <span>Download for Windows</span>
+              </button>
+              <button type="button" class="open-snip-btn btn-outline bg-surface/85 backdrop-blur-sm inline-flex items-center gap-2.5 px-5 py-3.5 rounded-xl text-base font-medium">
+                <i data-lucide="crop" class="w-[18px] h-[18px] text-accent"></i>
+                <span>Try a live snip</span>
+                <kbd class="keycap">S</kbd>
+              </button>
+            </div>
+            <p id="hero-freeze-status" class="hero-freeze-prompt text-sm text-muted flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+              <span class="inline-flex items-center gap-1.5">
+                <span id="hero-freeze-dot" class="led-dot"></span>
+                <span id="hero-freeze-label">Press <kbd class="keycap mx-0.5">S</kbd> — try it yourself.</span>
+              </span>
+              <span class="text-dim" aria-hidden="true">·</span>
+              <button id="hero-replay-freeze" type="button" class="text-ink/80 hover:text-accent underline underline-offset-4 decoration-line-strong hover:decoration-accent transition-colors cursor-pointer">
+                Replay freeze
+              </button>
             </p>
           </div>
         </div>
 
         <!-- Live sandbox window -->
-        <div id="demo" class="mt-16 sm:mt-20 screen window">
+        <div id="demo" class="hero-window-enter mt-16 sm:mt-20 screen window">
           <div class="px-3 sm:px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-3">
             <div class="seg-track flex flex-nowrap overflow-x-auto max-w-full items-center gap-0.5 p-0.5 rounded-lg" role="tablist" aria-label="Demo mode">
               <button type="button" data-mode="annotate" class="sb-mode-btn seg-active shrink-0 px-3 py-1.5 rounded-md text-[13px] font-medium">Snip &amp; mark up</button>
@@ -239,7 +268,7 @@
               <pre id="split-right-code" class="code-scroll font-mono text-[13px] sm:text-sm leading-relaxed text-ink overflow-x-auto w-full whitespace-pre"></pre>
             </div>
             <div class="text-[13px] text-muted"><span id="split-right-meta">Pastes cleanly into docs, GitHub, and Notion</span></div>
-            <span class="hidden lg:flex absolute left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-accent text-white items-center justify-center shadow-lg" aria-hidden="true">
+            <span class="split-arrow-badge hidden lg:flex absolute left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-accent text-white items-center justify-center shadow-lg" aria-hidden="true">
               <i data-lucide="arrow-right" class="w-4 h-4"></i>
             </span>
           </div>
@@ -280,7 +309,7 @@
               <div><span class="text-muted">const</span> totalDue = subtotal + mountFee;</div>
               <div><span class="text-muted">export default</span> totalDue;</div>
             </div>
-            <div id="pin-demo-card" class="absolute left-6 top-[30%] sm:left-[38%] w-56 sm:w-60 rounded-lg bg-[#F4F4F1] text-[#111113] shadow-2xl p-4 cursor-grab active:cursor-grabbing origin-top-left ring-1 ring-[#FF4D2E]">
+            <div id="pin-demo-card" class="pin-float absolute left-6 top-[30%] sm:left-[38%] w-56 sm:w-60 rounded-lg bg-[#F4F4F1] text-[#111113] shadow-2xl p-4 cursor-grab active:cursor-grabbing origin-top-left ring-1 ring-[#FF4D2E]">
               <div class="flex items-center justify-between text-[13px] mb-2">
                 <span class="inline-flex items-center gap-1.5 font-medium"><span class="led-dot"></span>Pinned</span>
                 <span class="text-black/50">Drag me</span>
@@ -337,33 +366,33 @@
           </p>
         </div>
 
-        <div class="fade-in grid sm:grid-cols-2 lg:grid-cols-3 border-t border-line">
-          <div class="py-8 sm:pr-8 border-b border-line lg:border-r">
+        <div class="stagger-grid grid sm:grid-cols-2 lg:grid-cols-3 border-t border-line">
+          <div class="key-card py-8 sm:pr-8 border-b border-line lg:border-r">
             <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">1</kbd><kbd class="keycap keycap-lg">to</kbd><kbd class="keycap keycap-lg">6</kbd></div>
             <h3 class="font-semibold text-lg tracking-[-0.01em]">Mark it up</h3>
             <p class="text-[15px] text-muted mt-2 leading-relaxed">Boxes, arrows, pen, highlighter, blur, and text, with full undo and redo.</p>
           </div>
-          <div class="py-8 sm:pl-8 lg:px-8 border-b border-line lg:border-r">
+          <div class="key-card py-8 sm:pl-8 lg:px-8 border-b border-line lg:border-r">
             <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">5</kbd></div>
             <h3 class="font-semibold text-lg tracking-[-0.01em]">Hide private details</h3>
             <p class="text-[15px] text-muted mt-2 leading-relaxed">Mosaic blur is baked into the pixels, so passwords and account numbers can't be recovered.</p>
           </div>
-          <div class="py-8 sm:pr-8 lg:pl-8 lg:pr-0 border-b border-line">
+          <div class="key-card py-8 sm:pr-8 lg:pl-8 lg:pr-0 border-b border-line">
             <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">P</kbd></div>
             <h3 class="font-semibold text-lg tracking-[-0.01em]">Pin on top</h3>
             <p class="text-[15px] text-muted mt-2 leading-relaxed">Float the crop above every window. Scroll to zoom, Shift and scroll to fade.</p>
           </div>
-          <div class="py-8 sm:pl-8 lg:pl-0 lg:pr-8 border-b border-line lg:border-r">
+          <div class="key-card py-8 sm:pl-8 lg:pl-0 lg:pr-8 border-b border-line lg:border-r">
             <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">O</kbd></div>
             <h3 class="font-semibold text-lg tracking-[-0.01em]">Copy the text</h3>
             <p class="text-[15px] text-muted mt-2 leading-relaxed">Offline recognition for videos, images, dark apps, and locked PDFs.</p>
           </div>
-          <div class="py-8 sm:pr-8 lg:px-8 border-b border-line lg:border-r">
+          <div class="key-card py-8 sm:pr-8 lg:px-8 border-b border-line lg:border-r">
             <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">T</kbd></div>
             <h3 class="font-semibold text-lg tracking-[-0.01em]">Translate</h3>
             <p class="text-[15px] text-muted mt-2 leading-relaxed">Turn foreign dialogs and documents into your language for free.</p>
           </div>
-          <div class="py-8 sm:pl-8 border-b border-line">
+          <div class="key-card py-8 sm:pl-8 border-b border-line">
             <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">E</kbd></div>
             <h3 class="font-semibold text-lg tracking-[-0.01em]">Explain with AI</h3>
             <p class="text-[15px] text-muted mt-2 leading-relaxed">Add your own Gemini, OpenAI, or OpenRouter key to explain code and error messages.</p>
@@ -376,7 +405,7 @@
     <section id="size" class="screen py-24 sm:py-32">
       <div class="max-w-[1200px] mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-16 items-end">
         <div class="fade-in lg:col-span-6">
-          <div class="text-[clamp(4rem,7.6vw,7.25rem)] font-semibold tracking-[-0.06em] leading-[0.9] tabular whitespace-nowrap">11.4<span class="text-accent"> MB</span></div>
+          <div class="text-[clamp(4rem,7.6vw,7.25rem)] font-semibold tracking-[-0.06em] leading-[0.9] tabular whitespace-nowrap"><span data-count-to="11.4">11.4</span><span class="text-accent"> MB</span></div>
           <h2 class="h2 mt-8">Starts instantly. Stays out of the way.</h2>
           <p class="prose-body mt-5">
             Reticle is a single Rust executable. No Chromium, no .NET runtime, no installer, and no background updater eating memory.
@@ -466,7 +495,7 @@
       <div class="max-w-[1200px] mx-auto px-5 sm:px-8">
         <div class="fade-in screen rounded-3xl px-6 py-20 sm:py-28 text-center relative overflow-hidden">
           <h2 class="h2 max-w-3xl mx-auto">Your next screenshot is one hotkey away.</h2>
-          <div class="mt-8 flex items-center justify-center gap-1.5 text-2xl" aria-label="Control Shift O">
+          <div class="cta-hotkey mt-8 flex items-center justify-center gap-1.5 text-2xl" aria-label="Control Shift O">
             <kbd class="keycap keycap-lg">Ctrl</kbd><kbd class="keycap keycap-lg">Shift</kbd><kbd class="keycap keycap-lg">O</kbd>
           </div>
           <button type="button" class="open-dl-btn btn-primary mt-10 inline-flex items-center gap-2.5 px-6 py-3.5 rounded-xl text-base font-medium">
@@ -509,8 +538,12 @@
     <div id="live-snip-box" class="hidden fixed border border-white shadow-[0_0_0_9999px_rgba(10,11,13,0.55)] pointer-events-none">
       <span id="live-snip-dims" class="absolute -top-7 left-0 font-mono text-[12px] px-1.5 py-0.5 rounded bg-[#0A0B0D] text-white">0 × 0 px</span>
     </div>
-    <div id="live-snip-hud" class="screen hidden fixed z-50 p-1 rounded-lg shadow-xl border border-line-strong">
-      <button id="live-snip-copy" type="button" class="btn-primary px-3 py-1.5 rounded-md text-[13px] font-medium">Copy region</button>
+    <div id="live-snip-hud" class="screen hidden fixed z-50 p-1 rounded-lg shadow-xl border border-line-strong flex items-center gap-1">
+      <button id="live-snip-pin" type="button" class="btn-primary px-3 py-1.5 rounded-md text-[13px] font-medium inline-flex items-center gap-1.5">
+        <i data-lucide="pin" class="w-3.5 h-3.5"></i>
+        <span>Pin on top</span>
+      </button>
+      <button id="live-snip-copy" type="button" class="btn-outline px-3 py-1.5 rounded-md text-[13px] font-medium">Copy region</button>
     </div>
   </div>
 

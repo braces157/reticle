@@ -658,6 +658,7 @@ pub fn extract_text_from_png(png_bytes: &[u8]) -> Result<String, OcrError> {
 fn extract_text_from_rgba_image<C: Deref<Target = [u8]>>(
     decoded: &ImageBuffer<Rgba<u8>, C>,
 ) -> Result<String, OcrError> {
+    let started = std::time::Instant::now();
     let _com = ComGuard::init_mta();
 
     if decoded.width() == 0 || decoded.height() == 0 {
@@ -680,29 +681,56 @@ fn extract_text_from_rgba_image<C: Deref<Target = [u8]>>(
     };
 
     let (mut best_text, mut best_score) = if is_dark_bg {
-        // Each concurrent thread uses its own OcrEngine instances because WinRT
-        // OcrEngine::RecognizeAsync is not re-entrant across simultaneous calls.
-        std::thread::scope(|s| {
-            let h1 = s.spawn(|| {
-                run_single_ocr_pass(&engines, raw_rgba, rw, rh, ContrastMode::InvertPercentileStretch)
-            });
-            let h2 = s.spawn(|| {
-                let _com = ComGuard::init_mta();
-                let pass2_engines = build_candidate_engines()?;
-                run_single_ocr_pass(&pass2_engines, raw_rgba, rw, rh, ContrastMode::None)
-            });
-            let r1 = h1
-                .join()
-                .map_err(|_| OcrError::WinRt("OCR pass 1 thread panicked".to_string()))?;
-            let r2 = h2
-                .join()
-                .map_err(|_| OcrError::WinRt("OCR pass 2 thread panicked".to_string()))?;
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            // Avoid 2-thread WinRT contention and double peak RAM on 1-2 core CPUs while
+            // running the exact same two passes for identical recall.
+            let r1 = run_single_ocr_pass(
+                &engines,
+                raw_rgba,
+                rw,
+                rh,
+                ContrastMode::InvertPercentileStretch,
+            );
+            let r2 = run_single_ocr_pass(&engines, raw_rgba, rw, rh, ContrastMode::None);
             match (r1, r2) {
-                (Ok((t1, s1)), Ok((t2, s2))) => Ok(if s2 > s1 { (t2, s2) } else { (t1, s1) }),
-                (Ok(ok), Err(_)) | (Err(_), Ok(ok)) => Ok(ok),
-                (Err(err), Err(_)) => Err(err),
+                (Ok((t1, s1)), Ok((t2, s2))) => if s2 > s1 { (t2, s2) } else { (t1, s1) },
+                (Ok(ok), Err(_)) | (Err(_), Ok(ok)) => ok,
+                (Err(err), Err(_)) => return Err(err),
             }
-        })?
+        } else {
+            // Each concurrent thread uses its own OcrEngine instances because WinRT
+            // OcrEngine::RecognizeAsync is not re-entrant across simultaneous calls.
+            std::thread::scope(|s| {
+                let h1 = s.spawn(|| {
+                    run_single_ocr_pass(
+                        &engines,
+                        raw_rgba,
+                        rw,
+                        rh,
+                        ContrastMode::InvertPercentileStretch,
+                    )
+                });
+                let h2 = s.spawn(|| {
+                    let _com = ComGuard::init_mta();
+                    let pass2_engines = build_candidate_engines()?;
+                    run_single_ocr_pass(&pass2_engines, raw_rgba, rw, rh, ContrastMode::None)
+                });
+                let r1 = h1
+                    .join()
+                    .map_err(|_| OcrError::WinRt("OCR pass 1 thread panicked".to_string()))?;
+                let r2 = h2
+                    .join()
+                    .map_err(|_| OcrError::WinRt("OCR pass 2 thread panicked".to_string()))?;
+                match (r1, r2) {
+                    (Ok((t1, s1)), Ok((t2, s2))) => Ok(if s2 > s1 { (t2, s2) } else { (t1, s1) }),
+                    (Ok(ok), Err(_)) | (Err(_), Ok(ok)) => Ok(ok),
+                    (Err(err), Err(_)) => Err(err),
+                }
+            })?
+        }
     } else {
         run_single_ocr_pass(&engines, raw_rgba, rw, rh, ContrastMode::None)?
     };
@@ -723,8 +751,10 @@ fn extract_text_from_rgba_image<C: Deref<Target = [u8]>>(
     }
 
     log::info!(
-        "OCR finished (dark_bg={is_dark_bg}, score={best_score}, chars={})",
-        best_text.chars().count()
+        "OCR finished (dark_bg={is_dark_bg}, engines={}, score={best_score}, chars={}, elapsed={}ms)",
+        engines.len(),
+        best_text.chars().count(),
+        started.elapsed().as_millis(),
     );
     Ok(best_text)
 }

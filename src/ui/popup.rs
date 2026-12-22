@@ -4,9 +4,10 @@ use crate::config::{self, AppConfig, ProviderMode};
 use crate::ocr_format::{self, SmartFormatKind};
 use crate::pin::PinManager;
 use crate::prefetch::{ActionAttach, OcrAttach, PrefetchManager};
-use crate::providers::byok_ai::strip_outer_code_fence;
+use crate::providers::byok_ai::{default_ask_system_prompt, strip_outer_code_fence, ByokAiProvider};
 use crate::providers::{
-    build_http_client, try_build_http_client, SnipAction, SnipError, SnipOutput,
+    build_http_client, try_build_http_client, AskAttachment, AskRequest, AskRole, AskTurn,
+    SnipAction, SnipError, SnipOutput,
 };
 use crate::snip::save;
 use crate::snip::{
@@ -27,7 +28,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const POPUP_WIDTH: f32 = 400.0;
+pub(crate) const QUICK_ASK_POPUP_WIDTH: f32 = 460.0;
 pub(crate) const POPUP_HEIGHT_MAX_RESULT: f32 = 520.0;
+pub(crate) const QUICK_ASK_HEIGHT_MAX: f32 = 560.0;
 pub(crate) const TOAST_WIDTH: f32 = 360.0;
 pub(crate) const TOAST_HEIGHT: f32 = 64.0;
 const POPUP_HEIGHT_LOADING: f32 = 96.0;
@@ -52,6 +55,61 @@ pub(crate) enum ToastKind {
     },
 }
 
+pub(crate) struct QuickAskPreview {
+    pub texture: egui::TextureHandle,
+    pub dims: (u32, u32),
+}
+
+pub(crate) struct QuickAskState {
+    pub(crate) turns: Vec<AskTurn>,
+    pub(crate) draft: String,
+    pub(crate) pending_attachment: Option<AskAttachment>,
+    pub(crate) pending_preview: Option<QuickAskPreview>,
+    pub(crate) streaming_text: Option<String>,
+    pub(crate) provider_label: Option<String>,
+    pub(crate) is_streaming: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) needs_input_focus: bool,
+    pub(crate) summoned_at: Option<Instant>,
+    pub(crate) focus_logged: bool,
+    pub(crate) needs_scroll_to_bottom: bool,
+}
+
+impl QuickAskState {
+    pub(crate) fn new(
+        initial_attachment: Option<AskAttachment>,
+        summoned_at: Option<Instant>,
+    ) -> Self {
+        Self {
+            turns: Vec::new(),
+            draft: String::new(),
+            pending_attachment: initial_attachment,
+            pending_preview: None,
+            streaming_text: None,
+            provider_label: None,
+            is_streaming: false,
+            error: None,
+            needs_input_focus: true,
+            summoned_at,
+            focus_logged: false,
+            needs_scroll_to_bottom: false,
+        }
+    }
+
+    pub(crate) fn latest_assistant_text(&self) -> Option<&str> {
+        if let Some(ref stream) = self.streaming_text
+            && !stream.trim().is_empty()
+        {
+            return Some(stream.as_str());
+        }
+        self.turns
+            .iter()
+            .rev()
+            .find(|t| t.role == AskRole::Assistant && !t.text.trim().is_empty())
+            .map(|t| t.text.as_str())
+    }
+}
+
 pub(crate) enum PopupContent {
     Hidden,
     Loading {
@@ -70,6 +128,7 @@ pub(crate) enum PopupContent {
         user_edited: bool,
         is_formatted_view: bool,
     },
+    QuickAsk(QuickAskState),
     Error {
         title: String,
         message: String,
@@ -89,8 +148,7 @@ pub struct SnipPopupApp {
     ui_tx: Sender<UiEvent>,
     ui_rx: Receiver<UiEvent>,
     egui_slot: EguiContextSlot,
-    tokio_handle: tokio::runtime::Handle,
-    http: reqwest::Client,
+    http: crate::http::HttpClient,
     ssh_tunnel: SshTunnelManager,
     tray_controller: TrayController,
 
@@ -100,6 +158,7 @@ pub struct SnipPopupApp {
     overlay_vp_registered: bool,
     pending_capture: Option<(SnipMode, Instant)>,
     visible: bool,
+    needs_initial_hide: bool,
     dwm_styled: bool,
     popup_cloaked: bool,
     popup_cloak_frames: u8,
@@ -113,6 +172,9 @@ pub struct SnipPopupApp {
 
     pub(crate) request_id: u64,
     ocr_copy_request_id: u64,
+    active_ask_abort: Option<crate::http::CancelToken>,
+    prev_foreground_hwnd: Option<isize>,
+    pending_quick_ask_focus: bool,
     pub(crate) active_action: SnipAction,
     pub(crate) last_crop: Option<(CroppedImage, u64)>,
     pub(crate) content: PopupContent,
@@ -128,7 +190,6 @@ impl SnipPopupApp {
         ui_tx: Sender<UiEvent>,
         ui_rx: Receiver<UiEvent>,
         egui_slot: EguiContextSlot,
-        tokio_handle: tokio::runtime::Handle,
         tray_controller: TrayController,
     ) -> Self {
         Self::with_context(
@@ -138,7 +199,6 @@ impl SnipPopupApp {
             ui_tx,
             ui_rx,
             egui_slot,
-            tokio_handle,
             tray_controller,
         )
     }
@@ -152,7 +212,6 @@ impl SnipPopupApp {
         ui_tx: Sender<UiEvent>,
         ui_rx: Receiver<UiEvent>,
         egui_slot: EguiContextSlot,
-        tokio_handle: tokio::runtime::Handle,
         tray_controller: TrayController,
     ) -> Self {
         Self::with_context(
@@ -162,7 +221,6 @@ impl SnipPopupApp {
             ui_tx,
             ui_rx,
             egui_slot,
-            tokio_handle,
             tray_controller,
         )
     }
@@ -175,12 +233,12 @@ impl SnipPopupApp {
         ui_tx: Sender<UiEvent>,
         ui_rx: Receiver<UiEvent>,
         egui_slot: EguiContextSlot,
-        tokio_handle: tokio::runtime::Handle,
         tray_controller: TrayController,
     ) -> Self {
         theme::apply_theme(ctx);
         let _ = egui_slot.set(ctx.clone());
         window::set_popup_cloaked(true);
+        let _ = window::apply_popup_dwm_styling();
 
         let mut ssh_tunnel = SshTunnelManager::new();
         if let Err(err) = ssh_tunnel.sync(config.ssh_tunnel.as_ref()) {
@@ -202,7 +260,6 @@ impl SnipPopupApp {
             ui_tx,
             ui_rx,
             egui_slot,
-            tokio_handle,
             http,
             ssh_tunnel,
             tray_controller,
@@ -212,6 +269,7 @@ impl SnipPopupApp {
             overlay_vp_registered: false,
             pending_capture: None,
             visible: false,
+            needs_initial_hide: true,
             dwm_styled: false,
             popup_cloaked: false,
             popup_cloak_frames: 0,
@@ -224,6 +282,9 @@ impl SnipPopupApp {
             ocr_copied_at: None,
             request_id: 0,
             ocr_copy_request_id: 0,
+            active_ask_abort: None,
+            prev_foreground_hwnd: None,
+            pending_quick_ask_focus: false,
             active_action: SnipAction::Translate,
             last_crop: None,
             content: PopupContent::Hidden,
@@ -237,21 +298,60 @@ impl SnipPopupApp {
         }
     }
 
+    pub(crate) fn abort_active_ask(&mut self) {
+        if let Some(handle) = self.active_ask_abort.take() {
+            handle.abort();
+        }
+        self.request_id = self.request_id.wrapping_add(1);
+        if let PopupContent::QuickAsk(state) = &mut self.content {
+            state.is_streaming = false;
+            if let Some(partial) = state.streaming_text.take()
+                && !partial.trim().is_empty()
+            {
+                state.turns.push(AskTurn {
+                    role: AskRole::Assistant,
+                    text: partial.trim().to_string(),
+                    attachment: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_quick_ask_escape(&mut self, ctx: &egui::Context) {
+        let is_streaming = matches!(
+            &self.content,
+            PopupContent::QuickAsk(state) if state.is_streaming
+        );
+        if is_streaming {
+            self.abort_active_ask();
+            if let PopupContent::QuickAsk(state) = &mut self.content {
+                state.needs_input_focus = true;
+            }
+            ctx.request_repaint();
+        } else {
+            self.hide_popup(ctx);
+        }
+    }
+
     pub(crate) fn hide_popup(&mut self, ctx: &egui::Context) {
+        self.abort_active_ask();
         self.visible = false;
         self.was_focused = false;
         self.popup_cloaked = false;
         self.popup_cloak_frames = 0;
+        self.pending_quick_ask_focus = false;
         self.content = PopupContent::Hidden;
         self.prefetch.cancel_all();
         window::set_popup_cloaked(true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        window::restore_foreground_window(self.prev_foreground_hwnd.take());
     }
 
     fn show_popup_at(&mut self, ctx: &egui::Context, pos_logical: Pos2, size_logical: Vec2) {
         let was_visible = self.visible;
         let is_toast = matches!(self.content, PopupContent::Toast { .. });
         self.visible = true;
+        self.needs_initial_hide = false;
         self.was_focused = false;
         self.opened_at = Instant::now();
         self.current_height = size_logical.y;
@@ -273,11 +373,28 @@ impl SnipPopupApp {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
+    pub(crate) fn active_popup_width(&self) -> f32 {
+        if matches!(self.content, PopupContent::QuickAsk(_)) {
+            QUICK_ASK_POPUP_WIDTH
+        } else {
+            POPUP_WIDTH
+        }
+    }
+
+    pub(crate) fn active_popup_max_height(&self) -> f32 {
+        if matches!(self.content, PopupContent::QuickAsk(_)) {
+            QUICK_ASK_HEIGHT_MAX
+        } else {
+            POPUP_HEIGHT_MAX_RESULT
+        }
+    }
+
     pub(crate) fn sync_measured_height(&mut self, ctx: &egui::Context, measured_total_h: f32) {
-        let target = measured_total_h.clamp(84.0, POPUP_HEIGHT_MAX_RESULT);
+        let width = self.active_popup_width();
+        let target = measured_total_h.clamp(84.0, self.active_popup_max_height());
         if (target - self.current_height).abs() > 3.0 {
             self.current_height = target;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(POPUP_WIDTH, target)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, target)));
             ctx.request_repaint();
         }
     }
@@ -289,12 +406,13 @@ impl SnipPopupApp {
         height: f32,
         reposition: bool,
     ) {
+        let width = self.active_popup_width();
         if reposition || !self.visible {
-            let pos = window::compute_popup_pos(ctx, anchor, height);
-            self.show_popup_at(ctx, pos, Vec2::new(POPUP_WIDTH, height));
+            let pos = window::compute_popup_pos_with_width(ctx, anchor, width, height);
+            self.show_popup_at(ctx, pos, Vec2::new(width, height));
         } else {
             self.current_height = height;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(POPUP_WIDTH, height)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
             ctx.request_repaint();
         }
     }
@@ -349,7 +467,17 @@ impl SnipPopupApp {
         if mtime != self.config_mtime {
             self.config_mtime = mtime;
             if let Ok(latest) = config::load_or_create_at(&self.config_path) {
+                let proxy_changed = latest.effective_proxy() != self.config.effective_proxy();
+                if latest.ssh_tunnel != self.config.ssh_tunnel
+                    && let Err(err) = self.ssh_tunnel.sync(latest.ssh_tunnel.as_ref())
+                {
+                    log::warn!("SSH tunnel sync failed on auto-reload: {err}");
+                }
+                if proxy_changed {
+                    self.http = build_http_client(latest.effective_proxy().as_deref());
+                }
                 self.config = latest;
+                self.prefetch.cancel_all();
             }
         }
     }
@@ -385,6 +513,7 @@ impl SnipPopupApp {
         is_warning: bool,
         anchor: Option<ScreenRect>,
     ) {
+        self.abort_active_ask();
         let total = Duration::from_secs(if is_warning { 6 } else { 3 });
         let title = title.into();
         let message = message.into();
@@ -413,6 +542,7 @@ impl SnipPopupApp {
         hotkey: String,
         override_print_screen: bool,
     ) {
+        self.abort_active_ask();
         let total = Duration::from_secs(4);
         self.content = PopupContent::Toast {
             kind: ToastKind::Ready {
@@ -428,6 +558,7 @@ impl SnipPopupApp {
     }
 
     fn show_copied_image_toast(&mut self, ctx: &egui::Context, cropped: CroppedImage) {
+        self.abort_active_ask();
         let anchor = Some(cropped.screen_rect);
         let thumb = build_toast_thumbnail(ctx, &cropped);
         let total = TOAST_AUTO_DISMISS;
@@ -470,7 +601,7 @@ impl SnipPopupApp {
             let save_dir = self.config.save_dir.clone();
             let tx = self.ui_tx.clone();
             let slot = Arc::clone(&self.egui_slot);
-            self.tokio_handle.spawn_blocking(move || {
+            std::thread::spawn(move || {
                 let (title, message, is_warning) =
                     match crate::capture::encode_rgba_to_png(img.width, img.height, &img.rgba)
                         .map_err(|e| e.to_string())
@@ -526,6 +657,60 @@ impl SnipPopupApp {
     ) {
         let anchor = Some(screen_rect);
         let use_ai_ocr = self.config.mode == ProviderMode::Byok && self.config.has_byok_key();
+
+        // If AI OCR was already launched immediately on click, merge late local Windows OCR
+        // only as an instant preview while AI hasn't emitted its first token yet.
+        if use_ai_ocr && matches!(self.content, PopupContent::Ocr { .. }) {
+            let mut preview_copy: Option<String> = None;
+            let mut preview_height: Option<f32> = None;
+            if let PopupContent::Ocr {
+                text,
+                raw_text,
+                format_kind,
+                format_badge,
+                ai_enhancing,
+                user_edited,
+                is_formatted_view,
+            } = &mut self.content
+                && let Ok(local) = result
+            {
+                let trimmed = local.trim();
+                if !trimmed.is_empty() && raw_text.is_empty() {
+                    *raw_text = trimmed.to_string();
+                }
+                if !trimmed.is_empty() && *ai_enhancing && !*user_edited && text.is_empty() {
+                    let detected_kind = Some(ocr_format::detect_kind(trimmed));
+                    let formatted = if matches!(
+                        detected_kind,
+                        Some(SmartFormatKind::Json | SmartFormatKind::Code)
+                    ) {
+                        Some(ocr_format::smart_format(trimmed))
+                    } else {
+                        None
+                    };
+                    let (display_text, badge, is_fmt) = match formatted {
+                        Some(res) => (res.text, Some(res.kind.label()), true),
+                        None => (trimmed.to_string(), None, false),
+                    };
+                    preview_height = Some(window::estimate_ocr_height(&display_text));
+                    preview_copy = Some(display_text.clone());
+                    *text = display_text;
+                    *format_kind = detected_kind;
+                    *format_badge = badge;
+                    *is_formatted_view = is_fmt;
+                }
+            }
+            if let Some(payload) = preview_copy {
+                Self::copy_to_clipboard(ctx, &payload);
+                self.copied_at = Some(Instant::now());
+            }
+            if let Some(h) = preview_height {
+                self.sync_measured_height(ctx, h);
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         match result {
             Ok(text) => {
                 let trimmed = text.trim();
@@ -538,10 +723,6 @@ impl SnipPopupApp {
                         anchor,
                     );
                 } else {
-                    if !trimmed.is_empty() {
-                        Self::copy_to_clipboard(ctx, trimmed);
-                        self.copied_at = Some(Instant::now());
-                    }
                     let detected_kind = (!trimmed.is_empty()).then(|| ocr_format::detect_kind(trimmed));
                     let formatted = if matches!(
                         detected_kind,
@@ -557,6 +738,7 @@ impl SnipPopupApp {
                     };
                     if !display_text.is_empty() {
                         Self::copy_to_clipboard(ctx, &display_text);
+                        self.copied_at = Some(Instant::now());
                     }
                     let height = window::estimate_ocr_height(&display_text);
                     self.content = PopupContent::Ocr {
@@ -576,23 +758,29 @@ impl SnipPopupApp {
             }
             Err(err) => {
                 if use_ai_ocr && self.last_crop.is_some() {
-                    let height = window::estimate_ocr_height("");
-                    self.content = PopupContent::Ocr {
-                        text: String::new(),
-                        raw_text: String::new(),
-                        format_kind: None,
-                        format_badge: None,
-                        ai_enhancing: true,
-                        user_edited: false,
-                        is_formatted_view: false,
-                    };
-                    self.show_or_resize_popup(ctx, anchor, height, true);
-                    self.start_ai_ocr_stream(ctx);
+                    self.open_ai_ocr_card_immediately(ctx, anchor);
                 } else {
                     self.show_toast(ctx, "OCR Failed", err, true, anchor);
                 }
             }
         }
+    }
+
+    /// Opens the OCR card immediately in BYOK mode and fires the AI OCR request without
+    /// waiting 1-3s for local multi-pass Windows OCR to finish first.
+    fn open_ai_ocr_card_immediately(&mut self, ctx: &egui::Context, anchor: Option<ScreenRect>) {
+        let height = window::estimate_ocr_height("");
+        self.content = PopupContent::Ocr {
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        self.show_or_resize_popup(ctx, anchor, height, true);
+        self.start_ai_ocr_stream(ctx);
     }
 
     /// Streams verbatim Vision AI OCR into the open OCR card so syntax-colored code and tricky
@@ -609,7 +797,6 @@ impl SnipPopupApp {
             SnipAction::Ocr,
             &self.config,
             &self.http,
-            &self.tokio_handle,
             req_id,
             self.ui_tx.clone(),
             Arc::clone(&self.egui_slot),
@@ -714,6 +901,7 @@ impl SnipPopupApp {
         if command == SnipCommand::OcrCopy {
             self.ocr_copy_request_id = self.ocr_copy_request_id.wrapping_add(1);
             let screen_rect = cropped.screen_rect;
+            let use_ai_ocr = self.config.mode == ProviderMode::Byok && self.config.has_byok_key();
             self.last_crop = Some((cropped.clone(), doc_revision));
             match self.prefetch.attach_or_take_ocr(
                 screen_rect,
@@ -727,9 +915,26 @@ impl SnipPopupApp {
                     return;
                 }
                 OcrAttach::AttachedRunning => {
+                    if use_ai_ocr {
+                        self.open_ai_ocr_card_immediately(ctx, Some(screen_rect));
+                    }
                     return;
                 }
-                OcrAttach::Miss => {}
+                OcrAttach::Miss => {
+                    if use_ai_ocr {
+                        // Start AI OCR immediately (also starts a single background local OCR task
+                        // inside PrefetchManager); attach as a waiter so we never double-run OCR.
+                        self.open_ai_ocr_card_immediately(ctx, Some(screen_rect));
+                        let _ = self.prefetch.attach_or_take_ocr(
+                            screen_rect,
+                            doc_revision,
+                            self.ocr_copy_request_id,
+                            self.ui_tx.clone(),
+                            Arc::clone(&self.egui_slot),
+                        );
+                        return;
+                    }
+                }
             }
         } else if !matches!(command, SnipCommand::Translate | SnipCommand::ExplainCode) {
             self.prefetch.cancel_all();
@@ -739,7 +944,6 @@ impl SnipPopupApp {
             cropped,
             command,
             &self.config,
-            &self.tokio_handle,
             self.ocr_copy_request_id,
             &self.ui_tx,
             &self.egui_slot,
@@ -750,6 +954,9 @@ impl SnipPopupApp {
             }
             ActionOutcome::PinImage(img) => {
                 self.pins.add_pin(ctx, img);
+            }
+            ActionOutcome::OpenQuickAsk(crop) => {
+                self.open_quick_ask_with_crop(ctx, crop, doc_revision);
             }
             ActionOutcome::Toast {
                 title,
@@ -796,7 +1003,6 @@ impl SnipPopupApp {
                                 rev,
                                 &self.config,
                                 &self.http,
-                                &self.tokio_handle,
                             );
                         }
                     } else {
@@ -836,7 +1042,7 @@ impl SnipPopupApp {
             return;
         };
 
-        self.request_id = self.request_id.wrapping_add(1);
+        self.abort_active_ask();
         let req_id = self.request_id;
         self.active_action = action;
 
@@ -848,7 +1054,6 @@ impl SnipPopupApp {
             action,
             &self.config,
             &self.http,
-            &self.tokio_handle,
             req_id,
             self.ui_tx.clone(),
             Arc::clone(&self.egui_slot),
@@ -892,6 +1097,57 @@ impl SnipPopupApp {
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
                 UiEvent::TriggerSnip(mode) => self.request_snip(ctx, mode),
+                UiEvent::TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
+                UiEvent::AskDelta {
+                    request_id,
+                    provider_label,
+                    text,
+                } => {
+                    if request_id != self.request_id {
+                        continue;
+                    }
+                    if let PopupContent::QuickAsk(state) = &mut self.content {
+                        state.provider_label = Some(provider_label);
+                        state.streaming_text = Some(text);
+                        state.is_streaming = true;
+                        state.needs_scroll_to_bottom = true;
+                    }
+                    ctx.request_repaint();
+                }
+                UiEvent::AskFinished {
+                    request_id,
+                    provider_label,
+                    result,
+                } => {
+                    if request_id != self.request_id {
+                        continue;
+                    }
+                    self.active_ask_abort = None;
+                    if let PopupContent::QuickAsk(state) = &mut self.content {
+                        state.is_streaming = false;
+                        state.provider_label = Some(provider_label);
+                        state.streaming_text = None;
+                        match result {
+                            Ok(answer) => {
+                                let trimmed = answer.trim();
+                                if !trimmed.is_empty() {
+                                    state.turns.push(AskTurn {
+                                        role: AskRole::Assistant,
+                                        text: trimmed.to_string(),
+                                        attachment: None,
+                                    });
+                                }
+                                state.error = None;
+                                state.needs_scroll_to_bottom = true;
+                            }
+                            Err(err) => {
+                                state.error = Some(err.to_string());
+                            }
+                        }
+                        state.needs_input_focus = true;
+                    }
+                    ctx.request_repaint();
+                }
                 UiEvent::OcrCopyFinished {
                     request_id,
                     screen_rect,
@@ -1093,6 +1349,7 @@ impl SnipPopupApp {
                 }
             }
             PopupContent::Ocr { text, .. } if !text.is_empty() => Some(text.clone()),
+            PopupContent::QuickAsk(state) => state.latest_assistant_text().map(str::to_string),
             _ => None,
         };
         if let Some(text) = payload {
@@ -1183,7 +1440,7 @@ impl SnipPopupApp {
         if question.is_empty() {
             return;
         }
-        let Some((crop, _)) = self.last_crop.clone() else {
+        let Some((crop, doc_revision)) = self.last_crop.clone() else {
             return;
         };
         let previous = match &self.content {
@@ -1203,7 +1460,7 @@ impl SnipPopupApp {
             return;
         }
 
-        self.request_id = self.request_id.wrapping_add(1);
+        self.abort_active_ask();
         let req_id = self.request_id;
         self.active_action = SnipAction::ExplainCode;
         self.content = PopupContent::Loading {
@@ -1222,20 +1479,40 @@ impl SnipPopupApp {
             self.config.ai_provider.clone(),
         );
         let provider_label = provider.label();
+        let cached_asset = self
+            .prefetch
+            .cached_vision_asset(crop.screen_rect, doc_revision);
         let ui_tx = self.ui_tx.clone();
         let egui_slot = Arc::clone(&self.egui_slot);
 
-        self.tokio_handle.spawn(async move {
-            let jpeg = match crop.encode_vision_jpeg() {
-                Ok(b) => b,
-                Err(err) => {
-                    let _ = ui_tx.send(UiEvent::ProcessingFinished {
-                        request_id: req_id,
-                        action: SnipAction::ExplainCode,
-                        result: Err(crate::providers::SnipError::ProviderFailed(err.to_string())),
-                    });
-                    crate::ui::wake_ui(&egui_slot);
-                    return;
+        let cancel = crate::http::CancelToken::new();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            let (jpeg, pre_b64_dims) = if let Some(asset) = cached_asset {
+                (asset.jpeg.as_ref().clone(), Some((asset.b64, asset.dims)))
+            } else {
+                match crop.encode_vision_jpeg_sized(
+                    crate::capture::VISION_EDGE_DEFAULT,
+                    crate::capture::VISION_QUALITY_DEFAULT,
+                ) {
+                    Ok((jpeg, w, h)) => {
+                        let b64 = base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &jpeg,
+                        );
+                        (jpeg, Some((Arc::new(b64), (w, h))))
+                    }
+                    Err(err) => {
+                        let _ = ui_tx.send(UiEvent::ProcessingFinished {
+                            request_id: req_id,
+                            action: SnipAction::ExplainCode,
+                            result: Err(crate::providers::SnipError::ProviderFailed(
+                                err.to_string(),
+                            )),
+                        });
+                        crate::ui::wake_ui(&egui_slot);
+                        return;
+                    }
                 }
             };
             let mut input = crate::providers::SnipInput::from_jpeg(
@@ -1244,23 +1521,50 @@ impl SnipPopupApp {
                 SnipAction::ExplainCode,
                 target_lang,
             );
+            if let Some((b64, dims)) = pre_b64_dims {
+                input = input.with_preencoded_b64(b64, dims);
+            }
             input.custom_prompt = Some(prompt);
 
             let delta_tx = ui_tx.clone();
             let delta_slot = Arc::clone(&egui_slot);
             let delta_label = provider_label.clone();
+            let acc_state = Arc::new(std::sync::Mutex::new((String::new(), None::<Instant>)));
             let on_delta: crate::providers::DeltaCallback = Arc::new(move |chunk: &str| {
-                let _ = delta_tx.send(UiEvent::ProcessingDelta {
-                    request_id: req_id,
-                    action: SnipAction::ExplainCode,
-                    provider_label: delta_label.clone(),
-                    text: chunk.to_string(),
-                });
-                crate::ui::wake_ui(&delta_slot);
+                if chunk.is_empty() {
+                    return;
+                }
+                let snapshot = if let Ok(mut guard) = acc_state.lock() {
+                    guard.0.push_str(chunk);
+                    let now = Instant::now();
+                    let emit = match guard.1 {
+                        None => {
+                            guard.1 = Some(now);
+                            true
+                        }
+                        Some(prev) if now.saturating_duration_since(prev) >= Duration::from_millis(30) => {
+                            guard.1 = Some(now);
+                            true
+                        }
+                        Some(_) => false,
+                    };
+                    emit.then(|| guard.0.clone())
+                } else {
+                    None
+                };
+                if let Some(full_so_far) = snapshot {
+                    let _ = delta_tx.send(UiEvent::ProcessingDelta {
+                        request_id: req_id,
+                        action: SnipAction::ExplainCode,
+                        provider_label: delta_label.clone(),
+                        text: full_so_far,
+                    });
+                    crate::ui::wake_ui(&delta_slot);
+                }
             });
 
             use crate::providers::SnipProvider;
-            let result = provider.process_streaming(input, on_delta).await;
+            let result = provider.process_streaming(input, on_delta, Some(&cancel_bg));
             let _ = ui_tx.send(UiEvent::ProcessingFinished {
                 request_id: req_id,
                 action: SnipAction::ExplainCode,
@@ -1268,6 +1572,7 @@ impl SnipPopupApp {
             });
             crate::ui::wake_ui(&egui_slot);
         });
+        self.active_ask_abort = Some(cancel);
         ctx.request_repaint();
     }
 
@@ -1276,6 +1581,308 @@ impl SnipPopupApp {
             return;
         }
         ctx.copy_text(text.to_string());
+    }
+
+    fn encode_crop_to_attachment(
+        &self,
+        crop: &CroppedImage,
+        doc_revision: u64,
+        label: String,
+    ) -> Result<AskAttachment, String> {
+        if let Some(asset) = self
+            .prefetch
+            .cached_vision_asset(crop.screen_rect, doc_revision)
+        {
+            return Ok(AskAttachment::Image {
+                b64: asset.b64,
+                mime: "image/jpeg",
+                label,
+            });
+        }
+        let (jpeg, _, _) = crop
+            .encode_vision_jpeg_sized(
+                crate::capture::VISION_EDGE_DEFAULT,
+                crate::capture::VISION_QUALITY_DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpeg);
+        Ok(AskAttachment::Image {
+            b64: Arc::new(b64),
+            mime: "image/jpeg",
+            label,
+        })
+    }
+
+    pub(crate) fn open_quick_ask_standalone(&mut self, ctx: &egui::Context) {
+        let summoned_at = Instant::now();
+        self.abort_active_ask();
+        self.reload_config_if_modified();
+        if self.prev_foreground_hwnd.is_none() {
+            self.prev_foreground_hwnd = window::capture_foreground_window();
+        }
+        self.copied_at = None;
+        self.content = PopupContent::QuickAsk(QuickAskState::new(None, Some(summoned_at)));
+        let initial_h = 188.0;
+        let pos = window::compute_quick_ask_center_pos(ctx, initial_h);
+        self.show_popup_at(ctx, pos, Vec2::new(QUICK_ASK_POPUP_WIDTH, initial_h));
+        self.pending_quick_ask_focus = true;
+        let _ = window::focus_popup_window();
+    }
+
+    pub(crate) fn open_quick_ask_with_crop(
+        &mut self,
+        ctx: &egui::Context,
+        crop: CroppedImage,
+        doc_revision: u64,
+    ) {
+        let summoned_at = Instant::now();
+        self.abort_active_ask();
+        self.reload_config_if_modified();
+        let anchor = Some(crop.screen_rect);
+        let label = format!("Snip ({}×{})", crop.width, crop.height);
+        let attachment = self.encode_crop_to_attachment(&crop, doc_revision, label);
+        let preview = if attachment.is_ok() {
+            Some(build_quick_ask_preview(ctx, crop.width, crop.height, &crop.rgba))
+        } else {
+            None
+        };
+        self.last_crop = Some((crop, doc_revision));
+        self.copied_at = None;
+
+        let mut state = match attachment {
+            Ok(att) => {
+                let mut s = QuickAskState::new(Some(att), Some(summoned_at));
+                s.pending_preview = preview;
+                s
+            }
+            Err(err) => {
+                let mut s = QuickAskState::new(None, Some(summoned_at));
+                s.error = Some(format!("Could not attach snip image: {err}"));
+                s
+            }
+        };
+        state.needs_input_focus = true;
+        self.content = PopupContent::QuickAsk(state);
+        self.show_or_resize_popup(ctx, anchor, 260.0, true);
+        self.pending_quick_ask_focus = true;
+        let _ = window::focus_popup_window();
+    }
+
+    pub(crate) fn attach_clipboard_to_quick_ask(&mut self, ctx: &egui::Context) {
+        let result = clipboard::read_clipboard_content();
+        let encoded = match result {
+            Ok(Some(clipboard::ClipboardContent::Text(text))) => {
+                let char_count = text.chars().count();
+                let label = format!("Clipboard ({char_count} chars)");
+                Ok(Some((
+                    AskAttachment::Text {
+                        content: text,
+                        label,
+                    },
+                    None,
+                )))
+            }
+            Ok(Some(clipboard::ClipboardContent::Image {
+                width,
+                height,
+                rgba,
+            })) => {
+                let tmp = CroppedImage {
+                    width,
+                    height,
+                    rgba,
+                    screen_rect: ScreenRect {
+                        x: 0,
+                        y: 0,
+                        width: width as i32,
+                        height: height as i32,
+                    },
+                };
+                match tmp.encode_vision_jpeg_sized(
+                    crate::capture::VISION_EDGE_DEFAULT,
+                    crate::capture::VISION_QUALITY_DEFAULT,
+                ) {
+                    Ok((jpeg, _, _)) => {
+                        let preview = build_quick_ask_preview(ctx, tmp.width, tmp.height, &tmp.rgba);
+                        let b64 = base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &jpeg,
+                        );
+                        Ok(Some((
+                            AskAttachment::Image {
+                                b64: Arc::new(b64),
+                                mime: "image/jpeg",
+                                label: format!("Clipboard ({width}×{height})"),
+                            },
+                            Some(preview),
+                        )))
+                    }
+                    Err(err) => Err(format!("Could not encode clipboard image: {err}")),
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(format!("Could not read clipboard: {err}")),
+        };
+
+        if let PopupContent::QuickAsk(state) = &mut self.content {
+            match encoded {
+                Ok(Some((att, preview))) => {
+                    state.pending_attachment = Some(att);
+                    state.pending_preview = preview;
+                    state.error = None;
+                }
+                Ok(None) => {
+                    state.error = Some("Clipboard is empty (no text or image found).".to_string());
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                }
+            }
+            state.needs_input_focus = true;
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn attach_last_snip_to_quick_ask(&mut self, ctx: &egui::Context) {
+        let crop_opt = self.last_crop.clone();
+        let encoded = match crop_opt {
+            Some((crop, doc_rev)) => {
+                let label = format!("Snip ({}×{})", crop.width, crop.height);
+                self.encode_crop_to_attachment(&crop, doc_rev, label).map(|att| {
+                    let preview = build_quick_ask_preview(ctx, crop.width, crop.height, &crop.rgba);
+                    Some((att, preview))
+                })
+            }
+            None => Ok(None),
+        };
+        if let PopupContent::QuickAsk(state) = &mut self.content {
+            match encoded {
+                Ok(Some((att, preview))) => {
+                    state.pending_attachment = Some(att);
+                    state.pending_preview = Some(preview);
+                    state.error = None;
+                }
+                Ok(None) => {
+                    state.error = Some("No recent snip available yet.".to_string());
+                }
+                Err(err) => {
+                    state.error = Some(format!("Could not attach last snip: {err}"));
+                }
+            }
+            state.needs_input_focus = true;
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn submit_quick_ask(&mut self, ctx: &egui::Context) {
+        let question = match &self.content {
+            PopupContent::QuickAsk(state) => state.draft.trim().to_string(),
+            _ => return,
+        };
+        if question.is_empty() {
+            return;
+        }
+
+        if !self.config.has_byok_key() {
+            if let PopupContent::QuickAsk(state) = &mut self.content {
+                state.error = Some(
+                    "Quick AI Ask requires a Gemini or OpenAI-compatible API key in config.json."
+                        .to_string(),
+                );
+                state.needs_input_focus = true;
+            }
+            ctx.request_repaint();
+            return;
+        }
+
+        self.abort_active_ask();
+        let req_id = self.request_id;
+
+        let turns = if let PopupContent::QuickAsk(state) = &mut self.content {
+            state.draft.clear();
+            let attachment = state.pending_attachment.take();
+            state.pending_preview = None;
+            state.turns.push(AskTurn {
+                role: AskRole::User,
+                text: question,
+                attachment,
+            });
+            state.is_streaming = true;
+            state.streaming_text = Some(String::new());
+            state.error = None;
+            state.needs_scroll_to_bottom = true;
+            state.needs_input_focus = true;
+            state.turns.clone()
+        } else {
+            return;
+        };
+
+        let target_lang = self.config.normalized_target_language();
+        let req = AskRequest {
+            system_prompt: default_ask_system_prompt(&target_lang),
+            turns,
+            max_tokens: 1536,
+            temperature: 0.3,
+        };
+        let provider = ByokAiProvider::new(self.http.clone(), self.config.ai_provider.clone());
+        let provider_label = provider.label();
+        let ui_tx = self.ui_tx.clone();
+        let egui_slot = Arc::clone(&self.egui_slot);
+
+        let cancel = crate::http::CancelToken::new();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            let delta_tx = ui_tx.clone();
+            let delta_slot = Arc::clone(&egui_slot);
+            let delta_label = provider_label.clone();
+            let acc_state = Arc::new(std::sync::Mutex::new((String::new(), None::<Instant>)));
+            let on_delta: crate::providers::DeltaCallback = Arc::new(move |chunk: &str| {
+                if chunk.is_empty() {
+                    return;
+                }
+                let snapshot = if let Ok(mut guard) = acc_state.lock() {
+                    guard.0.push_str(chunk);
+                    let now = Instant::now();
+                    let emit = match guard.1 {
+                        None => {
+                            guard.1 = Some(now);
+                            true
+                        }
+                        Some(prev)
+                            if now.saturating_duration_since(prev) >= Duration::from_millis(30) =>
+                        {
+                            guard.1 = Some(now);
+                            true
+                        }
+                        Some(_) => false,
+                    };
+                    emit.then(|| guard.0.clone())
+                } else {
+                    None
+                };
+                if let Some(full_so_far) = snapshot {
+                    let _ = delta_tx.send(UiEvent::AskDelta {
+                        request_id: req_id,
+                        provider_label: delta_label.clone(),
+                        text: full_so_far,
+                    });
+                    crate::ui::wake_ui(&delta_slot);
+                }
+            });
+
+            let result = provider
+                .ask_streaming(req, on_delta, Some(&cancel_bg))
+                .map(|(text, _)| text);
+            let _ = ui_tx.send(UiEvent::AskFinished {
+                request_id: req_id,
+                provider_label,
+                result,
+            });
+            crate::ui::wake_ui(&egui_slot);
+        });
+
+        self.active_ask_abort = Some(cancel);
+        ctx.request_repaint();
     }
 }
 
@@ -1294,6 +1901,12 @@ impl eframe::App for SnipPopupApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_frame(ui);
+    }
+}
+
+impl SnipPopupApp {
+    pub(crate) fn ui_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.process_events(&ctx);
         self.poll_pending_capture(&ctx);
@@ -1305,12 +1918,23 @@ impl eframe::App for SnipPopupApp {
         }
 
         if !self.visible {
+            if self.needs_initial_hide {
+                self.needs_initial_hide = false;
+                // eframe 0.37 calls window.set_visible(true) unconditionally after Frame 1
+                // (ignoring ViewportBuilder::with_visible(false)); emitting Visible(false) here
+                // runs right after post_rendering() in the same frame so autostart stays hidden.
+                window::set_popup_cloaked(true);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
             return;
         }
         self.apply_dwm_styling_once();
 
         let editing_text = ctx.egui_wants_keyboard_input();
-        if !editing_text && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !editing_text
+            && !matches!(self.content, PopupContent::QuickAsk(_))
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
             self.hide_popup(&ctx);
             return;
         }
@@ -1324,10 +1948,18 @@ impl eframe::App for SnipPopupApp {
         if matches!(
             self.content,
             PopupContent::Loading { .. }
+                | PopupContent::Result {
+                    is_streaming: true,
+                    ..
+                }
                 | PopupContent::Ocr {
                     ai_enhancing: true,
                     ..
                 }
+                | PopupContent::QuickAsk(QuickAskState {
+                    is_streaming: true,
+                    ..
+                })
         ) {
             ctx.request_repaint_after(Duration::from_millis(24));
         }
@@ -1379,19 +2011,54 @@ impl eframe::App for SnipPopupApp {
             return;
         }
 
+        match &self.content {
+            PopupContent::Result { output, .. } => {
+                theme::ensure_script_fonts_for_text(&ctx, &output.primary_text);
+                if let Some(ref orig) = output.original_text {
+                    theme::ensure_script_fonts_for_text(&ctx, orig);
+                }
+            }
+            PopupContent::Ocr { text, .. } => {
+                theme::ensure_script_fonts_for_text(&ctx, text);
+            }
+            PopupContent::QuickAsk(state) => {
+                theme::ensure_script_fonts_for_text(&ctx, &state.draft);
+                if let Some(ref s) = state.streaming_text {
+                    theme::ensure_script_fonts_for_text(&ctx, s);
+                }
+                if let Some(last) = state.turns.last() {
+                    theme::ensure_script_fonts_for_text(&ctx, &last.text);
+                }
+            }
+            PopupContent::Error { title, message } => {
+                theme::ensure_script_fonts_for_text(&ctx, title);
+                theme::ensure_script_fonts_for_text(&ctx, message);
+            }
+            _ => {}
+        }
         popup_view::render_popup(self, ui, &ctx);
 
         if self.popup_cloaked {
             self.popup_cloak_frames = self.popup_cloak_frames.saturating_add(1);
+            if self.popup_cloak_frames == 1 {
+                let _ = window::apply_popup_dwm_styling();
+            }
             let canvas_h = ui.max_rect().height();
             let size_synced = (canvas_h - self.current_height).abs() <= 4.0;
             if (size_synced && self.popup_cloak_frames >= 3) || self.popup_cloak_frames >= 8 {
                 let _ = window::apply_popup_dwm_styling();
                 window::set_popup_cloaked(false);
                 self.popup_cloaked = false;
+                if self.pending_quick_ask_focus {
+                    self.pending_quick_ask_focus = false;
+                    let _ = window::focus_popup_window();
+                }
             } else {
                 ctx.request_repaint();
             }
+        } else if self.pending_quick_ask_focus {
+            self.pending_quick_ask_focus = false;
+            let _ = window::focus_popup_window();
         }
     }
 }
@@ -1432,4 +2099,134 @@ fn build_toast_thumbnail(ctx: &egui::Context, cropped: &CroppedImage) -> egui::T
         egui::ColorImage::new([TARGET, TARGET], pixels),
         egui::TextureOptions::LINEAR,
     )
+}
+
+/// Downsamples an attached snip or clipboard image aspect-ratio-preservingly into at most
+/// 360×128 (2× HiDPI for the 180×64 logical preview cap) via 2×2 box sampling and uploads once.
+pub(crate) fn build_quick_ask_preview(
+    ctx: &egui::Context,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> QuickAskPreview {
+    const MAX_W: usize = 360;
+    const MAX_H: usize = 128;
+
+    let w = width as usize;
+    let h = height as usize;
+    let (dst_w, dst_h, pixels) = if w > 0 && h > 0 && rgba.len() >= w * h * 4 {
+        let scale = (MAX_W as f32 / w as f32)
+            .min(MAX_H as f32 / h as f32)
+            .min(1.0);
+        let dw = ((w as f32 * scale).round() as usize).clamp(1, MAX_W);
+        let dh = ((h as f32 * scale).round() as usize).clamp(1, MAX_H);
+        let mut out = Vec::with_capacity(dw * dh);
+        for dy in 0..dh {
+            let sy0 = (dy * h) / dh;
+            let sy1 = (((dy * 2 + 1) * h) / (dh * 2)).min(h - 1);
+            for dx in 0..dw {
+                let sx0 = (dx * w) / dw;
+                let sx1 = (((dx * 2 + 1) * w) / (dw * 2)).min(w - 1);
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for (sy, sx) in [(sy0, sx0), (sy0, sx1), (sy1, sx0), (sy1, sx1)] {
+                    let i = (sy * w + sx) * 4;
+                    r += rgba[i] as u32;
+                    g += rgba[i + 1] as u32;
+                    b += rgba[i + 2] as u32;
+                }
+                out.push(egui::Color32::from_rgb(
+                    (r >> 2) as u8,
+                    (g >> 2) as u8,
+                    (b >> 2) as u8,
+                ));
+            }
+        }
+        (dw, dh, out)
+    } else {
+        (32, 24, vec![egui::Color32::from_rgb(24, 24, 28); 32 * 24])
+    };
+
+    let texture = ctx.load_texture(
+        "quick-ask-preview",
+        egui::ColorImage::new([dst_w, dst_h], pixels),
+        egui::TextureOptions::LINEAR,
+    );
+    QuickAskPreview {
+        texture,
+        dims: (width, height),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use std::sync::{mpsc, Arc, OnceLock};
+
+    #[test]
+    fn autostart_first_frame_hides_root_viewport_when_no_toast_queued() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<UiEvent>();
+        let slot = Arc::new(OnceLock::new());
+        let _ = slot.set(ctx.clone());
+        let mut app = SnipPopupApp::new_for_test(
+            &ctx,
+            AppConfig::default(),
+            std::env::temp_dir().join("reticle-autostart-test-config.json"),
+            tx,
+            rx,
+            slot,
+            TrayController::noop(),
+        );
+
+        let mut frame1 = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+        frame1.textures_delta.clear();
+        let root_cmds = &frame1.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            root_cmds.contains(&ViewportCommand::Visible(false)),
+            "expected Frame 1 in hidden autostart mode to emit ViewportCommand::Visible(false) to counter eframe::post_rendering(); got {root_cmds:?}"
+        );
+
+        // Subsequent hidden frames should not spam Visible(false).
+        let mut frame2 = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+        frame2.textures_delta.clear();
+        let root_cmds_2 = &frame2.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            !root_cmds_2.contains(&ViewportCommand::Visible(false)),
+            "expected Frame 2 not to repeatedly emit ViewportCommand::Visible(false); got {root_cmds_2:?}"
+        );
+    }
+
+    #[test]
+    fn normal_startup_with_ready_toast_does_not_hide_root_viewport() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<UiEvent>();
+        let _ = tx.send(UiEvent::ShowReadyToast {
+            hotkey: "Alt+O".to_string(),
+            override_print_screen: true,
+        });
+        let slot = Arc::new(OnceLock::new());
+        let _ = slot.set(ctx.clone());
+        let mut app = SnipPopupApp::new_for_test(
+            &ctx,
+            AppConfig::default(),
+            std::env::temp_dir().join("reticle-ready-toast-test-config.json"),
+            tx,
+            rx,
+            slot,
+            TrayController::noop(),
+        );
+
+        let mut frame1 = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+        frame1.textures_delta.clear();
+        let root_cmds = &frame1.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            root_cmds.contains(&ViewportCommand::Visible(true)),
+            "expected ready toast startup to emit Visible(true); got {root_cmds:?}"
+        );
+        assert!(
+            !root_cmds.contains(&ViewportCommand::Visible(false)),
+            "expected ready toast startup not to emit Visible(false); got {root_cmds:?}"
+        );
+    }
 }

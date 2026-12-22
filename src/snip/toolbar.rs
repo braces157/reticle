@@ -164,6 +164,15 @@ pub fn render_actions_bar(ui: &mut egui::Ui) -> Option<SnipCommand> {
             }
             if labeled_action_btn(
                 ui,
+                "Ask",
+                false,
+                "Quick AI Ask (Q)",
+                paint_ask_icon,
+            ) {
+                cmd = Some(SnipCommand::QuickAsk);
+            }
+            if labeled_action_btn(
+                ui,
                 "Explain",
                 false,
                 "Explain code or content (E)",
@@ -610,6 +619,33 @@ fn paint_sparkle_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     for i in 0..pts.len() {
         p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
     }
+}
+
+pub(crate) fn paint_ask_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    let bubble = Rect::from_center_size(c + Vec2::new(0.0, -1.0), Vec2::new(12.5, 9.5));
+    p.rect_stroke(bubble, CornerRadius::same(3), s, StrokeKind::Middle);
+    p.line_segment(
+        [
+            Pos2::new(c.x - 2.6, bubble.bottom()),
+            Pos2::new(c.x - 4.2, bubble.bottom() + 2.8),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 4.2, bubble.bottom() + 2.8),
+            Pos2::new(c.x + 0.4, bubble.bottom()),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 3.0, c.y - 1.0),
+            Pos2::new(c.x + 3.0, c.y - 1.0),
+        ],
+        Stroke::new(1.3, fg),
+    );
 }
 
 pub(crate) fn paint_copy_icon(p: &egui::Painter, c: Pos2, fg: Color32) {

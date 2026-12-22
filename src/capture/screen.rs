@@ -9,10 +9,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
-    MONITORINFO, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -117,10 +116,19 @@ impl CroppedImage {
         })
     }
 
-    pub fn encode_vision_jpeg(&self) -> Result<Vec<u8>, CaptureError> {
-        encode_rgba_to_vision_jpeg(self.width, self.height, &self.rgba)
+    pub fn encode_vision_jpeg_sized(
+        &self,
+        max_edge: u32,
+        quality: u8,
+    ) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+        encode_rgba_to_vision_jpeg_sized(self.width, self.height, &self.rgba, max_edge, quality)
     }
 }
+
+pub const VISION_EDGE_DEFAULT: u32 = 1024;
+pub const VISION_QUALITY_DEFAULT: u8 = 80;
+pub const VISION_EDGE_OCR: u32 = 1280;
+pub const VISION_QUALITY_OCR: u8 = 82;
 
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CaptureError> {
     let mut png_bytes = Vec::with_capacity(((width as usize) * (height as usize)) / 2);
@@ -135,17 +143,31 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
     Ok(png_bytes)
 }
 
+#[cfg(test)]
 pub fn encode_rgba_to_vision_jpeg(
     width: u32,
     height: u32,
     rgba: &[u8],
 ) -> Result<Vec<u8>, CaptureError> {
-    const MAX_VISION_EDGE: u32 = 1440;
-    const JPEG_QUALITY: u8 = 86;
+    encode_rgba_to_vision_jpeg_sized(
+        width,
+        height,
+        rgba,
+        VISION_EDGE_DEFAULT,
+        VISION_QUALITY_DEFAULT,
+    )
+    .map(|(bytes, _, _)| bytes)
+}
 
-    let (enc_w, enc_h, rgb): (u32, u32, Vec<u8>) = if width > MAX_VISION_EDGE || height > MAX_VISION_EDGE
-    {
-        let scale = (MAX_VISION_EDGE as f32 / width.max(height) as f32).min(1.0);
+pub fn encode_rgba_to_vision_jpeg_sized(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_edge: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+    let (enc_w, enc_h, rgb): (u32, u32, Vec<u8>) = if width > max_edge || height > max_edge {
+        let scale = (max_edge as f32 / width.max(height) as f32).min(1.0);
         let target_w = ((width as f32 * scale).round() as u32).max(1);
         let target_h = ((height as f32 * scale).round() as u32).max(1);
         let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
@@ -165,11 +187,11 @@ pub fn encode_rgba_to_vision_jpeg(
     };
 
     let mut jpeg_bytes = Vec::with_capacity((enc_w as usize * enc_h as usize) / 4);
-    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
     encoder
         .encode(&rgb, enc_w, enc_h, ExtendedColorType::Rgb8)
         .map_err(|e| CaptureError::PngEncode(format!("JPEG encode failed: {e}")))?;
-    Ok(jpeg_bytes)
+    Ok((jpeg_bytes, enc_w, enc_h))
 }
 
 #[cfg(test)]
@@ -497,10 +519,35 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
         }
         let mem_dc_guard = MemDcGuard(mem_dc);
 
-        let bitmap = CreateCompatibleBitmap(screen_dc_guard.0, width, height);
-        if bitmap.is_invalid() {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // Top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            Some(mem_dc_guard.0),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .map_err(|e| CaptureError::GdiFailed {
+            call: "CreateDIBSection",
+            detail: e.to_string(),
+        })?;
+        if bitmap.is_invalid() || bits.is_null() {
             return Err(CaptureError::GdiFailed {
-                call: "CreateCompatibleBitmap",
+                call: "CreateDIBSection",
                 detail: std::io::Error::last_os_error().to_string(),
             });
         }
@@ -540,37 +587,10 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
             });
         }
 
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // Top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
-        let lines = GetDIBits(
-            mem_dc_guard.0,
-            bitmap_guard.0,
-            0,
-            height as u32,
-            Some(bgra.as_mut_ptr().cast()),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
+        let _ = GdiFlush();
         let _ = SelectObject(mem_dc_guard.0, prev_obj);
-
-        if lines == 0 {
-            return Err(CaptureError::GdiFailed {
-                call: "GetDIBits",
-                detail: std::io::Error::last_os_error().to_string(),
-            });
-        }
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
 
         Ok(VirtualScreenCapture {
             origin_x,
@@ -678,8 +698,14 @@ mod tests {
         let jpeg = encode_rgba_to_vision_jpeg(w, h, &rgba).expect("valid vision jpeg");
         assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "must be JPEG");
         let decoded = image::load_from_memory(&jpeg).expect("decodable jpeg");
-        assert_eq!(decoded.width(), 1440);
-        assert_eq!(decoded.height(), 810);
+        assert_eq!(decoded.width(), 1024);
+        assert_eq!(decoded.height(), 576);
+
+        let (ocr_jpeg, ow, oh) =
+            encode_rgba_to_vision_jpeg_sized(w, h, &rgba, VISION_EDGE_OCR, VISION_QUALITY_OCR)
+                .expect("valid ocr vision jpeg");
+        assert!(ocr_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "must be JPEG");
+        assert_eq!((ow, oh), (1280, 720));
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod capture;
 mod clipboard;
 mod config;
 mod hotkey;
+mod http;
 mod logging;
 mod ocr;
 mod ocr_format;
@@ -99,13 +100,6 @@ fn main() {
         ));
     }
 
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("snip-async")
-        .build()
-        .expect("build tokio runtime");
-    let tokio_handle = tokio_rt.handle().clone();
-
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let egui_slot: EguiContextSlot = Arc::new(OnceLock::new());
 
@@ -131,6 +125,9 @@ fn main() {
             .with_transparent(false)
             .with_always_on_top()
             .with_taskbar(false)
+            .with_active(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
             .with_visible(false)
             .with_resizable(false),
         ..Default::default()
@@ -160,7 +157,6 @@ fn main() {
                 ui_tx,
                 ui_rx,
                 egui_slot,
-                tokio_handle,
                 tray_controller,
             )))
         }),
