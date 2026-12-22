@@ -1,15 +1,16 @@
+use crate::capture::swap_red_blue_opaque;
 use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
+use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 
 const CLIPBOARD_RETRIES: usize = 3;
@@ -94,21 +95,29 @@ pub enum ClipboardContent {
     },
 }
 
-pub fn copy_text(text: &str) -> Result<(), ClipboardError> {
-    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let byte_len = utf16.len() * std::mem::size_of::<u16>();
-
+fn write_clipboard(format: u32, len: usize, write: impl Fn(*mut u8)) -> Result<(), ClipboardError> {
+    // SAFETY: The allocation is locked until the writer returns. Ownership passes to
+    // Windows only on successful SetClipboardData, otherwise we free the allocation.
     with_open_clipboard(|| unsafe {
-        let hmem =
-            GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| format!("GlobalAlloc: {e}"))?;
-        let ptr = GlobalLock(hmem) as *mut u16;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, len).map_err(|e| format!("GlobalAlloc: {e}"))?;
+        let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             let _ = GlobalFree(Some(hmem));
             return Err("GlobalLock returned null".to_string());
         }
-        copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+        write(ptr.cast());
         let _ = GlobalUnlock(hmem);
-        set_clipboard_hglobal(CF_UNICODETEXT, hmem)
+        set_clipboard_hglobal(format, hmem)
+    })
+}
+
+pub fn copy_text(text: &str) -> Result<(), ClipboardError> {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * std::mem::size_of::<u16>();
+
+    // SAFETY: The destination has byte_len bytes and does not overlap the source.
+    write_clipboard(CF_UNICODETEXT, byte_len, |ptr| unsafe {
+        copy_nonoverlapping(utf16.as_ptr().cast(), ptr, byte_len);
     })
 }
 
@@ -124,18 +133,8 @@ pub fn copy_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(), C
     }
 
     let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let row_bytes = width * 4;
-    let total_bytes = hdr_size + row_bytes * height;
-
-    with_open_clipboard(|| unsafe {
-        let hmem =
-            GlobalAlloc(GMEM_MOVEABLE, total_bytes).map_err(|e| format!("GlobalAlloc: {e}"))?;
-        let ptr = GlobalLock(hmem) as *mut u8;
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(hmem));
-            return Err("GlobalLock returned null".to_string());
-        }
-
+    // SAFETY: We write one header followed by exactly width * height four-byte pixels.
+    write_clipboard(CF_DIB, hdr_size + expected_len, |ptr| unsafe {
         let hdr = BITMAPINFOHEADER {
             biSize: hdr_size as u32,
             biWidth: width as i32,
@@ -143,208 +142,201 @@ pub fn copy_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(), C
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
-            biSizeImage: (row_bytes * height) as u32,
+            biSizeImage: expected_len as u32,
             ..Default::default()
         };
         copy_nonoverlapping(&hdr as *const BITMAPINFOHEADER as *const u8, ptr, hdr_size);
 
-        let dst_pixels = ptr.add(hdr_size);
-        for dst_row in 0..height {
-            let src_row = height - 1 - dst_row;
-            let src_slice = &rgba[src_row * row_bytes..(src_row + 1) * row_bytes];
-            let dst_slice = std::slice::from_raw_parts_mut(
-                dst_pixels.add(dst_row * row_bytes),
-                row_bytes,
-            );
-            for (s, d) in src_slice
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+        let mut dst = ptr.add(hdr_size).cast::<[u8; 4]>();
+        for row in rgba.as_chunks::<4>().0.chunks_exact(width).rev() {
+            for &pixel in row {
+                dst.write(swap_red_blue_opaque(pixel));
+                dst = dst.add(1);
             }
         }
-        let _ = GlobalUnlock(hmem);
-        set_clipboard_hglobal(CF_DIB, hmem)
     })
 }
 
-fn extract_bitfield_channel(pixel: u32, mask: u32) -> u8 {
-    if mask == 0 {
-        return 0;
+enum DibFormat {
+    Bgr24,
+    Bgra32,
+    Bitfields([u32; 3]),
+}
+
+impl DibFormat {
+    fn bitfields(bytes: &[u8]) -> Option<Self> {
+        let fields = bytes.first_chunk::<12>()?.as_chunks::<4>().0;
+        let masks = [fields[0], fields[1], fields[2]].map(u32::from_le_bytes);
+        if masks == [0x00FF_0000, 0x0000_FF00, 0x0000_00FF] {
+            return Some(Self::Bgra32);
+        }
+        // DIB color masks must be contiguous and disjoint.
+        let mut used = 0;
+        for mask in masks {
+            if mask == 0
+                || mask & used != 0
+                || mask.count_ones() + mask.leading_zeros() + mask.trailing_zeros() != 32
+            {
+                return None;
+            }
+            used |= mask;
+        }
+        Some(Self::Bitfields(masks))
     }
+
+    fn append_row(&self, row: &[u8], out: &mut Vec<[u8; 4]>) {
+        match self {
+            Self::Bgr24 => out.extend(
+                row.as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&[b, g, r]| [r, g, b, 255]),
+            ),
+            Self::Bgra32 => out.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(swap_red_blue_opaque),
+            ),
+            Self::Bitfields(masks) => out.extend(row.as_chunks::<4>().0.iter().map(|&bytes| {
+                let pixel = u32::from_le_bytes(bytes);
+                let [r, g, b] = masks.map(|mask| extract_bitfield_channel(pixel, mask));
+                [r, g, b, 255]
+            })),
+        }
+    }
+}
+
+fn extract_bitfield_channel(pixel: u32, mask: u32) -> u8 {
     let shift = mask.trailing_zeros();
-    let shifted_mask = mask >> shift;
-    let val = (pixel & mask) >> shift;
-    if shifted_mask == 0xFF {
-        val as u8
-    } else {
-        ((val.saturating_mul(255) + shifted_mask / 2) / shifted_mask).min(255) as u8
+    let max = (mask >> shift) as u64;
+    let value = ((pixel & mask) >> shift) as u64;
+    ((value * 255 + max / 2) / max) as u8
+}
+
+struct DibHeader<'a> {
+    width: usize,
+    height: usize,
+    top_down: bool,
+    format: DibFormat,
+    row_bytes: usize,
+    stride: usize,
+    pixels: &'a [u8],
+}
+
+impl<'a> DibHeader<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        const BASE: usize = size_of::<BITMAPINFOHEADER>();
+        let header = bytes.get(..BASE)?;
+        // SAFETY: The complete fixed-size header contains only integers and may be unaligned.
+        let hdr = unsafe { header.as_ptr().cast::<BITMAPINFOHEADER>().read_unaligned() };
+        let mut offset = hdr.biSize as usize;
+        if !(BASE..=bytes.len()).contains(&offset)
+            || hdr.biWidth <= 0
+            || hdr.biHeight == 0
+            || hdr.biPlanes != 1
+        {
+            return None;
+        }
+
+        let format = match (hdr.biBitCount, hdr.biCompression) {
+            (24, c) if c == BI_RGB.0 => DibFormat::Bgr24,
+            (32, c) if c == BI_RGB.0 => DibFormat::Bgra32,
+            (32, c) if c == BI_BITFIELDS.0 => {
+                // BITMAPINFOHEADER appends masks. Larger headers embed them at the same offset.
+                if offset == BASE {
+                    offset += 12;
+                }
+                DibFormat::bitfields(bytes.get(BASE..offset)?)?
+            }
+            _ => return None,
+        };
+        let width = hdr.biWidth as usize;
+        let height = hdr.biHeight.unsigned_abs() as usize;
+        let row_bytes = width.checked_mul(usize::from(hdr.biBitCount / 8))?;
+        let stride = row_bytes.div_ceil(4).checked_mul(4)?;
+        let palette_bytes = (hdr.biClrUsed as usize).checked_mul(4)?;
+        let start = offset.checked_add(palette_bytes)?;
+        let end = start.checked_add(stride.checked_mul(height)?)?;
+        let pixels = bytes.get(start..end)?;
+        Some(Self {
+            width,
+            height,
+            top_down: hdr.biHeight < 0,
+            format,
+            row_bytes,
+            stride,
+            pixels,
+        })
     }
 }
 
 fn decode_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let min_hdr = std::mem::size_of::<BITMAPINFOHEADER>();
-    if bytes.len() < min_hdr {
-        return None;
+    let dib = DibHeader::parse(bytes)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(dib.width.checked_mul(dib.height)?)
+        .ok()?;
+    let mut rows = dib.pixels.chunks_exact(dib.stride);
+    for _ in 0..dib.height {
+        let row = if dib.top_down {
+            rows.next()?
+        } else {
+            rows.next_back()?
+        };
+        dib.format.append_row(&row[..dib.row_bytes], &mut rgba);
     }
-    // SAFETY: `bytes.len() >= size_of::<BITMAPINFOHEADER>()` and `read_unaligned` handles alignment.
-    let hdr = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const BITMAPINFOHEADER) };
-    let hdr_size = hdr.biSize as usize;
-    if hdr_size < min_hdr || hdr_size > bytes.len() {
-        return None;
-    }
-    let width = hdr.biWidth;
-    let raw_height = hdr.biHeight;
-    if width <= 0 || raw_height == 0 {
-        return None;
-    }
-    let w = width as usize;
-    let h = raw_height.unsigned_abs() as usize;
-    let top_down = raw_height < 0;
-    let bpp = hdr.biBitCount;
-    if bpp != 32 && bpp != 24 {
-        return None;
-    }
-    if hdr.biCompression != BI_RGB.0 && hdr.biCompression != BI_BITFIELDS.0 {
-        return None;
-    }
-    if bpp == 24 && hdr.biCompression == BI_BITFIELDS.0 {
-        return None;
-    }
+    Some((dib.width as u32, dib.height as u32, rgba.into_flattened()))
+}
 
-    // Standard BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS appends 12 bytes of channel masks.
-    // BITMAPV4HEADER / BITMAPV5HEADER embed those masks at byte offsets 40..52 inside the header.
-    let extra_masks = if hdr.biCompression == BI_BITFIELDS.0 && hdr_size == min_hdr {
-        12
-    } else {
-        0
-    };
-    let custom_masks = if hdr.biCompression == BI_BITFIELDS.0 {
-        if (hdr_size > min_hdr && hdr_size < min_hdr + 12) || bytes.len() < min_hdr + 12 {
+fn read_format<T>(format: u32, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    // SAFETY: The clipboard stays open and the HGLOBAL stays locked for the entire
+    // decode. The returned value cannot borrow from the locked allocation.
+    unsafe {
+        IsClipboardFormatAvailable(format).ok()?;
+        let hmem = HGLOBAL(GetClipboardData(format).ok()?.0);
+        let len = GlobalSize(hmem);
+        if len == 0 || len > isize::MAX as usize {
             return None;
         }
-        let r_mask = u32::from_le_bytes(bytes[min_hdr..min_hdr + 4].try_into().ok()?);
-        let g_mask = u32::from_le_bytes(bytes[min_hdr + 4..min_hdr + 8].try_into().ok()?);
-        let b_mask = u32::from_le_bytes(bytes[min_hdr + 8..min_hdr + 12].try_into().ok()?);
-        if (r_mask, g_mask, b_mask) == (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
-            None
-        } else {
-            Some((r_mask, g_mask, b_mask))
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return None;
         }
-    } else {
-        None
-    };
-
-    let palette_bytes = (hdr.biClrUsed as usize).saturating_mul(4);
-    let pixel_offset = hdr_size.checked_add(extra_masks)?.checked_add(palette_bytes)?;
-    let bytes_per_px = (bpp / 8) as usize;
-    let src_stride = (w * bytes_per_px).div_ceil(4) * 4;
-    let needed = pixel_offset.checked_add(src_stride.checked_mul(h)?)?;
-    if bytes.len() < needed {
-        return None;
+        let result = decode(std::slice::from_raw_parts(ptr.cast(), len));
+        let _ = GlobalUnlock(hmem);
+        result
     }
+}
 
-    let pixels = &bytes[pixel_offset..];
-    let mut rgba = vec![0u8; w * h * 4];
-    for dst_row in 0..h {
-        let src_row = if top_down { dst_row } else { h - 1 - dst_row };
-        let src = &pixels[src_row * src_stride..src_row * src_stride + w * bytes_per_px];
-        let dst = &mut rgba[dst_row * w * 4..(dst_row + 1) * w * 4];
-        if bpp == 32 {
-            if let Some((r_mask, g_mask, b_mask)) = custom_masks {
-                for (s, d) in src
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    let px = u32::from_le_bytes(*s);
-                    d[0] = extract_bitfield_channel(px, r_mask);
-                    d[1] = extract_bitfield_channel(px, g_mask);
-                    d[2] = extract_bitfield_channel(px, b_mask);
-                    d[3] = 255;
-                }
-            } else {
-                for (s, d) in src
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-            }
-        } else {
-            for (s, d) in src
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        }
-    }
-    Some((w as u32, h as u32, rgba))
+fn decode_text(bytes: &[u8]) -> Option<ClipboardContent> {
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .take_while(|&unit| unit != 0);
+    let text: String = char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    (!text.trim().is_empty()).then_some(ClipboardContent::Text(text))
 }
 
 pub fn read_clipboard_content() -> Result<Option<ClipboardContent>, ClipboardError> {
-    with_open_clipboard(|| unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok()
-            && let Ok(handle) = GetClipboardData(CF_UNICODETEXT)
-        {
-            let hmem = HGLOBAL(handle.0);
-            let byte_len = GlobalSize(hmem);
-            let ptr = GlobalLock(hmem) as *const u16;
-            if !ptr.is_null() && byte_len >= 2 {
-                let max_u16 = byte_len / 2;
-                let slice = std::slice::from_raw_parts(ptr, max_u16);
-                let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
-                let text = String::from_utf16_lossy(&slice[..nul_pos]);
-                let _ = GlobalUnlock(hmem);
-                if !text.trim().is_empty() {
-                    return Ok(Some(ClipboardContent::Text(text)));
-                }
-            } else if !ptr.is_null() {
-                let _ = GlobalUnlock(hmem);
+    with_open_clipboard(|| {
+        if let Some(text) = read_format(CF_UNICODETEXT, decode_text) {
+            return Ok(Some(text));
+        }
+        for format in [CF_DIBV5, CF_DIB] {
+            if let Some((width, height, rgba)) = read_format(format, decode_dib_bytes) {
+                return Ok(Some(ClipboardContent::Image {
+                    width,
+                    height,
+                    rgba,
+                }));
             }
         }
-
-        for fmt in [CF_DIBV5, CF_DIB] {
-            if IsClipboardFormatAvailable(fmt).is_ok()
-                && let Ok(handle) = GetClipboardData(fmt)
-            {
-                let hmem = HGLOBAL(handle.0);
-                let byte_len = GlobalSize(hmem);
-                let ptr = GlobalLock(hmem) as *const u8;
-                if !ptr.is_null() && byte_len > 0 {
-                    let slice = std::slice::from_raw_parts(ptr, byte_len);
-                    let decoded = decode_dib_bytes(slice);
-                    let _ = GlobalUnlock(hmem);
-                    if let Some((width, height, rgba)) = decoded {
-                        return Ok(Some(ClipboardContent::Image {
-                            width,
-                            height,
-                            rgba,
-                        }));
-                    }
-                } else if !ptr.is_null() {
-                    let _ = GlobalUnlock(hmem);
-                }
-            }
-        }
-
         Ok(None)
     })
 }
@@ -370,62 +362,102 @@ mod tests {
         ));
     }
 
+    fn dib(width: i32, height: i32, bits: u16, compression: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 40];
+        bytes[..4].copy_from_slice(&40u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&width.to_le_bytes());
+        bytes[8..12].copy_from_slice(&height.to_le_bytes());
+        bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&bits.to_le_bytes());
+        bytes[16..20].copy_from_slice(&compression.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn decodes_bottom_up_32bit_and_24bit_dibs_accurately() {
-        let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let hdr = BITMAPINFOHEADER {
-            biSize: hdr_size as u32,
-            biWidth: 2,
-            biHeight: 2, // bottom-up
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-        let mut buf = vec![0u8; hdr_size + 16];
-        unsafe {
-            copy_nonoverlapping(&hdr as *const BITMAPINFOHEADER as *const u8, buf.as_mut_ptr(), hdr_size);
+        let expected = [3, 2, 1, 255, 6, 5, 4, 255, 30, 20, 10, 255, 60, 50, 40, 255];
+        let mut bgra = dib(2, 2, 32, BI_RGB.0);
+        bgra.extend([10, 20, 30, 0, 40, 50, 60, 0, 1, 2, 3, 0, 4, 5, 6, 0]);
+        let mut bgr = dib(2, 2, 24, BI_RGB.0);
+        bgr.extend([10, 20, 30, 40, 50, 60, 99, 99, 1, 2, 3, 4, 5, 6, 99, 99]);
+        for bytes in [bgra, bgr] {
+            let (w, h, rgba) = decode_dib_bytes(&bytes).expect("valid DIB");
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgba, expected);
         }
-        // Bottom row (row 1): blue=(10,20,30) in BGRA -> RGBA=(30,20,10,255)
-        buf[hdr_size..hdr_size + 8].copy_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
-        // Top row (row 0): BGRA=(1,2,3) -> RGBA=(3,2,1,255)
-        buf[hdr_size + 8..hdr_size + 16].copy_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
-
-        let (w, h, rgba) = decode_dib_bytes(&buf).expect("valid 32-bit DIB");
-        assert_eq!((w, h), (2, 2));
-        assert_eq!(&rgba[0..4], &[3, 2, 1, 255]);
-        assert_eq!(&rgba[8..12], &[30, 20, 10, 255]);
     }
 
     #[test]
     fn decodes_bitfields_dib_with_rgba_channel_masks() {
-        let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let hdr = BITMAPINFOHEADER {
-            biSize: hdr_size as u32,
-            biWidth: 1,
-            biHeight: -1, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_BITFIELDS.0,
-            ..Default::default()
-        };
-        let mut buf = vec![0u8; hdr_size + 12 + 4];
-        unsafe {
-            copy_nonoverlapping(
-                &hdr as *const BITMAPINFOHEADER as *const u8,
-                buf.as_mut_ptr(),
-                hdr_size,
+        for size in [40u32, 108, 124] {
+            let mut buf = dib(1, -2, 32, BI_BITFIELDS.0);
+            buf[..4].copy_from_slice(&size.to_le_bytes());
+            buf[32..36].copy_from_slice(&1u32.to_le_bytes());
+            buf.extend(
+                [0xff, 0xff00, 0xff0000u32]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes),
             );
+            buf.resize((size as usize).max(52) + 4, 0);
+            buf.extend([200, 100, 50, 0, 1, 2, 3, 17]);
+            let (w, h, rgba) = decode_dib_bytes(&buf).expect("valid BI_BITFIELDS DIB");
+            assert_eq!((w, h), (1, 2));
+            assert_eq!(rgba, [200, 100, 50, 255, 1, 2, 3, 255]);
         }
-        // RGBA masks: R=0x000000FF, G=0x0000FF00, B=0x00FF0000
-        buf[hdr_size..hdr_size + 4].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
-        buf[hdr_size + 4..hdr_size + 8].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
-        buf[hdr_size + 8..hdr_size + 12].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
-        // Pixel bytes in RGBA order: R=200, G=100, B=50, A=0
-        buf[hdr_size + 12..hdr_size + 16].copy_from_slice(&[200, 100, 50, 0]);
+    }
 
-        let (w, h, rgba) = decode_dib_bytes(&buf).expect("valid BI_BITFIELDS DIB");
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(&rgba, &[200, 100, 50, 255]);
+    #[test]
+    fn validates_bitfield_ranges_and_scales_nonstandard_channels() {
+        let mut bytes = dib(1, 1, 32, BI_BITFIELDS.0);
+        bytes.extend(
+            [0xf800, 0x07e0, 0x001f, 0xfc00u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+        assert_eq!(decode_dib_bytes(&bytes).unwrap().2, [255, 130, 0, 255]);
+        for len in 0..bytes.len() {
+            assert!(decode_dib_bytes(&bytes[..len]).is_none());
+        }
+        for invalid in [0u32, 0x07e0, 0x5000] {
+            bytes[40..44].copy_from_slice(&invalid.to_le_bytes());
+            assert!(decode_dib_bytes(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_dib_metadata_before_allocating() {
+        for mut bytes in [
+            dib(-1, 1, 32, BI_RGB.0),
+            dib(1, 0, 24, BI_RGB.0),
+            dib(i32::MAX, i32::MIN, 32, BI_RGB.0),
+            dib(1, 1, 16, BI_RGB.0),
+            dib(1, 1, 24, BI_BITFIELDS.0),
+            dib(1, 1, 32, 99),
+        ] {
+            bytes.resize(64, 0);
+            assert!(DibHeader::parse(&bytes).is_none());
+        }
+        let mut bytes = dib(1, 1, 24, BI_RGB.0);
+        bytes.extend([1, 2, 3]);
+        assert!(DibHeader::parse(&bytes).is_none());
+        bytes.push(0);
+        for size in [0u32, 39, 45, u32::MAX] {
+            bytes[..4].copy_from_slice(&size.to_le_bytes());
+            assert!(DibHeader::parse(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn unicode_text_stops_at_nul_and_replaces_unpaired_surrogates() {
+        let mut bytes: Vec<_> = [0xd83d, 0xde00, 0xd800, 0, 65u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes.push(0xff);
+        assert_eq!(
+            decode_text(&bytes),
+            Some(ClipboardContent::Text("😀�".into()))
+        );
+        assert_eq!(decode_text(&[32, 0, 0, 0, 65, 0]), None);
     }
 }
