@@ -7,17 +7,19 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOSENDCHANGING, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::w;
 
 pub(super) struct OverlayWindow {
     pub(super) bounds: ScreenRect,
+    hwnd: Option<HWND>,
     revealed: bool,
     cloak_frames: u8,
     stable_frames: u8,
@@ -28,6 +30,7 @@ impl OverlayWindow {
     pub(super) fn new(bounds: ScreenRect) -> Self {
         Self {
             bounds,
+            hwnd: None,
             revealed: false,
             cloak_frames: 0,
             stable_frames: 0,
@@ -50,7 +53,9 @@ impl OverlayWindow {
             return;
         }
 
-        set_overlay_cloaked(true);
+        if let Some(hwnd) = hwnd {
+            set_overlay_cloaked_hwnd(hwnd, true);
+        }
         self.cloak_frames = self.cloak_frames.saturating_add(1);
         // winit restores WS_CAPTION when showing the window, even at the correct size.
         let changed = hwnd.is_some_and(apply_overlay_tool_popup_style);
@@ -73,8 +78,8 @@ impl OverlayWindow {
             ctx.request_repaint();
             return;
         }
-        set_overlay_cloaked(false);
         if let Some(hwnd) = hwnd {
+            set_overlay_cloaked_hwnd(hwnd, false);
             // SAFETY: The handle belongs to our newly revealed overlay.
             unsafe {
                 let _ = SetForegroundWindow(hwnd);
@@ -83,24 +88,50 @@ impl OverlayWindow {
         self.revealed = true;
     }
 
+    fn resolve_hwnd(&mut self) -> Option<HWND> {
+        if let Some(hwnd) = self.hwnd
+            && is_owned_window(hwnd)
+        {
+            return Some(hwnd);
+        }
+        self.hwnd = overlay_hwnd();
+        self.hwnd
+    }
+
     fn sync_window_phys_rect(&mut self, expected: ScreenRect) -> Option<HWND> {
-        let hwnd = overlay_hwnd()?;
+        let hwnd = self.resolve_hwnd()?;
         let mut wr = RECT::default();
         // SAFETY: GetWindowRect writes to a live RECT for our overlay HWND.
-        self.bounds = if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok()
+        if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok()
             && wr.right > wr.left
             && wr.bottom > wr.top
         {
-            ScreenRect {
+            self.bounds = ScreenRect {
                 x: wr.left,
                 y: wr.top,
                 width: wr.right - wr.left,
                 height: wr.bottom - wr.top,
-            }
+            };
         } else {
-            expected
-        };
+            self.hwnd = None;
+            self.bounds = expected;
+        }
         Some(hwnd)
+    }
+}
+
+fn is_owned_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: Read-only handle validity and process-ownership queries.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == GetCurrentProcessId()
     }
 }
 
@@ -108,7 +139,7 @@ fn overlay_hwnd() -> Option<HWND> {
     // SAFETY: The title is a static, null-terminated UTF-16 string.
     unsafe { FindWindowW(None, w!("SnipToolOverlayViewport")) }
         .ok()
-        .filter(|hwnd| !hwnd.is_invalid())
+        .filter(|&hwnd| is_owned_window(hwnd))
 }
 
 fn position_window(hwnd: HWND, bounds: ScreenRect, frame_changed: bool) {
@@ -132,8 +163,13 @@ fn position_window(hwnd: HWND, bounds: ScreenRect, frame_changed: bool) {
 }
 
 fn set_overlay_cloaked(cloaked: bool) {
+    if let Some(hwnd) = overlay_hwnd() {
+        set_overlay_cloaked_hwnd(hwnd, cloaked);
+    }
+}
+
+fn set_overlay_cloaked_hwnd(hwnd: HWND, cloaked: bool) {
     let flag: i32 = i32::from(cloaked);
-    let Some(hwnd) = overlay_hwnd() else { return };
     // SAFETY: Standard DWM cloak attribute on our own uniquely titled overlay window.
     unsafe {
         let disable_transitions: i32 = 1;

@@ -68,11 +68,13 @@ impl SnipOverlaySession {
         let plain = !ctrl && !input.modifiers.alt;
         let pressed = |key| input.key_pressed(key);
         if ctrl && pressed(Key::Z) && !input.modifiers.shift {
-            self.doc.undo();
-            self.doc_revision = self.doc_revision.wrapping_add(1);
+            if self.doc.undo() {
+                self.doc_revision = self.doc_revision.wrapping_add(1);
+            }
         } else if ctrl && (pressed(Key::Y) || (pressed(Key::Z) && input.modifiers.shift)) {
-            self.doc.redo();
-            self.doc_revision = self.doc_revision.wrapping_add(1);
+            if self.doc.redo() {
+                self.doc_revision = self.doc_revision.wrapping_add(1);
+            }
         } else if plain && let Some(tool) = tool_shortcut(input) {
             self.toggle_tool(tool);
         } else if pressed(Key::Enter) || (ctrl && pressed(Key::C)) {

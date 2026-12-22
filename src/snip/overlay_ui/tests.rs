@@ -419,3 +419,62 @@ fn tab_includes_all_displays_on_multi_monitor_and_enter_captures_window() {
     );
     assert_eq!(session.stage.selection_rect(), Some(win.rect));
 }
+
+#[test]
+fn double_click_inside_selection_across_frames_copies_image() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+    let bounds = session.capture.bounds();
+    let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0));
+    let sel = ScreenRect {
+        x: 40,
+        y: 30,
+        width: 120,
+        height: 90,
+    };
+    session.stage = OverlayStage::Adjusting {
+        rect: sel,
+        drag: None,
+    };
+    let pos = Pos2::new(100.0, 75.0);
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+
+    let mut last_cmd = None;
+    for (frame_idx, pressed) in [true, false, true, false].into_iter().enumerate() {
+        let raw = egui::RawInput {
+            time: Some(frame_idx as f64 * 0.05),
+            events: vec![egui::Event::PointerMoved(pos), button(pressed)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+            last_cmd = session.handle_pointer(ui.ctx(), &response, canvas, bounds, Some(pos));
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(last_cmd, Some(SnipCommand::CopyImage));
+}
+
+#[test]
+fn noop_undo_and_redo_do_not_bump_doc_revision() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+    session.stage = OverlayStage::Adjusting {
+        rect: ScreenRect {
+            x: 20,
+            y: 20,
+            width: 100,
+            height: 80,
+        },
+        drag: None,
+    };
+    let start_rev = session.doc_revision;
+    press_key(&ctx, &mut session, Key::Z, Modifiers::CTRL);
+    press_key(&ctx, &mut session, Key::Y, Modifiers::CTRL);
+    assert_eq!(session.doc_revision, start_rev);
+}

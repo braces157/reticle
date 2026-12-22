@@ -1,6 +1,6 @@
 use crate::capture::{ScreenRect, VirtualScreenCapture};
 use crate::snip::state::ScreenPt;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationTool {
@@ -358,7 +358,7 @@ fn paint_live_mosaic(
     canvas: Rect,
     bounds: ScreenRect,
 ) {
-    let clamped = rect.clamp_to(bounds);
+    let clamped = rect.clamp_to(capture.bounds());
     if clamped.width <= 0 || clamped.height <= 0 {
         return;
     }
@@ -369,16 +369,23 @@ fn paint_live_mosaic(
     let logical_x = |x: i32| canvas.min.x + (x - bounds.x) as f32 * sx;
     let logical_y = |y: i32| canvas.min.y + (y - bounds.y) as f32 * sy;
 
+    let cols = ((clamped.width + step - 1) / step) as usize;
+    let rows = ((clamped.height + step - 1) / step) as usize;
+    let cells = cols.saturating_mul(rows);
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(cells * 4);
+    mesh.indices.reserve(cells * 6);
+
     let mut y = clamped.y;
     while y < clamped.bottom() {
         let bh = (clamped.bottom() - y).min(step);
-        let sample_y = (y + bh / 2 - bounds.y).clamp(0, capture.height - 1) as usize;
+        let sample_y = (y + bh / 2 - capture.origin_y).clamp(0, capture.height - 1) as usize;
         let top = logical_y(y);
         let bottom = logical_y(y + bh);
         let mut x = clamped.x;
         while x < clamped.right() {
             let bw = (clamped.right() - x).min(step);
-            let sample_x = (x + bw / 2 - bounds.x).clamp(0, capture.width - 1) as usize;
+            let sample_x = (x + bw / 2 - capture.origin_x).clamp(0, capture.width - 1) as usize;
             let idx = (sample_y * full_w + sample_x) * 4;
             let color = if idx + 3 < capture.bgra.len() {
                 Color32::from_rgb(
@@ -393,10 +400,13 @@ fn paint_live_mosaic(
                 Pos2::new(logical_x(x), top),
                 Pos2::new(logical_x(x + bw), bottom),
             );
-            painter.rect_filled(cell, 0.0, color);
+            mesh.add_colored_rect(cell, color);
             x += step;
         }
         y += step;
+    }
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
     }
 }
 

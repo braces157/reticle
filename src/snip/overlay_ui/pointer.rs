@@ -38,6 +38,14 @@ impl SnipOverlaySession {
         }
 
         if let OverlayStage::Adjusting { rect, drag } = self.stage {
+            let selection = phys_rect_to_logical(rect, canvas, bounds);
+            if self.active_tool.is_none()
+                && matches!(drag, None | Some(DragMode::Move { .. }))
+                && response.double_clicked()
+                && interact_pos.is_some_and(|pos| selection.contains(pos))
+            {
+                return Some(SnipCommand::CopyImage);
+            }
             if let Some(drag) = drag {
                 let rect = interact_pos.map_or(rect, |pos| apply_drag(drag, physical(pos), bounds));
                 self.stage = OverlayStage::Adjusting {
@@ -47,10 +55,6 @@ impl SnipOverlaySession {
                 return None;
             }
             let pos = interact_pos?;
-            let selection = phys_rect_to_logical(rect, canvas, bounds);
-            if self.active_tool.is_none() && response.double_clicked() && selection.contains(pos) {
-                return Some(SnipCommand::CopyImage);
-            }
             if pressed {
                 return self.begin_adjustment(rect, selection, pos, physical(pos), bounds);
             }
@@ -131,7 +135,10 @@ impl SnipOverlaySession {
             if let Some(target) = self.shape_click_target(pt, bounds) {
                 return self.lock_selection(target, bounds);
             }
-            self.doc = AnnotationDoc::default();
+            if !self.doc.is_empty() {
+                self.doc = AnnotationDoc::default();
+                self.doc_revision = self.doc_revision.wrapping_add(1);
+            }
             self.stage = OverlayStage::Selecting {
                 anchor: pt,
                 current: pt,
@@ -162,7 +169,10 @@ impl SnipOverlaySession {
         } else if self.stage == OverlayStage::Idle {
             return Some(SnipCommand::Cancel);
         } else {
-            self.doc = AnnotationDoc::default();
+            if !self.doc.is_empty() {
+                self.doc = AnnotationDoc::default();
+                self.doc_revision = self.doc_revision.wrapping_add(1);
+            }
             self.stage = OverlayStage::Idle;
             if self.capture_shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {
                 self.capture_shape = CaptureShape::Area;

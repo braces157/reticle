@@ -163,12 +163,14 @@ impl SnipOverlaySession {
             }
             DrawBarEvent::Undo => {
                 self.commit_pending_text();
-                self.doc.undo();
-                self.doc_revision = self.doc_revision.wrapping_add(1);
+                if self.doc.undo() {
+                    self.doc_revision = self.doc_revision.wrapping_add(1);
+                }
             }
             DrawBarEvent::Redo => {
-                self.doc.redo();
-                self.doc_revision = self.doc_revision.wrapping_add(1);
+                if self.doc.redo() {
+                    self.doc_revision = self.doc_revision.wrapping_add(1);
+                }
             }
         }
     }

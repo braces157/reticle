@@ -88,11 +88,16 @@ impl SnipOverlaySession {
     pub fn new(ctx: &egui::Context, capture: VirtualScreenCapture, mode: SnipMode) -> Self {
         let initial_bounds = capture.bounds();
         let (color_image, (monitors, windows)) = std::thread::scope(|s| {
-            let win_handle = s.spawn(|| (monitor_rects(), visible_windows(initial_bounds)));
+            let win_handle = std::thread::Builder::new()
+                .spawn_scoped(s, || (monitor_rects(), visible_windows(initial_bounds)))
+                .ok();
             let img = capture.to_color_image();
-            let env = win_handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), Vec::new()));
+            let env = match win_handle {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| (Vec::new(), Vec::new())),
+                None => (monitor_rects(), visible_windows(initial_bounds)),
+            };
             (img, env)
         });
         let texture = ctx.load_texture("snip-frozen-desktop", color_image, TextureOptions::NEAREST);
