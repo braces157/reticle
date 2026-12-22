@@ -184,18 +184,22 @@ impl HotkeyRegistration {
         }
     }
 
+    pub fn clear_all(&mut self) {
+        for slot in HotkeySlot::ALL {
+            self.clear_slot(slot);
+        }
+    }
+
     fn register_slot(
         &mut self,
         slot: HotkeySlot,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
+        self.clear_slot(slot);
         let (raw, hotkey) = if slot == HotkeySlot::Primary {
             let raw = spec.unwrap_or_default();
-            let key = parse_hotkey(raw)?;
-            self.clear_slot(slot);
-            (raw, key)
+            (raw, parse_hotkey(raw)?)
         } else {
-            self.clear_slot(slot);
             let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
                 return Ok(None);
             };
@@ -254,9 +258,7 @@ impl HotkeyRegistration {
 
 impl Drop for HotkeyRegistration {
     fn drop(&mut self) {
-        for slot in HotkeySlot::ALL {
-            self.clear_slot(slot);
-        }
+        self.clear_all();
     }
 }
 
@@ -649,8 +651,9 @@ mod tests {
     #[test]
     fn reports_conflicts_between_all_slots() {
         let mut reg = HotkeyRegistration::new().unwrap();
+        let a = parse_hotkey("Ctrl+A").unwrap();
         for occupied in HotkeySlot::ALL {
-            reg.slots[occupied as usize] = Some(parse_hotkey("Ctrl+A").unwrap());
+            reg.slots[occupied as usize] = Some(a);
             for target in HotkeySlot::ALL {
                 if occupied != target {
                     assert_eq!(
@@ -664,6 +667,16 @@ mod tests {
             }
             reg.slots[occupied as usize] = None;
         }
+        reg.slots[HotkeySlot::Primary as usize] = Some(a);
+        assert!(reg.register_from_str("not-a-valid-key").is_err());
+        assert!(
+            reg.slots[HotkeySlot::Primary as usize].is_none(),
+            "invalid primary spec must clear the previous primary slot"
+        );
+        reg.slots[HotkeySlot::Primary as usize] = Some(a);
+        reg.slots[HotkeySlot::QuickCopy as usize] = Some(parse_hotkey("Ctrl+B").unwrap());
+        reg.clear_all();
+        assert!(reg.slots.iter().all(Option::is_none));
     }
 
     #[test]

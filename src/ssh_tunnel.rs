@@ -1,5 +1,5 @@
 use crate::config::SshTunnelConfig;
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const MAX_DIAGNOSTIC_LINE_BYTES: usize = 512;
 
 #[derive(Debug, Error)]
 pub enum SshTunnelError {
@@ -19,6 +20,8 @@ pub enum SshTunnelError {
     SshBinaryNotFound,
     #[error("SSH identity file not found: {0}")]
     IdentityFileNotFound(PathBuf),
+    #[error("failed to spawn SSH tunnel supervisor thread: {0}")]
+    ThreadSpawnFailed(String),
 }
 
 #[derive(Default)]
@@ -58,10 +61,12 @@ impl SshTunnelManager {
         );
 
         let worker = Arc::new(TunnelWorker::default());
-        self.active = Some((cfg.clone(), Arc::clone(&worker)));
-        let _ = thread::Builder::new()
+        let bg_worker = Arc::clone(&worker);
+        thread::Builder::new()
             .name("ssh-tunnel".to_string())
-            .spawn(move || worker.run(&ssh_bin, &args, local_port));
+            .spawn(move || bg_worker.run(&ssh_bin, &args, local_port))
+            .map_err(|e| SshTunnelError::ThreadSpawnFailed(e.to_string()))?;
+        self.active = Some((cfg.clone(), worker));
         Ok(())
     }
 
@@ -119,41 +124,46 @@ impl TunnelWorker {
     }
 
     fn wait_for_child_exit(&self, mut child: Child) {
-        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        if self.stopped.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        }
-        *slot = Some(child);
-        while let Some(child) = slot.as_mut() {
-            match child.try_wait() {
-                Ok(None) => {
-                    drop(slot);
-                    thread::sleep(Duration::from_millis(250));
-                    slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
-                    continue;
+        let stderr_thread = child.stderr.take().and_then(|stderr| {
+            thread::Builder::new()
+                .name("ssh-stderr".to_string())
+                .spawn(move || drain_first_diagnostic_line(stderr))
+                .ok()
+        });
+        let exited = {
+            let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stopped.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(slot);
+                if let Some(handle) = stderr_thread {
+                    let _ = handle.join();
                 }
-                Ok(Some(status)) => {
-                    let pid = child.id();
-                    let mut err_text = String::new();
-                    if let Some(mut stderr) = child.stderr.take() {
-                        let _ = stderr.read_to_string(&mut err_text);
-                    }
-                    match err_text
-                        .lines()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty())
-                    {
-                        Some(line) => {
-                            log::warn!("SSH tunnel (pid={pid}) exited with {status}: {line}")
-                        }
-                        None => log::warn!("SSH tunnel (pid={pid}) exited with {status}"),
-                    }
-                }
-                Err(err) => log::warn!("SSH tunnel wait error: {err}"),
+                return;
             }
-            *slot = None;
+            *slot = Some(child);
+            let mut exit_info = None;
+            while let Some(child) = slot.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => {
+                        drop(slot);
+                        thread::sleep(Duration::from_millis(250));
+                        slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    Ok(Some(status)) => exit_info = Some((child.id(), status)),
+                    Err(err) => log::warn!("SSH tunnel wait error: {err}"),
+                }
+                *slot = None;
+            }
+            exit_info
+        };
+        let diag = stderr_thread.and_then(|h| h.join().ok()).flatten();
+        if let Some((pid, status)) = exited {
+            match diag {
+                Some(line) => log::warn!("SSH tunnel (pid={pid}) exited with {status}: {line}"),
+                None => log::warn!("SSH tunnel (pid={pid}) exited with {status}"),
+            }
         }
     }
 
@@ -163,6 +173,29 @@ impl TunnelWorker {
             thread::sleep(Duration::from_millis(200));
         }
     }
+}
+
+fn drain_first_diagnostic_line(reader: impl Read) -> Option<String> {
+    let mut buffered = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut first = None;
+    while first.is_none() {
+        line.clear();
+        let mut limited = (&mut buffered).take(MAX_DIAGNOSTIC_LINE_BYTES as u64);
+        match limited.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    first = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    // Keep draining until EOF so a chatty ssh.exe never blocks on a full OS stderr pipe.
+    let _ = io::copy(&mut buffered, &mut io::sink());
+    first
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
@@ -298,5 +331,15 @@ mod tests {
             find_ssh_binary().is_some(),
             "expected OpenSSH or Git ssh.exe to be discoverable on Windows"
         );
+    }
+
+    #[test]
+    fn drain_first_diagnostic_line_reads_first_non_empty_and_drains_large_stream() {
+        let mut payload = b"\n   \r\nPermission denied (publickey).\n".to_vec();
+        payload.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        let mut cursor = io::Cursor::new(payload);
+        let diag = drain_first_diagnostic_line(&mut cursor);
+        assert_eq!(diag.as_deref(), Some("Permission denied (publickey)."));
+        assert_eq!(cursor.position() as usize, cursor.get_ref().len());
     }
 }

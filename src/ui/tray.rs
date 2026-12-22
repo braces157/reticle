@@ -405,6 +405,7 @@ impl TrayRuntime {
         let Some(manager) = &mut self.registration else {
             return;
         };
+        manager.clear_all();
         let spec = &self.cfg.hotkey;
         let primary_hook = hooked && is_bare_print_screen_spec(spec);
         let id = if primary_hook {

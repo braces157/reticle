@@ -4,7 +4,7 @@ mod url;
 use socks5::Socks5Bridge;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::{ProxyConfig, parse_proxy_config};
 pub use url::{append_query_pairs, form_urlencode, parse_url};
@@ -159,7 +159,7 @@ impl Drop for WinHttpSession {
 struct HttpClientInner {
     proxy: ProxyConfig,
     timeout_ms: i32,
-    session: OnceLock<Result<WinHttpSession, String>>,
+    session: Mutex<Option<Arc<WinHttpSession>>>,
 }
 
 pub struct HttpRequest<'a> {
@@ -186,82 +186,86 @@ impl HttpClient {
             inner: Arc::new(HttpClientInner {
                 proxy,
                 timeout_ms: timeout.as_millis().clamp(1000, 120_000) as i32,
-                session: OnceLock::new(),
+                session: Mutex::new(None),
             }),
         })
     }
 
-    fn session(&self) -> Result<*mut c_void, String> {
-        let res = self.inner.session.get_or_init(|| {
-            let ua_w = to_wide_nul(DEFAULT_USER_AGENT);
-            let (access_type, proxy_w_opt, bypass_w_opt, bridge) = match &self.inner.proxy {
-                ProxyConfig::System => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, None),
-                ProxyConfig::Http(hp) => (
-                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-                    Some(to_wide_nul(hp)),
-                    Some(to_wide_nul("localhost;127.0.0.1;[::1];<local>")),
-                    None,
-                ),
-                ProxyConfig::Socks5 { host, port } => {
-                    let b = Socks5Bridge::start(host.clone(), *port)?;
-                    let addr_w = to_wide_nul(&b.local_addr);
-                    (
-                        WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-                        Some(addr_w),
-                        Some(to_wide_nul("localhost;127.0.0.1;[::1];<local>")),
-                        Some(b),
-                    )
-                }
-            };
-
-            let proxy_ptr = proxy_w_opt
-                .as_ref()
-                .map(|w| PCWSTR(w.as_ptr()))
-                .unwrap_or(PCWSTR::null());
-            let bypass_ptr = bypass_w_opt
-                .as_ref()
-                .map(|w| PCWSTR(w.as_ptr()))
-                .unwrap_or(PCWSTR::null());
-
-            // SAFETY: Valid NUL-terminated UTF-16 strings stay alive across `WinHttpOpen`.
-            let handle = unsafe {
-                WinHttpOpen(PCWSTR(ua_w.as_ptr()), access_type, proxy_ptr, bypass_ptr, 0)
-            };
-            if handle.is_null() {
-                return Err(format!(
-                    "WinHttpOpen failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-
-            let connect_ms = self.inner.timeout_ms.min(10_000);
-            // SAFETY: `handle` is a valid WinHTTP session handle.
-            unsafe {
-                let _ = WinHttpSetTimeouts(
-                    handle,
-                    connect_ms,
-                    connect_ms,
-                    self.inner.timeout_ms,
-                    self.inner.timeout_ms,
-                );
-                let http2_flag: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
-                let _ = WinHttpSetOption(
-                    Some(handle),
-                    WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-                    Some(&http2_flag.to_ne_bytes()),
-                );
-            }
-
-            Ok(WinHttpSession {
-                handle,
-                _bridge: bridge,
-            })
-        });
-
-        match res {
-            Ok(s) => Ok(s.handle),
-            Err(e) => Err(e.clone()),
+    fn session(&self) -> Result<Arc<WinHttpSession>, String> {
+        let mut guard = self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
         }
+
+        let ua_w = to_wide_nul(DEFAULT_USER_AGENT);
+        let (access_type, proxy_w_opt, bypass_w_opt, bridge) = match &self.inner.proxy {
+            ProxyConfig::System => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, None),
+            ProxyConfig::Http(hp) => (
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                Some(to_wide_nul(hp)),
+                Some(to_wide_nul("localhost;127.0.0.1;[::1];<local>")),
+                None,
+            ),
+            ProxyConfig::Socks5 { host, port } => {
+                let b = Socks5Bridge::start(host.clone(), *port)?;
+                let addr_w = to_wide_nul(&b.local_addr);
+                (
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                    Some(addr_w),
+                    Some(to_wide_nul("localhost;127.0.0.1;[::1];<local>")),
+                    Some(b),
+                )
+            }
+        };
+
+        let proxy_ptr = proxy_w_opt
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let bypass_ptr = bypass_w_opt
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+
+        // SAFETY: Valid NUL-terminated UTF-16 strings stay alive across `WinHttpOpen`.
+        let handle = unsafe {
+            WinHttpOpen(PCWSTR(ua_w.as_ptr()), access_type, proxy_ptr, bypass_ptr, 0)
+        };
+        if handle.is_null() {
+            return Err(format!(
+                "WinHttpOpen failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let connect_ms = self.inner.timeout_ms.min(10_000);
+        // SAFETY: `handle` is a valid WinHTTP session handle.
+        unsafe {
+            let _ = WinHttpSetTimeouts(
+                handle,
+                connect_ms,
+                connect_ms,
+                self.inner.timeout_ms,
+                self.inner.timeout_ms,
+            );
+            let http2_flag: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            let _ = WinHttpSetOption(
+                Some(handle),
+                WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                Some(&http2_flag.to_ne_bytes()),
+            );
+        }
+
+        let session = Arc::new(WinHttpSession {
+            handle,
+            _bridge: bridge,
+        });
+        *guard = Some(Arc::clone(&session));
+        Ok(session)
     }
 
     pub fn get(
@@ -296,7 +300,9 @@ impl HttpClient {
             out.extend_from_slice(chunk);
             Ok(())
         })?;
-        Ok((status, String::from_utf8_lossy(&out).into_owned()))
+        let body = String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((status, body))
     }
 
     pub fn send_stream<F>(
@@ -353,7 +359,8 @@ impl HttpClient {
         let path_w = to_wide_nul(&parsed.path_and_query);
 
         // SAFETY: The session outlives the connection and host_w is NUL-terminated.
-        let conn_raw = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+        let conn_raw =
+            unsafe { WinHttpConnect(session.handle, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
         if conn_raw.is_null() {
             return Err(format!(
                 "WinHttpConnect failed: {}",
