@@ -1,13 +1,13 @@
-use super::{SnipOverlaySession, HANDLE_HIT_RADIUS};
+use super::{HANDLE_HIT_RADIUS, SnipOverlaySession};
 use crate::capture::ScreenRect;
 use crate::snip::annotate::paint_op;
 use crate::snip::spotlight::{
-    dim_color, paint_dimmed_surround, paint_selection_size_tag, paint_window_spotlight_frame,
-    paint_window_spotlight_tag, SEL_ACCENT,
+    SEL_ACCENT, dim_color, paint_dimmed_surround, paint_selection_size_tag,
+    paint_window_spotlight_frame, paint_window_spotlight_tag,
 };
 use crate::snip::state::{
-    hit_test_handle, logical_to_phys, monitor_under_point, phys_rect_to_logical,
-    window_under_point, CaptureShape, DragMode, OverlayStage, ResizeHandle, ScreenPt,
+    CaptureShape, DragMode, OverlayStage, ResizeHandle, ScreenPt, hit_test_handle, logical_to_phys,
+    monitor_under_point, phys_rect_to_logical, window_under_point,
 };
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 

@@ -1,14 +1,14 @@
 use crate::capture::CroppedImage;
 use crate::snip::annotate::{AnnotationDoc, AnnotationOp};
-use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    FillRect, GetDC, GetDIBits, GetStockObject, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOCLIP, DT_SINGLELINE, DT_TOP,
-    FF_SWISS, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
+    DT_CALCRECT, DT_LEFT, DT_NOCLIP, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW,
+    FF_SWISS, FW_SEMIBOLD, FillRect, GetDC, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::core::w;
 
 pub fn composite_annotations(cropped: &mut CroppedImage, doc: &AnnotationDoc) {
     if doc.is_empty() || cropped.width == 0 || cropped.height == 0 {

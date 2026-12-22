@@ -1,14 +1,14 @@
-use super::{clamp_opacity, PinRuntimeState};
-use windows::core::HSTRING;
+use super::{PinRuntimeState, clamp_opacity};
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE,
-    LWA_ALPHA, WS_EX_LAYERED,
+    FindWindowW, GWL_EXSTYLE, GetWindowLongW, LWA_ALPHA, SetLayeredWindowAttributes,
+    SetWindowLongW, WS_EX_LAYERED,
 };
+use windows::core::HSTRING;
 
 impl PinRuntimeState {
     pub(super) fn sync_win32_style(&mut self) {

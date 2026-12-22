@@ -1,5 +1,5 @@
 pub(crate) use super::icons::*;
-use crate::snip::annotate::{rgba_to_c32, AnnotationTool, StrokeSize, PALETTE};
+use crate::snip::annotate::{AnnotationTool, PALETTE, StrokeSize, rgba_to_c32};
 use crate::snip::state::{CaptureShape, SnipCommand};
 use crate::ui::theme;
 use egui::{

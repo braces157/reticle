@@ -6,20 +6,20 @@ mod pointer;
 #[cfg(test)]
 mod tests;
 
+use super::win32::{OverlayWindow, initial_cursor_state};
 pub use super::win32::{hide_overlay_viewport, prepare_overlay_window_cloaked};
-use super::win32::{initial_cursor_state, OverlayWindow};
 use crate::capture::{
-    monitor_rects, visible_windows, CroppedImage, ScreenRect, VirtualScreenCapture, WindowCandidate,
+    CroppedImage, ScreenRect, VirtualScreenCapture, WindowCandidate, monitor_rects, visible_windows,
 };
 use crate::snip::annotate::{
-    phys_pt_to_logical, rgba_to_c32, AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation,
-    StrokeSize, PALETTE,
+    AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation, PALETTE, StrokeSize,
+    phys_pt_to_logical, rgba_to_c32,
 };
 use crate::snip::raster::composite_annotations;
 use crate::snip::spotlight::SEL_ACCENT;
 use crate::snip::state::{
-    logical_to_phys, monitor_under_point, window_under_point, CaptureShape, OverlayStage, ScreenPt,
-    SnipCommand, SnipMode,
+    CaptureShape, OverlayStage, ScreenPt, SnipCommand, SnipMode, logical_to_phys,
+    monitor_under_point, window_under_point,
 };
 use crate::snip::toolbar::ModeBarEvent;
 use bars::FloatingBar;

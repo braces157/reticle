@@ -68,7 +68,12 @@ impl SshTunnelManager {
     pub fn stop(&mut self) {
         if let Some((_, worker)) = self.active.take() {
             worker.stopped.store(true, Ordering::Release);
-            if let Some(mut child) = worker.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(mut child) = worker
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let _ = child.kill();
                 let _ = child.wait();
             }

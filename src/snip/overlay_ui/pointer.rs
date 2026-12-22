@@ -1,9 +1,9 @@
-use super::{SnipOverlaySession, HANDLE_HIT_RADIUS};
+use super::{HANDLE_HIT_RADIUS, SnipOverlaySession};
 use crate::capture::ScreenRect;
 use crate::snip::annotate::{AnnotationDoc, AnnotationTool, DraftAnnotation};
 use crate::snip::state::{
-    apply_drag, hit_test_handle, logical_to_phys, phys_rect_to_logical, CaptureShape, DragMode,
-    OverlayStage, ResizeHandle, ScreenPt, SnipCommand,
+    CaptureShape, DragMode, OverlayStage, ResizeHandle, ScreenPt, SnipCommand, apply_drag,
+    hit_test_handle, logical_to_phys, phys_rect_to_logical,
 };
 use egui::{CursorIcon, Pos2, Rect};
 

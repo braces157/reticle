@@ -1,11 +1,11 @@
 use super::SnipOverlaySession;
 use crate::snip::state::{
-    active_monitor_for, compute_actions_bar_pos, compute_draw_bar_pos, compute_mode_bar_pos,
-    phys_rect_to_logical, OverlayStage, SnipCommand,
+    OverlayStage, SnipCommand, active_monitor_for, compute_actions_bar_pos, compute_draw_bar_pos,
+    compute_mode_bar_pos, phys_rect_to_logical,
 };
 use crate::snip::toolbar::{
-    render_actions_bar, render_capture_mode_bar, render_color_size_popover, render_draw_tools_bar,
-    DrawBarEvent, DrawBarViewState, ModeBarEvent,
+    DrawBarEvent, DrawBarViewState, ModeBarEvent, render_actions_bar, render_capture_mode_bar,
+    render_color_size_popover, render_draw_tools_bar,
 };
 use egui::{Area, Id, Order, Pos2, Rect, Vec2};
 
