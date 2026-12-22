@@ -1,5 +1,5 @@
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::GlobalHotKeyManager;
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
@@ -12,8 +12,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -39,154 +39,133 @@ pub fn is_bare_print_screen_spec(spec: &str) -> bool {
 }
 
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, HotkeyError> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
+    parse_shortcut(spec).map(|shortcut| shortcut.hotkey)
+}
+
+pub fn fallback_shortcut_from_spec(spec: &str, id: u32) -> Option<FallbackShortcut> {
+    let shortcut = parse_shortcut(spec).ok()?;
+    Some(FallbackShortcut {
+        id,
+        vk: shortcut.vk,
+        modifiers: shortcut.modifiers,
+    })
+}
+
+struct ParsedShortcut {
+    hotkey: HotKey,
+    vk: u32,
+    modifiers: u32,
+}
+
+fn parse_shortcut(spec: &str) -> Result<ParsedShortcut, HotkeyError> {
+    if spec.trim().is_empty() {
         return Err(HotkeyError::Empty);
     }
 
-    let mut modifiers = Modifiers::empty();
-    let mut key_code: Option<Code> = None;
-
-    for raw_part in trimmed.split('+') {
-        let part = raw_part.trim();
-        if part.is_empty() {
-            return Err(HotkeyError::UnknownToken {
-                spec: spec.to_string(),
-                token: String::new(),
-            });
-        }
-        let upper = part.to_ascii_uppercase();
-        match upper.as_str() {
-            "CTRL" | "CONTROL" => modifiers |= Modifiers::CONTROL,
-            "SHIFT" => modifiers |= Modifiers::SHIFT,
-            "ALT" => modifiers |= Modifiers::ALT,
-            "SUPER" | "WIN" | "META" | "CMD" => modifiers |= Modifiers::META,
-            other => {
-                let code = parse_key_code(other).ok_or_else(|| HotkeyError::UnknownToken {
+    let mut mods = Modifiers::empty();
+    let mut modifiers = 0;
+    let mut key = None;
+    for part in spec.split('+').map(str::trim) {
+        let (modifier, flag) = match part.to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" => (Modifiers::CONTROL, MOD_CONTROL),
+            "SHIFT" => (Modifiers::SHIFT, MOD_SHIFT),
+            "ALT" => (Modifiers::ALT, MOD_ALT),
+            "SUPER" | "WIN" | "META" | "CMD" => (Modifiers::META, MOD_WIN),
+            token => {
+                let parsed = parse_key_token(token).ok_or_else(|| HotkeyError::UnknownToken {
                     spec: spec.to_string(),
                     token: part.to_string(),
                 })?;
-                if key_code.is_some() {
+                if key.replace(parsed).is_some() {
                     return Err(HotkeyError::MultipleKeys {
                         spec: spec.to_string(),
                     });
                 }
-                key_code = Some(code);
+                continue;
             }
-        }
+        };
+        mods |= modifier;
+        modifiers |= flag.0;
     }
-
-    let code = key_code.ok_or_else(|| HotkeyError::MissingKey {
+    let (code, vk) = key.ok_or_else(|| HotkeyError::MissingKey {
         spec: spec.to_string(),
     })?;
-    let mods = if modifiers.is_empty() {
-        None
-    } else {
-        Some(modifiers)
-    };
-    Ok(HotKey::new(mods, code))
+    Ok(ParsedShortcut {
+        hotkey: HotKey::new(Some(mods), code),
+        vk,
+        modifiers,
+    })
 }
 
-fn parse_key_code(token: &str) -> Option<Code> {
-    match token {
-        "A" => Some(Code::KeyA),
-        "B" => Some(Code::KeyB),
-        "C" => Some(Code::KeyC),
-        "D" => Some(Code::KeyD),
-        "E" => Some(Code::KeyE),
-        "F" => Some(Code::KeyF),
-        "G" => Some(Code::KeyG),
-        "H" => Some(Code::KeyH),
-        "I" => Some(Code::KeyI),
-        "J" => Some(Code::KeyJ),
-        "K" => Some(Code::KeyK),
-        "L" => Some(Code::KeyL),
-        "M" => Some(Code::KeyM),
-        "N" => Some(Code::KeyN),
-        "O" => Some(Code::KeyO),
-        "P" => Some(Code::KeyP),
-        "Q" => Some(Code::KeyQ),
-        "R" => Some(Code::KeyR),
-        "S" => Some(Code::KeyS),
-        "T" => Some(Code::KeyT),
-        "U" => Some(Code::KeyU),
-        "V" => Some(Code::KeyV),
-        "W" => Some(Code::KeyW),
-        "X" => Some(Code::KeyX),
-        "Y" => Some(Code::KeyY),
-        "Z" => Some(Code::KeyZ),
-        "0" | "DIGIT0" => Some(Code::Digit0),
-        "1" | "DIGIT1" => Some(Code::Digit1),
-        "2" | "DIGIT2" => Some(Code::Digit2),
-        "3" | "DIGIT3" => Some(Code::Digit3),
-        "4" | "DIGIT4" => Some(Code::Digit4),
-        "5" | "DIGIT5" => Some(Code::Digit5),
-        "6" | "DIGIT6" => Some(Code::Digit6),
-        "7" | "DIGIT7" => Some(Code::Digit7),
-        "8" | "DIGIT8" => Some(Code::Digit8),
-        "9" | "DIGIT9" => Some(Code::Digit9),
-        "F1" => Some(Code::F1),
-        "F2" => Some(Code::F2),
-        "F3" => Some(Code::F3),
-        "F4" => Some(Code::F4),
-        "F5" => Some(Code::F5),
-        "F6" => Some(Code::F6),
-        "F7" => Some(Code::F7),
-        "F8" => Some(Code::F8),
-        "F9" => Some(Code::F9),
-        "F10" => Some(Code::F10),
-        "F11" => Some(Code::F11),
-        "F12" => Some(Code::F12),
-        "SPACE" => Some(Code::Space),
-        "TAB" => Some(Code::Tab),
-        "ENTER" | "RETURN" => Some(Code::Enter),
-        "BACKSPACE" => Some(Code::Backspace),
-        "INSERT" => Some(Code::Insert),
-        "DELETE" | "DEL" => Some(Code::Delete),
-        "HOME" => Some(Code::Home),
-        "END" => Some(Code::End),
-        "PAGEUP" => Some(Code::PageUp),
-        "PAGEDOWN" => Some(Code::PageDown),
-        "PRINTSCREEN" | "PRTSC" => Some(Code::PrintScreen),
-        _ => None,
+fn parse_key_token(token: &str) -> Option<(Code, u32)> {
+    use Code::*;
+    const LETTERS: [Code; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    const DIGITS: [Code; 10] = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    const FUNCTIONS: [Code; 24] = [
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+        F21, F22, F23, F24,
+    ];
+
+    if let [letter @ b'A'..=b'Z'] = *token.as_bytes() {
+        return Some((LETTERS[(letter - b'A') as usize], u32::from(letter)));
     }
+    if let [digit @ b'0'..=b'9'] = *token.strip_prefix("DIGIT").unwrap_or(token).as_bytes() {
+        return Some((DIGITS[(digit - b'0') as usize], u32::from(digit)));
+    }
+    if let Some(number) = token.strip_prefix('F') {
+        let index = number.parse::<u32>().ok()?.checked_sub(1)?;
+        return Some((*FUNCTIONS.get(index as usize)?, 0x70 + index));
+    }
+    Some(match token {
+        "SPACE" => (Space, 0x20),
+        "TAB" => (Tab, 0x09),
+        "ENTER" | "RETURN" => (Enter, 0x0D),
+        "BACKSPACE" => (Backspace, 0x08),
+        "INSERT" => (Insert, 0x2D),
+        "DELETE" | "DEL" => (Delete, 0x2E),
+        "HOME" => (Home, 0x24),
+        "END" => (End, 0x23),
+        "PAGEUP" => (PageUp, 0x21),
+        "PAGEDOWN" => (PageDown, 0x22),
+        "PRINTSCREEN" | "PRTSC" => (PrintScreen, u32::from(VK_SNAPSHOT.0)),
+        _ => return None,
+    })
 }
 
-pub fn fallback_shortcut_from_spec(spec: &str, id: u32) -> Option<FallbackShortcut> {
-    let mut modifiers = 0u32;
-    let mut vk = None;
-    for raw in spec.trim().split('+') {
-        let part = raw.trim().to_ascii_uppercase();
-        match part.as_str() {
-            "CTRL" | "CONTROL" => modifiers |= MOD_CONTROL.0,
-            "SHIFT" => modifiers |= MOD_SHIFT.0,
-            "ALT" => modifiers |= MOD_ALT.0,
-            "SUPER" | "WIN" | "META" | "CMD" => modifiers |= MOD_WIN.0,
-            "SPACE" => vk = Some(0x20),
-            "TAB" => vk = Some(0x09),
-            "ENTER" | "RETURN" => vk = Some(0x0D),
-            "PRINTSCREEN" | "PRTSC" => vk = Some(u32::from(VK_SNAPSHOT.0)),
-            token if token.strip_prefix('F').is_some_and(|n| n.parse::<u32>().is_ok_and(|n| (1..=24).contains(&n))) => {
-                vk = token.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).map(|n| 0x70 + n - 1);
-            }
-            _ if part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase() => {
-                vk = Some(part.as_bytes()[0] as u32)
-            }
-            _ if part.len() == 1 && part.as_bytes()[0].is_ascii_digit() => {
-                vk = Some(part.as_bytes()[0] as u32)
-            }
-            _ => return None,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    Primary = 0,
+    QuickCopy = 1,
+    QuickTranslate = 2,
+    QuickAsk = 3,
+}
+
+impl HotkeySlot {
+    const ALL: [Self; 4] = [
+        Self::Primary,
+        Self::QuickCopy,
+        Self::QuickTranslate,
+        Self::QuickAsk,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "primary snip",
+            Self::QuickCopy => "fast copy",
+            Self::QuickTranslate => "quick translate",
+            Self::QuickAsk => "quick ask",
         }
     }
-    vk.map(|vk| FallbackShortcut { id, vk, modifiers })
 }
 
 pub struct HotkeyRegistration {
     manager: GlobalHotKeyManager,
-    active: Option<HotKey>,
-    quick_copy: Option<HotKey>,
-    secondary: Option<HotKey>,
-    quick_ask: Option<HotKey>,
+    slots: [Option<HotKey>; 4],
 }
 
 impl HotkeyRegistration {
@@ -195,153 +174,88 @@ impl HotkeyRegistration {
             GlobalHotKeyManager::new().map_err(|e| HotkeyError::ManagerInit(e.to_string()))?;
         Ok(Self {
             manager,
-            active: None,
-            quick_copy: None,
-            secondary: None,
-            quick_ask: None,
+            slots: [None; 4],
         })
     }
 
-    pub fn clear_primary(&mut self) {
-        if let Some(prev) = self.active.take() {
+    fn clear_slot(&mut self, slot: HotkeySlot) {
+        if let Some(prev) = self.slots[slot as usize].take() {
             let _ = self.manager.unregister(prev);
         }
     }
 
-    pub fn clear_quick_copy(&mut self) {
-        if let Some(prev) = self.quick_copy.take() {
-            let _ = self.manager.unregister(prev);
-        }
-    }
-
-    pub fn register_from_str(&mut self, spec: &str) -> Result<HotKey, HotkeyError> {
-        let hotkey = parse_hotkey(spec)?;
-        if let Some(prev) = self.active.take() {
-            let _ = self.manager.unregister(prev);
+    fn register_slot(
+        &mut self,
+        slot: HotkeySlot,
+        spec: Option<&str>,
+    ) -> Result<Option<HotKey>, HotkeyError> {
+        let (raw, hotkey) = if slot == HotkeySlot::Primary {
+            let raw = spec.unwrap_or_default();
+            let key = parse_hotkey(raw)?;
+            self.clear_slot(slot);
+            (raw, key)
+        } else {
+            self.clear_slot(slot);
+            let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            (raw, parse_hotkey(raw)?)
+        };
+        let failed = |reason| HotkeyError::RegistrationFailed {
+            spec: raw.to_string(),
+            reason,
+        };
+        for other in HotkeySlot::ALL {
+            if self.slots[other as usize] == Some(hotkey) {
+                return Err(failed(format!("matches the {} hotkey", other.label())));
+            }
         }
         self.manager
             .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: spec.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.active = Some(hotkey);
-        Ok(hotkey)
+            .map_err(|e| failed(e.to_string()))?;
+        self.slots[slot as usize] = Some(hotkey);
+        Ok(Some(hotkey))
+    }
+
+    pub fn clear_primary(&mut self) {
+        self.clear_slot(HotkeySlot::Primary);
+    }
+
+    pub fn clear_quick_copy(&mut self) {
+        self.clear_slot(HotkeySlot::QuickCopy);
+    }
+
+    pub fn register_from_str(&mut self, spec: &str) -> Result<HotKey, HotkeyError> {
+        self.register_slot(HotkeySlot::Primary, Some(spec))?
+            .ok_or(HotkeyError::Empty)
     }
 
     pub fn register_quick_copy_from_str(
         &mut self,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
-        if let Some(prev) = self.quick_copy.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let hotkey = parse_hotkey(raw)?;
-        if self.active.is_some_and(|primary| primary == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the primary snip hotkey".to_string(),
-            });
-        }
-        self.manager
-            .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.quick_copy = Some(hotkey);
-        Ok(Some(hotkey))
+        self.register_slot(HotkeySlot::QuickCopy, spec)
     }
 
     pub fn register_secondary_from_str(
         &mut self,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
-        if let Some(prev) = self.secondary.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let hotkey = parse_hotkey(raw)?;
-        if self.active.is_some_and(|primary| primary == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the primary snip hotkey".to_string(),
-            });
-        }
-        if self.quick_copy.is_some_and(|qc| qc == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the fast copy hotkey".to_string(),
-            });
-        }
-        self.manager
-            .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.secondary = Some(hotkey);
-        Ok(Some(hotkey))
+        self.register_slot(HotkeySlot::QuickTranslate, spec)
     }
 
     pub fn register_quick_ask_from_str(
         &mut self,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
-        if let Some(prev) = self.quick_ask.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let hotkey = parse_hotkey(raw)?;
-        if self.active.is_some_and(|primary| primary == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the primary snip hotkey".to_string(),
-            });
-        }
-        if self.quick_copy.is_some_and(|qc| qc == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the fast copy hotkey".to_string(),
-            });
-        }
-        if self.secondary.is_some_and(|sec| sec == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the quick translate hotkey".to_string(),
-            });
-        }
-        self.manager
-            .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.quick_ask = Some(hotkey);
-        Ok(Some(hotkey))
+        self.register_slot(HotkeySlot::QuickAsk, spec)
     }
 }
 
 impl Drop for HotkeyRegistration {
     fn drop(&mut self) {
-        if let Some(prev) = self.active.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        if let Some(prev) = self.quick_copy.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        if let Some(prev) = self.secondary.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        if let Some(prev) = self.quick_ask.take() {
-            let _ = self.manager.unregister(prev);
+        for slot in HotkeySlot::ALL {
+            self.clear_slot(slot);
         }
     }
 }
@@ -377,11 +291,7 @@ thread_local! {
 
 static SHORTCUT_DELIVERY_LOG: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
 
-fn claim_shortcut_delivery_at(
-    log: &mut HashMap<u32, Instant>,
-    id: u32,
-    now: Instant,
-) -> bool {
+fn claim_shortcut_delivery_at(log: &mut HashMap<u32, Instant>, id: u32, now: Instant) -> bool {
     if log
         .get(&id)
         .is_some_and(|at| now.saturating_duration_since(*at) < SHORTCUT_DEDUP_WINDOW)
@@ -401,7 +311,8 @@ fn claim_shortcut_delivery_nonblocking(id: u32) -> bool {
 }
 
 fn fallback_modifier_match(required: u32, flags: u32) -> bool {
-    let alt = (flags & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+    let alt =
+        (flags & LLKHF_ALTDOWN.0) != 0 || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
     let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
     let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
     let win = unsafe {
@@ -413,17 +324,15 @@ fn fallback_modifier_match(required: u32, flags: u32) -> bool {
         && (required & MOD_WIN.0 != 0) == win
 }
 
-unsafe extern "system" fn shortcut_hook_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn shortcut_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         // SAFETY: WH_KEYBOARD_LL provides a KBDLLHOOKSTRUCT for HC_ACTION callbacks.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let msg = wparam.0 as u32;
         SHORTCUT_HOOK_STATE.with(|slot| {
-            let Ok(mut guard) = slot.try_borrow_mut() else { return };
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return;
+            };
             let Some(state) = guard.as_mut() else { return };
             if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
                 state.held_vks.remove(&kb.vkCode);
@@ -436,8 +345,9 @@ unsafe extern "system" fn shortcut_hook_proc(
                 .bindings
                 .iter()
                 .filter_map(|binding| {
-                    (binding.vk == kb.vkCode && fallback_modifier_match(binding.modifiers, kb.flags.0))
-                        .then_some(binding.id)
+                    (binding.vk == kb.vkCode
+                        && fallback_modifier_match(binding.modifiers, kb.flags.0))
+                    .then_some(binding.id)
                 })
                 .collect();
             for id in ids {
@@ -472,12 +382,16 @@ impl ShortcutFallbackHook {
             });
         });
         // SAFETY: Installs the hook on this tray thread, which pumps Win32 messages for its lifetime.
-        let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(shortcut_hook_proc), None, 0) }
-            .map_err(|err| {
-                SHORTCUT_HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
-                HotkeyError::PrintScreenHookFailed(err.to_string())
-            })?;
-        Ok(Self { handle, _not_send: PhantomData })
+        let handle =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(shortcut_hook_proc), None, 0) }
+                .map_err(|err| {
+                    SHORTCUT_HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
+                    HotkeyError::PrintScreenHookFailed(err.to_string())
+                })?;
+        Ok(Self {
+            handle,
+            _not_send: PhantomData,
+        })
     }
 
     pub fn update(&mut self, bindings: Vec<FallbackShortcut>) {
@@ -626,15 +540,16 @@ impl PrintScreenHook {
 
         // SAFETY: `print_screen_hook_proc` is a valid low-level keyboard hook callback,
         // and this thread pumps Win32 messages via `GetMessageW`.
-        let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(print_screen_hook_proc), None, 0) }
-            .map_err(|err| {
-                PRINT_SCREEN_STATE.with(|cell| {
-                    let mut state = cell.borrow_mut();
-                    state.swallowed = false;
-                    state.on_trigger = None;
-                });
-                HotkeyError::PrintScreenHookFailed(err.to_string())
-            })?;
+        let handle =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(print_screen_hook_proc), None, 0) }
+                .map_err(|err| {
+                    PRINT_SCREEN_STATE.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        state.swallowed = false;
+                        state.on_trigger = None;
+                    });
+                    HotkeyError::PrintScreenHookFailed(err.to_string())
+                })?;
 
         Ok(Self {
             handle,
@@ -703,6 +618,55 @@ mod tests {
     }
 
     #[test]
+    fn fallback_and_native_share_keys_and_modifiers() {
+        for (token, code, vk) in [
+            ("DIGIT0", Code::Digit0, 0x30),
+            ("DELETE", Code::Delete, 0x2E),
+            ("HOME", Code::Home, 0x24),
+            ("F12", Code::F12, 0x7B),
+            ("PRTSC", Code::PrintScreen, 0x2C),
+            ("F24", Code::F24, 0x87),
+            ("Z", Code::KeyZ, 0x5A),
+            ("pagedown", Code::PageDown, 0x22),
+        ] {
+            let spec = format!("control + Win + {token}");
+            assert_eq!(
+                parse_hotkey(&spec).unwrap(),
+                HotKey::new(Some(Modifiers::CONTROL | Modifiers::META), code)
+            );
+            let fallback = fallback_shortcut_from_spec(&spec, 12).unwrap();
+            assert_eq!(
+                (fallback.id, fallback.vk, fallback.modifiers),
+                (12, vk, MOD_CONTROL.0 | MOD_WIN.0)
+            );
+        }
+        for invalid in ["A+B", "CTRL", "F0", "F25", "DIGITA"] {
+            assert!(parse_hotkey(invalid).is_err());
+            assert!(fallback_shortcut_from_spec(invalid, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn reports_conflicts_between_all_slots() {
+        let mut reg = HotkeyRegistration::new().unwrap();
+        for occupied in HotkeySlot::ALL {
+            reg.slots[occupied as usize] = Some(parse_hotkey("Ctrl+A").unwrap());
+            for target in HotkeySlot::ALL {
+                if occupied != target {
+                    assert_eq!(
+                        reg.register_slot(target, Some("Control+a")),
+                        Err(HotkeyError::RegistrationFailed {
+                            spec: "Control+a".into(),
+                            reason: format!("matches the {} hotkey", occupied.label()),
+                        })
+                    );
+                }
+            }
+            reg.slots[occupied as usize] = None;
+        }
+    }
+
+    #[test]
     fn detects_bare_print_screen_spec() {
         assert!(is_bare_print_screen_spec("PrintScreen"));
         assert!(is_bare_print_screen_spec(" prtsc "));
@@ -714,22 +678,18 @@ mod tests {
     fn print_screen_classifier_swallows_bare_press_repeat_and_release() {
         let prtsc = u32::from(VK_SNAPSHOT.0);
 
-        // Initial bare press triggers and swallows.
         assert_eq!(
             classify_print_screen_event(prtsc, WM_KEYDOWN, false, false),
             (PrintScreenAction::SwallowAndTrigger, true)
         );
-        // Auto-repeat while held swallows without re-triggering.
         assert_eq!(
             classify_print_screen_event(prtsc, WM_KEYDOWN, false, true),
             (PrintScreenAction::SwallowOnly, true)
         );
-        // Matching release swallows so Windows Snipping Tool does not fire on key-up.
         assert_eq!(
             classify_print_screen_event(prtsc, WM_KEYUP, false, true),
             (PrintScreenAction::SwallowOnly, false)
         );
-        // Straggling key-up when not swallowed passes through.
         assert_eq!(
             classify_print_screen_event(prtsc, WM_KEYUP, false, false),
             (PrintScreenAction::PassThrough, false)
@@ -740,7 +700,6 @@ mod tests {
     fn print_screen_classifier_preserves_modifier_combos_and_other_keys() {
         let prtsc = u32::from(VK_SNAPSHOT.0);
 
-        // Alt+PrtSc / Win+PrtSc passes through both down and up.
         assert_eq!(
             classify_print_screen_event(prtsc, WM_SYSKEYDOWN, true, false),
             (PrintScreenAction::PassThrough, false)
@@ -750,7 +709,6 @@ mod tests {
             (PrintScreenAction::PassThrough, false)
         );
 
-        // Unrelated keys never alter swallowed state.
         assert_eq!(
             classify_print_screen_event(0x41, WM_KEYDOWN, false, true),
             (PrintScreenAction::PassThrough, true)
