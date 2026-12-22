@@ -1004,11 +1004,13 @@ fn render_output(ui: &mut egui::Ui, output: &SnipOutput, is_explain: bool) {
         }
     }
 
-    if !is_explain
+    if (!is_explain || output.primary_text.is_empty())
         && let Some(ref raw_ocr) = output.original_text
         && !raw_ocr.trim().is_empty()
     {
-        ui.add_space(16.0);
+        if !output.primary_text.is_empty() {
+            ui.add_space(16.0);
+        }
         Frame::new()
             .fill(theme::BG_CARD)
             .corner_radius(CornerRadius::same(theme::RADIUS_MD))

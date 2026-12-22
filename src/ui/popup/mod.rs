@@ -978,7 +978,7 @@ impl SnipPopupApp {
     }
 
     pub(crate) fn copy_to_clipboard(ctx: &egui::Context, text: &str) {
-        if clipboard::copy_text(text).is_ok() {
+        if cfg!(not(test)) && clipboard::copy_text(text).is_ok() {
             return;
         }
         ctx.copy_text(text.to_string());
@@ -1314,6 +1314,8 @@ mod tests {
             user_edited: false,
             is_formatted_view: false,
         };
+        app.apply_ai_ocr_delta(&ctx, "`inline");
+        assert!(matches!(&app.content, PopupContent::Ocr { text, .. } if text == "`inline"));
         app.apply_ai_ocr_delta(&ctx, "NO_TEXT_DETECTED_EXTRA");
         assert!(
             matches!(&app.content, PopupContent::Ocr { text, .. } if text == "NO_TEXT_DETECTED_EXTRA")
@@ -1432,6 +1434,45 @@ mod tests {
                 },
                 ..
             } if title == "OCR Failed" && message.contains("503 Unavailable")
+        ));
+
+        // Case 3: partial AI delta arrives, then AI fails before local OCR finishes ->
+        // partial unedited text is cleared and local OCR rescues the card.
+        app.ocr_copy_request_id = 12;
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 12,
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            local_ocr_pending: true,
+            pending_ai_error: None,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_delta(&ctx, "partial");
+        assert!(matches!(&app.content, PopupContent::Ocr { text, .. } if text == "partial"));
+        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("reset".into())));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Ocr {
+                text,
+                ai_enhancing: false,
+                local_ocr_pending: true,
+                pending_ai_error: Some(SnipError::ProviderFailed(_)),
+                ..
+            } if text.is_empty()
+        ));
+        app.present_ocr_result(&ctx, rect, 12, Ok("rescued after partial".into()));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Ocr {
+                text,
+                local_ocr_pending: false,
+                pending_ai_error: None,
+                ..
+            } if text == "rescued after partial"
         ));
     }
 

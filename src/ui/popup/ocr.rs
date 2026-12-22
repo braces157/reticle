@@ -32,7 +32,11 @@ fn is_no_text_sentinel_prefix(text: &str) -> bool {
 }
 
 fn should_suppress_ocr_stream_delta(raw_stream: &str, cleaned: &str) -> bool {
-    if raw_stream.trim_start().starts_with('`') && !raw_stream.contains('\n') {
+    let trimmed = raw_stream.trim_start();
+    if (trimmed.starts_with("```")
+        || trimmed.chars().all(|c| c == '`' || c.is_whitespace()))
+        && !raw_stream.contains('\n')
+    {
         return true;
     }
     cleaned.is_empty() || is_no_text_sentinel_prefix(cleaned)
@@ -123,6 +127,7 @@ impl SnipPopupApp {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(trimmed) = trimmed {
+                *pending_ai_error = None;
                 if raw_text.is_empty() {
                     raw_text.push_str(trimmed);
                 }
@@ -132,7 +137,6 @@ impl SnipPopupApp {
                     *format_kind = preview.kind;
                     *format_badge = preview.badge;
                     *is_formatted_view = preview.badge.is_some();
-                    *pending_ai_error = None;
                     Self::copy_to_clipboard(ctx, text);
                     self.copied_at = Some(Instant::now());
                     let height = window::estimate_ocr_height(text);
@@ -353,7 +357,8 @@ impl SnipPopupApp {
                         let height = window::estimate_ocr_height(text);
                         self.sync_measured_height(ctx, height);
                         None
-                    } else if text.trim().is_empty() {
+                    } else {
+                        text.clear();
                         let err = other.err();
                         if *local_ocr_pending {
                             *pending_ai_error = Some(err.unwrap_or(SnipError::NoTextDetected));
@@ -361,8 +366,6 @@ impl SnipPopupApp {
                         } else {
                             Some(err)
                         }
-                    } else {
-                        None
                     }
                 }
             }

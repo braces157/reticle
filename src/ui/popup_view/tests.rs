@@ -684,3 +684,38 @@ fn quick_ask_multiturn_thread_with_preview_and_composer_stays_within_bounds() {
         app.current_height
     );
 }
+
+#[test]
+fn explain_fallback_renders_local_ocr_below_warning() {
+    let ctx = egui::Context::default();
+    let (mut app, _rt) = test_popup_with_error(&ctx);
+    app.active_action = SnipAction::ExplainCode;
+    app.content = PopupContent::Result {
+        output: SnipOutput {
+            primary_text: String::new(),
+            original_text: Some("local fallback text".into()),
+            detected_language: None,
+            provider_label: "OpenAI".into(),
+            warning: Some("Vision model detected no text. Showing local OCR text below.".into()),
+            is_markdown: false,
+        },
+        is_streaming: false,
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(POPUP_WIDTH, 320.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    out.textures_delta.clear();
+    let has_fallback_text = out.shapes.iter().any(|s| match &s.shape {
+        egui::epaint::Shape::Text(t) => t.galley.text().contains("local fallback text"),
+        _ => false,
+    });
+    assert!(
+        has_fallback_text,
+        "Explain Code fallback must render local OCR text below the warning banner"
+    );
+}
