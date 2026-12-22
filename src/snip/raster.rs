@@ -10,7 +10,6 @@ use windows::Win32::Graphics::Gdi::{
     FF_SWISS, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 
-/// Flattens all vector, mosaic, and text annotations directly onto `cropped.rgba` in-place.
 pub fn composite_annotations(cropped: &mut CroppedImage, doc: &AnnotationDoc) {
     if doc.is_empty() {
         return;
@@ -204,7 +203,6 @@ fn draw_rect_stroke(
     let max_x = ((x2 + margin).ceil() as i32).clamp(0, max_w);
     let min_y = ((y1 - margin).floor() as i32).clamp(0, max_h);
     let max_y = ((y2 + margin).ceil() as i32).clamp(0, max_h);
-    // Skip empty interior pixels completely for large rectangles.
     let inner_x0 = (x1 + margin).ceil() as i32;
     let inner_x1 = (x2 - margin).floor() as i32;
     let inner_y0 = (y1 + margin).ceil() as i32;

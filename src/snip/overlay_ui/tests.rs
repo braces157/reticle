@@ -8,6 +8,102 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 #[test]
+fn adjustment_shortcuts_dispatch_commands_and_toggle_each_tool() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+    session.finish_selection(session.capture.bounds());
+    for (key, modifiers, command) in [
+        (Key::Enter, Modifiers::NONE, SnipCommand::CopyImage),
+        (Key::C, Modifiers::CTRL, SnipCommand::CopyImage),
+        (Key::S, Modifiers::CTRL, SnipCommand::SavePng),
+        (Key::P, Modifiers::NONE, SnipCommand::PinToScreen),
+        (Key::O, Modifiers::NONE, SnipCommand::OcrCopy),
+        (Key::T, Modifiers::NONE, SnipCommand::Translate),
+        (Key::Q, Modifiers::NONE, SnipCommand::QuickAsk),
+        (Key::E, Modifiers::NONE, SnipCommand::ExplainCode),
+        (Key::Escape, Modifiers::NONE, SnipCommand::Cancel),
+    ] {
+        assert_eq!(press_key(&ctx, &mut session, key, modifiers), Some(command));
+    }
+    for (key, tool) in [
+        (Key::Num1, AnnotationTool::Rect),
+        (Key::Num2, AnnotationTool::Arrow),
+        (Key::Num3, AnnotationTool::Pen),
+        (Key::Num4, AnnotationTool::Highlight),
+        (Key::Num5, AnnotationTool::Mosaic),
+        (Key::Num6, AnnotationTool::Text),
+    ] {
+        assert_eq!(press_key(&ctx, &mut session, key, Modifiers::NONE), None);
+        assert_eq!(session.active_tool, Some(tool));
+        assert_eq!(press_key(&ctx, &mut session, key, Modifiers::NONE), None);
+        assert_eq!(session.active_tool, None);
+    }
+}
+
+#[test]
+fn nudge_clamps_and_drawing_suppresses_keyboard_commands() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+    let rect = ScreenRect {
+        x: 4,
+        y: 5,
+        width: 120,
+        height: 60,
+    };
+    session.finish_selection(rect);
+    press_key(&ctx, &mut session, Key::ArrowLeft, Modifiers::SHIFT);
+    press_key(&ctx, &mut session, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(
+        session.stage.selection_rect(),
+        Some(ScreenRect { x: 0, y: 6, ..rect })
+    );
+
+    session.active_tool = Some(AnnotationTool::Pen);
+    session.begin_tool_at(AnnotationTool::Pen, ScreenPt { x: 20, y: 30 });
+    assert_eq!(
+        press_key(&ctx, &mut session, Key::Enter, Modifiers::NONE),
+        None
+    );
+    assert_eq!(session.handle_secondary_click(), None);
+    assert!(session.in_progress.is_none());
+    assert_eq!(session.active_tool, Some(AnnotationTool::Pen));
+    assert_eq!(session.handle_secondary_click(), None);
+    assert_eq!(session.active_tool, None);
+    assert!(session.stage.is_adjusting());
+    assert_eq!(session.handle_secondary_click(), None);
+    assert_eq!(session.stage, OverlayStage::Idle);
+    assert_eq!(session.handle_secondary_click(), Some(SnipCommand::Cancel));
+}
+
+#[test]
+fn floating_controls_follow_selection_and_draft_state() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+    let render = |session: &mut SnipOverlaySession| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 540.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| assert!(session.render_canvas(ui).is_none()));
+        out.textures_delta.clear();
+    };
+    render(&mut session);
+    assert!(session.mode_bar.rect.is_some());
+    session.finish_selection(session.capture.bounds());
+    session.color_popover_open = true;
+    render(&mut session);
+    assert!(session.mode_bar.rect.is_none());
+    assert!(session.actions_bar.rect.is_some());
+    assert!(session.draw_bar.rect.is_some());
+    assert!(session.color_popover.rect.is_some());
+    session.begin_tool_at(AnnotationTool::Rect, ScreenPt { x: 40, y: 60 });
+    session.render_adjusting_toolbars(&ctx, Rect::NOTHING);
+    assert!(session.actions_bar.rect.is_none());
+    assert!(session.draw_bar.rect.is_none());
+    assert!(session.color_popover.rect.is_none());
+}
+
+#[test]
 fn hidden_and_active_overlay_builders_never_trigger_window_recreation() {
     let mut hidden = SnipOverlaySession::hidden_viewport_builder();
     let active = SnipOverlaySession::active_viewport_builder();

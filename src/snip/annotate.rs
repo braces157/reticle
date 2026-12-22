@@ -213,7 +213,6 @@ impl AnnotationDoc {
     }
 }
 
-/// Converts a single physical virtual-screen point to logical egui canvas coordinates.
 pub fn phys_pt_to_logical(pt: ScreenPt, canvas: Rect, bounds: ScreenRect) -> Pos2 {
     if bounds.width <= 0 || bounds.height <= 0 {
         return canvas.min;
@@ -226,7 +225,6 @@ pub fn phys_pt_to_logical(pt: ScreenPt, canvas: Rect, bounds: ScreenRect) -> Pos
     )
 }
 
-/// Renders an annotation op live onto the frozen overlay canvas (clipped to `sel_logical`).
 pub fn paint_op(
     painter: &Painter,
     op: &AnnotationOp,
