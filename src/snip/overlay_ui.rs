@@ -1,33 +1,32 @@
+mod bars;
 mod keyboard;
+mod paint;
 mod pointer;
 
+#[cfg(test)]
+mod tests;
+
+pub use super::win32::{hide_overlay_viewport, prepare_overlay_window_cloaked};
+use super::win32::{initial_cursor_state, OverlayWindow};
 use crate::capture::{
     monitor_rects, visible_windows, CroppedImage, ScreenRect, VirtualScreenCapture, WindowCandidate,
 };
 use crate::snip::annotate::{
-    paint_op, phys_pt_to_logical, rgba_to_c32, AnnotationDoc, AnnotationOp, AnnotationTool,
-    DraftAnnotation, StrokeSize, PALETTE,
+    phys_pt_to_logical, rgba_to_c32, AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation,
+    StrokeSize, PALETTE,
 };
 use crate::snip::raster::composite_annotations;
+use crate::snip::spotlight::SEL_ACCENT;
 use crate::snip::state::{
-    active_monitor_for, compute_actions_bar_pos, compute_draw_bar_pos,
-    compute_mode_bar_pos, hit_test_handle, logical_to_phys, monitor_under_point,
-    phys_rect_to_logical, window_under_point, CaptureShape, DragMode, OverlayStage, ResizeHandle,
-    ScreenPt, SnipCommand, SnipMode,
+    logical_to_phys, monitor_under_point, window_under_point, CaptureShape, OverlayStage, ScreenPt,
+    SnipCommand, SnipMode,
 };
-use crate::snip::toolbar::{
-    dim_color, paint_dimmed_surround, paint_selection_size_tag, paint_window_spotlight_frame,
-    paint_window_spotlight_tag, render_actions_bar, render_capture_mode_bar,
-    render_color_size_popover, render_draw_tools_bar, DrawBarEvent, DrawBarViewState, ModeBarEvent,
-    SEL_ACCENT,
-};
+use crate::snip::toolbar::ModeBarEvent;
+use bars::FloatingBar;
 use egui::{
-    Area, Color32, CornerRadius, FontId, Frame, Id, Key, Margin,
-    Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
-    TextureOptions, Vec2, ViewportBuilder, ViewportId,
+    Area, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Order, Pos2, Rect, Sense, Stroke,
+    TextEdit, TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
-pub use super::win32::{hide_overlay_viewport, prepare_overlay_window_cloaked};
-use super::win32::{initial_cursor_state, OverlayWindow};
 
 pub const OVERLAY_VIEWPORT_TITLE: &str = "SnipToolOverlayViewport";
 
@@ -67,20 +66,12 @@ pub struct SnipOverlaySession {
     window: OverlayWindow,
     active_idle_monitor: ScreenRect,
     last_cursor_phys: ScreenPt,
-    mode_bar_id: Id,
-    actions_bar_id: Id,
-    draw_bar_id: Id,
-    color_popover_id: Id,
+    mode_bar: FloatingBar,
+    actions_bar: FloatingBar,
+    draw_bar: FloatingBar,
+    color_popover: FloatingBar,
     text_area_id: Id,
     text_edit_id: Id,
-    last_mode_bar_size: Vec2,
-    last_actions_bar_size: Vec2,
-    last_draw_bar_size: Vec2,
-    last_color_popover_size: Vec2,
-    mode_bar_rect: Option<Rect>,
-    actions_bar_rect: Option<Rect>,
-    draw_bar_rect: Option<Rect>,
-    color_popover_rect: Option<Rect>,
     text_box_rect: Option<Rect>,
 
     doc: AnnotationDoc,
@@ -99,7 +90,9 @@ impl SnipOverlaySession {
         let (color_image, (monitors, windows)) = std::thread::scope(|s| {
             let win_handle = s.spawn(|| (monitor_rects(), visible_windows(initial_bounds)));
             let img = capture.to_color_image();
-            let env = win_handle.join().unwrap_or_else(|_| (Vec::new(), Vec::new()));
+            let env = win_handle
+                .join()
+                .unwrap_or_else(|_| (Vec::new(), Vec::new()));
             (img, env)
         });
         let texture = ctx.load_texture("snip-frozen-desktop", color_image, TextureOptions::NEAREST);
@@ -117,20 +110,12 @@ impl SnipOverlaySession {
             window: OverlayWindow::new(initial_bounds),
             active_idle_monitor,
             last_cursor_phys,
-            mode_bar_id: Id::unique("snip-capture-mode-bar"),
-            actions_bar_id: Id::unique("snip-actions-bar"),
-            draw_bar_id: Id::unique("snip-draw-tools-bar"),
-            color_popover_id: Id::unique("snip-color-size-popover"),
+            mode_bar: FloatingBar::new("snip-capture-mode-bar", 260.0, 48.0),
+            actions_bar: FloatingBar::new("snip-actions-bar", 504.0, 48.0),
+            draw_bar: FloatingBar::new("snip-draw-tools-bar", 386.0, 48.0),
+            color_popover: FloatingBar::new("snip-color-size-popover", 256.0, 40.0),
             text_area_id: Id::unique("snip-inline-text-area"),
             text_edit_id: Id::unique("snip-inline-text-edit"),
-            last_mode_bar_size: Vec2::new(260.0, 48.0),
-            last_actions_bar_size: Vec2::new(504.0, 48.0),
-            last_draw_bar_size: Vec2::new(386.0, 48.0),
-            last_color_popover_size: Vec2::new(256.0, 40.0),
-            mode_bar_rect: None,
-            actions_bar_rect: None,
-            draw_bar_rect: None,
-            color_popover_rect: None,
             text_box_rect: None,
             doc: AnnotationDoc::default(),
             doc_revision: 0,
@@ -143,8 +128,6 @@ impl SnipOverlaySession {
         }
     }
 
-    /// Returns `(rect, doc_revision)` when the selection box is stationary (mouse released,
-    /// not dragging handles, not actively drawing or typing text) — safe to speculatively prefetch.
     pub fn settled_selection(&self) -> Option<(ScreenRect, u64)> {
         if let OverlayStage::Adjusting { rect, drag: None } = self.stage
             && self.in_progress.is_none()
@@ -156,7 +139,6 @@ impl SnipOverlaySession {
         }
     }
 
-    /// Crops the currently settled selection with any committed annotations composited.
     pub fn render_settled_crop(&self) -> Option<(CroppedImage, u64)> {
         let (rect, rev) = self.settled_selection()?;
         let mut cropped = self.capture.crop_to_rgba(rect).ok()?;
@@ -182,392 +164,89 @@ impl SnipOverlaySession {
     }
 
     fn active_viewport_builder() -> ViewportBuilder {
-        // Keep all window-creation attributes identical to `hidden_viewport_builder()` so
-        // `ViewportBuilder::patch` never requests window recreation (which panics in eframe 0.37
-        // when root is hidden). Deliberately omit `with_position` / `with_inner_size` because
-        // winit converts logical coords using the wrong monitor's DPI on mixed-DPI multi-monitor
-        // setups; exact physical placement is handled exclusively via Win32 `SetWindowPos`.
+        // Changing creation attributes recreates the HWND and panics with eframe's hidden root.
+        // SetWindowPos handles mixed DPI because winit may use the wrong monitor's scale.
         Self::base_viewport_builder().with_visible(true)
     }
 
     pub fn hidden_viewport_builder() -> ViewportBuilder {
-        // Deliberately omit `with_inner_size` so hiding the overlay after a snip preserves its
-        // exact multi-monitor HWND geometry and DPI for instant, zero-jump subsequent Alt+O triggers.
         Self::base_viewport_builder().with_visible(false)
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<SnipOverlayResult> {
-        let ctx = ui.ctx().clone();
-        self.window.sync(&ctx, ui.max_rect(), self.capture.bounds());
-
-        if let Some(cmd) = self.handle_keyboard(&ctx) {
-            return Some(self.finalize_command(cmd));
+        self.window
+            .sync(ui.ctx(), ui.max_rect(), self.capture.bounds());
+        if let Some(command) = self.handle_keyboard(ui.ctx()) {
+            return Some(self.finalize_command(command));
         }
-
-        let mut triggered_cmd: Option<SnipCommand> = None;
-        let mut delay_recapture: Option<u8> = None;
-        let capture_bounds = self.capture.bounds();
-        // Always map canvas pixels and texture UVs against the HWND's ACTUAL physical rect so
-        // Monitor 2 can never bleed onto Monitor 1 even during mixed-DPI transitions.
-        let bounds = self.window.bounds;
-        let uv_rect = compute_overlay_uv(bounds, capture_bounds);
-
         egui::CentralPanel::default()
             .frame(Frame::NONE)
-            .show(ui, |ui| {
-                let canvas = ui.max_rect();
-                let response = ui.allocate_rect(canvas, Sense::click_and_drag());
-                let painter = ui.painter_at(canvas);
+            .show(ui, |ui| self.render_canvas(ui))
+            .inner
+    }
 
-                painter.image(self.texture.id(), canvas, uv_rect, Color32::WHITE);
+    fn render_canvas(&mut self, ui: &mut egui::Ui) -> Option<SnipOverlayResult> {
+        let canvas = ui.max_rect();
+        let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+        let ctx = ui.ctx();
+        let painter = ui.painter_at(canvas);
+        // During mixed-DPI transitions the HWND can cover only part of the captured desktop.
+        let bounds = self.window.bounds;
+        let uv = compute_overlay_uv(bounds, self.capture.bounds());
+        painter.image(self.texture.id(), canvas, uv, Color32::WHITE);
 
-                let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-                let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).or(hover_pos);
-                let over_mode_bar =
-                    pointer_pos.is_some_and(|p| self.mode_bar_rect.is_some_and(|r| r.expand(3.0).contains(p)));
-                let over_ui = over_mode_bar
-                    || pointer_pos.is_some_and(|p| {
-                        self.actions_bar_rect.is_some_and(|r| r.expand(3.0).contains(p))
-                            || self.draw_bar_rect.is_some_and(|r| r.expand(3.0).contains(p))
-                            || self.color_popover_rect.is_some_and(|r| r.expand(3.0).contains(p))
-                            || self.text_box_rect.is_some_and(|r| r.expand(3.0).contains(p))
-                    });
+        let (hover, pointer) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.interact_pos()));
+        let over = |rect: Option<Rect>| {
+            pointer
+                .or(hover)
+                .is_some_and(|pos| rect.is_some_and(|r| r.expand(3.0).contains(pos)))
+        };
+        let over_mode_bar = over(self.mode_bar.rect);
+        let over_ui = over_mode_bar
+            || over(self.actions_bar.rect)
+            || over(self.draw_bar.rect)
+            || over(self.color_popover.rect)
+            || over(self.text_box_rect);
 
-                if matches!(self.stage, OverlayStage::Idle)
-                    && !over_mode_bar
-                    && let Some(pos) = hover_pos
-                {
-                    let pt = logical_to_phys(pos, canvas, bounds);
-                    self.last_cursor_phys = pt;
-                    self.active_idle_monitor = monitor_under_point(pt, &self.monitors, bounds).1;
-                }
-
-                if !over_ui
-                    && let Some(cmd) =
-                        self.handle_pointer(&ctx, &response, canvas, bounds, hover_pos)
-                {
-                    triggered_cmd = Some(cmd);
-                }
-
-                if let Some(sel_phys) = self.stage.selection_rect() {
-                    self.mode_bar_rect = None;
-                    let sel_logical = phys_rect_to_logical(sel_phys, canvas, bounds);
-
-                    // Paint committed + in-progress annotations clipped to the selection crop
-                    let clip_painter = ui.painter_at(sel_logical);
-                    for op in &self.doc.ops {
-                        paint_op(&clip_painter, op, &self.capture, canvas, bounds);
-                    }
-                    if let Some(ref draft) = self.in_progress {
-                        paint_op(&clip_painter, &draft.op, &self.capture, canvas, bounds);
-                    }
-
-                    paint_dimmed_surround(&painter, canvas, sel_logical);
-
-                    let touches_edge = sel_phys.x <= bounds.x
-                        || sel_phys.y <= bounds.y
-                        || sel_phys.right() >= bounds.right()
-                        || sel_phys.bottom() >= bounds.bottom();
-                    painter.rect_stroke(
-                        sel_logical,
-                        0.0,
-                        Stroke::new(if touches_edge { 2.0 } else { 1.5 }, SEL_ACCENT),
-                        if touches_edge {
-                            StrokeKind::Inside
-                        } else {
-                            StrokeKind::Middle
-                        },
-                    );
-
-                    if self.stage.is_adjusting() {
-                        let active_handle = match self.stage {
-                            OverlayStage::Adjusting {
-                                drag: Some(DragMode::Resize { handle, .. }),
-                                ..
-                            } => Some(handle),
-                            _ => hover_pos
-                                .filter(|_| !over_ui && self.in_progress.is_none())
-                                .and_then(|p| hit_test_handle(p, sel_logical, HANDLE_HIT_RADIUS)),
-                        };
-                        paint_resize_handles(&painter, sel_logical, active_handle);
-                    }
-
-                    paint_selection_size_tag(
-                        &painter,
-                        sel_logical,
-                        sel_phys,
-                        canvas,
-                        self.actions_bar_rect,
-                    );
-
-                    // Render inline text editor if active
-                    self.render_inline_text_editor(&ctx, canvas, bounds);
-                } else {
-                    self.text_box_rect = None;
-                    match self.capture_shape {
-                        CaptureShape::Area => {
-                            painter.rect_filled(canvas, 0.0, dim_color());
-                            if !over_mode_bar && let Some(pos) = hover_pos {
-                                let guide = Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(226, 232, 240, 110),
-                                );
-                                painter.line_segment(
-                                    [
-                                        Pos2::new(canvas.left(), pos.y),
-                                        Pos2::new(canvas.right(), pos.y),
-                                    ],
-                                    guide,
-                                );
-                                painter.line_segment(
-                                    [
-                                        Pos2::new(pos.x, canvas.top()),
-                                        Pos2::new(pos.x, canvas.bottom()),
-                                    ],
-                                    guide,
-                                );
-                            }
-                        }
-                        CaptureShape::Window => {
-                            let preview = if !over_mode_bar {
-                                let pt = hover_pos
-                                    .map(|pos| logical_to_phys(pos, canvas, bounds))
-                                    .unwrap_or(self.last_cursor_phys);
-                                if let Some(win) = window_under_point(pt, &self.windows) {
-                                    Some((win.rect, win.title.clone()))
-                                } else {
-                                    let (idx, mon) =
-                                        monitor_under_point(pt, &self.monitors, bounds);
-                                    let label = if self.monitors.len() > 1 {
-                                        format!("Display {idx}")
-                                    } else {
-                                        "Desktop".to_string()
-                                    };
-                                    Some((mon, label))
-                                }
-                            } else {
-                                None
-                            };
-
-                            if let Some((target_phys, label)) = preview {
-                                let target_log =
-                                    phys_rect_to_logical(target_phys, canvas, bounds);
-                                paint_dimmed_surround(&painter, canvas, target_log);
-                                paint_window_spotlight_frame(&painter, target_log, canvas);
-                                paint_window_spotlight_tag(
-                                    &painter,
-                                    target_log,
-                                    target_phys,
-                                    canvas,
-                                    &label,
-                                );
-                            } else {
-                                painter.rect_filled(canvas, 0.0, dim_color());
-                            }
-                        }
-                        CaptureShape::FullScreen => {
-                            let (idx, target_mon) = if !over_mode_bar
-                                && let Some(pos) = hover_pos
-                            {
-                                let pt = logical_to_phys(pos, canvas, bounds);
-                                monitor_under_point(pt, &self.monitors, bounds)
-                            } else {
-                                let center = ScreenPt {
-                                    x: self.active_idle_monitor.x
-                                        + self.active_idle_monitor.width / 2,
-                                    y: self.active_idle_monitor.y
-                                        + self.active_idle_monitor.height / 2,
-                                };
-                                monitor_under_point(center, &self.monitors, bounds)
-                            };
-                            let mon_log = phys_rect_to_logical(target_mon, canvas, bounds);
-                            paint_dimmed_surround(&painter, canvas, mon_log);
-                            paint_window_spotlight_frame(&painter, mon_log, canvas);
-                            let label = if self.monitors.len() > 1 {
-                                format!("Display {idx}")
-                            } else {
-                                "Full Screen".to_string()
-                            };
-                            paint_window_spotlight_tag(
-                                &painter,
-                                mon_log,
-                                target_mon,
-                                canvas,
-                                &label,
-                            );
-                        }
-                        CaptureShape::AllDisplays => {
-                            if self.monitors.is_empty() {
-                                paint_window_spotlight_frame(&painter, canvas, canvas);
-                            } else {
-                                for &mon in &self.monitors {
-                                    let mon_log = phys_rect_to_logical(mon, canvas, bounds);
-                                    paint_window_spotlight_frame(&painter, mon_log, canvas);
-                                }
-                            }
-                            let tag_mon_log =
-                                phys_rect_to_logical(self.active_idle_monitor, canvas, bounds);
-                            paint_window_spotlight_tag(
-                                &painter,
-                                tag_mon_log,
-                                bounds,
-                                canvas,
-                                "All Displays",
-                            );
-                        }
-                    }
-
-                    // Top-center Windows 11-style capture mode bar (icon-only, 48px tall)
-                    let mon_log = phys_rect_to_logical(self.active_idle_monitor, canvas, bounds);
-                    let bar_pos = compute_mode_bar_pos(mon_log, self.last_mode_bar_size);
-                    let area_resp = Area::new(self.mode_bar_id)
-                        .order(Order::Foreground)
-                        .fixed_pos(bar_pos)
-                        .show(&ctx, |ui| {
-                            render_capture_mode_bar(
-                                ui,
-                                self.capture_shape,
-                                self.monitors.len().max(1),
-                            )
-                        });
-                    let bar_rect = area_resp.response.rect;
-                    self.mode_bar_rect = Some(bar_rect);
-                    if (bar_rect.size() - self.last_mode_bar_size).length_sq() > 1.0 {
-                        self.last_mode_bar_size = bar_rect.size();
-                        ctx.request_repaint();
-                    }
-                    if let Some(ev) = area_resp.inner {
-                        match ev {
-                            ModeBarEvent::SelectShape(shape) => {
-                                if let Some(cmd) = self.activate_capture_shape(shape, bounds) {
-                                    triggered_cmd = Some(cmd);
-                                }
-                            }
-                            ModeBarEvent::CaptureAllDisplays => {
-                                if let Some(cmd) = self.lock_selection(bounds, bounds) {
-                                    triggered_cmd = Some(cmd);
-                                }
-                            }
-                            ModeBarEvent::DelayRecapture => {
-                                delay_recapture = Some(3);
-                            }
-                            ModeBarEvent::Cancel => {
-                                triggered_cmd = Some(SnipCommand::Cancel);
-                            }
-                        }
-                    }
-                }
-
-                // Dual floating v2 toolbars when Adjusting & not actively dragging or drawing
-                if let OverlayStage::Adjusting {
-                    rect: sel_phys,
-                    drag: None,
-                } = self.stage
-                    && self.in_progress.is_none()
-                {
-                    let sel_logical = phys_rect_to_logical(sel_phys, canvas, bounds);
-                    let active_mon = active_monitor_for(sel_phys, &self.monitors, bounds);
-                    let mon_logical = phys_rect_to_logical(active_mon, canvas, bounds);
-
-                    // 1) Top-right Actions Bar (8px above selection, right-aligned)
-                    let act_pos =
-                        compute_actions_bar_pos(sel_logical, self.last_actions_bar_size, mon_logical);
-                    let act_resp = Area::new(self.actions_bar_id)
-                        .order(Order::Foreground)
-                        .fixed_pos(act_pos)
-                        .show(&ctx, render_actions_bar);
-                    let act_rect = act_resp.response.rect;
-                    self.actions_bar_rect = Some(act_rect);
-                    if (act_rect.size() - self.last_actions_bar_size).length_sq() > 1.0 {
-                        self.last_actions_bar_size = act_rect.size();
-                        ctx.request_repaint();
-                    }
-                    if let Some(cmd) = act_resp.inner {
-                        triggered_cmd = Some(cmd);
-                    }
-
-                    // 2) Bottom-center Drawing Tools Bar (12px below selection, centered)
-                    let actions_below = act_rect.top() >= sel_logical.bottom();
-                    let draw_pos = compute_draw_bar_pos(
-                        sel_logical,
-                        self.last_draw_bar_size,
-                        mon_logical,
-                        actions_below,
-                    );
-                    let draw_state = DrawBarViewState {
-                        active_tool: self.active_tool,
-                        active_color: self.active_color,
-                        can_undo: self.doc.can_undo(),
-                        can_redo: self.doc.can_redo(),
-                        color_popover_open: self.color_popover_open,
-                    };
-                    let draw_resp = Area::new(self.draw_bar_id)
-                        .order(Order::Foreground)
-                        .fixed_pos(draw_pos)
-                        .show(&ctx, |ui| render_draw_tools_bar(ui, &draw_state));
-                    let draw_rect = draw_resp.response.rect;
-                    self.draw_bar_rect = Some(draw_rect);
-                    if (draw_rect.size() - self.last_draw_bar_size).length_sq() > 1.0 {
-                        self.last_draw_bar_size = draw_rect.size();
-                        ctx.request_repaint();
-                    }
-                    let (draw_ev, swatch_rect) = draw_resp.inner;
-                    if let Some(ev) = draw_ev {
-                        self.apply_draw_bar_event(ev);
-                    }
-
-                    // 3) Optional compact color & stroke-size popover anchored to the color dot
-                    if self.color_popover_open {
-                        let anchor_x = swatch_rect
-                            .map(|r| r.center().x)
-                            .unwrap_or_else(|| draw_rect.center().x);
-                        let pop_w = self.last_color_popover_size.x;
-                        let pop_h = self.last_color_popover_size.y;
-                        let pop_x = (anchor_x - pop_w * 0.5).clamp(
-                            mon_logical.left() + 8.0,
-                            (mon_logical.right() - pop_w - 8.0).max(mon_logical.left() + 8.0),
-                        );
-                        let pop_y = if draw_rect.bottom() + 8.0 + pop_h <= mon_logical.bottom() - 8.0
-                        {
-                            draw_rect.bottom() + 8.0
-                        } else {
-                            (draw_rect.top() - 8.0 - pop_h).max(mon_logical.top() + 8.0)
-                        };
-                        let pop_resp = Area::new(self.color_popover_id)
-                            .order(Order::Tooltip)
-                            .fixed_pos(Pos2::new(pop_x, pop_y))
-                            .show(&ctx, |ui| {
-                                render_color_size_popover(ui, self.active_color, self.stroke_size)
-                            });
-                        self.color_popover_rect = Some(pop_resp.response.rect);
-                        if (pop_resp.response.rect.size() - self.last_color_popover_size)
-                            .length_sq()
-                            > 1.0
-                        {
-                            self.last_color_popover_size = pop_resp.response.rect.size();
-                            ctx.request_repaint();
-                        }
-                        if let Some(ev) = pop_resp.inner {
-                            self.apply_draw_bar_event(ev);
-                        }
-                    } else {
-                        self.color_popover_rect = None;
-                    }
-                } else {
-                    self.actions_bar_rect = None;
-                    self.draw_bar_rect = None;
-                    self.color_popover_rect = None;
-                }
-            });
-
-        if let Some(secs) = delay_recapture {
-            return Some(SnipOverlayResult::DelayedRecapture {
-                delay_secs: secs,
-                mode: self.mode,
-            });
+        if self.stage == OverlayStage::Idle
+            && !over_mode_bar
+            && let Some(pos) = hover
+        {
+            let pt = logical_to_phys(pos, canvas, bounds);
+            self.last_cursor_phys = pt;
+            self.active_idle_monitor = monitor_under_point(pt, &self.monitors, bounds).1;
+        }
+        let mut command = None;
+        if !over_ui {
+            command = self.handle_pointer(ctx, &response, canvas, bounds, hover);
         }
 
-        triggered_cmd.map(|cmd| self.finalize_command(cmd))
+        if let Some(rect) = self.stage.selection_rect() {
+            self.render_selection_stage(ui, &painter, canvas, rect, hover.filter(|_| !over_ui));
+        } else {
+            self.text_box_rect = None;
+            self.render_idle_preview(&painter, canvas, hover, over_mode_bar);
+            let event = self.render_mode_bar(ctx, canvas);
+            command = match event {
+                Some(ModeBarEvent::SelectShape(shape)) => {
+                    self.activate_capture_shape(shape, bounds)
+                }
+                Some(ModeBarEvent::CaptureAllDisplays) => self.lock_selection(bounds, bounds),
+                Some(ModeBarEvent::Cancel) => Some(SnipCommand::Cancel),
+                Some(ModeBarEvent::DelayRecapture) => {
+                    self.hide_adjusting_toolbars();
+                    return Some(SnipOverlayResult::DelayedRecapture {
+                        delay_secs: 3,
+                        mode: self.mode,
+                    });
+                }
+                None => None,
+            }
+            .or(command);
+        }
+        self.render_adjusting_toolbars(ctx, canvas)
+            .or(command)
+            .map(|cmd| self.finalize_command(cmd))
     }
 
     fn shape_click_target(&self, pt: ScreenPt, bounds: ScreenRect) -> Option<ScreenRect> {
@@ -599,10 +278,7 @@ impl SnipOverlaySession {
     }
 
     fn finish_selection(&mut self, rect: ScreenRect) -> Option<SnipCommand> {
-        self.stage = OverlayStage::Adjusting {
-            rect,
-            drag: None,
-        };
+        self.stage = OverlayStage::Adjusting { rect, drag: None };
         match self.mode {
             SnipMode::QuickCopy => Some(SnipCommand::CopyImage),
             SnipMode::QuickTranslate => Some(SnipCommand::Translate),
@@ -625,35 +301,6 @@ impl SnipOverlaySession {
 
     fn toggle_tool(&mut self, tool: AnnotationTool) {
         self.active_tool = (self.active_tool != Some(tool)).then_some(tool);
-    }
-
-    fn apply_draw_bar_event(&mut self, event: DrawBarEvent) {
-        match event {
-            DrawBarEvent::ToggleTool(tool) => {
-                self.commit_pending_text();
-                self.color_popover_open = false;
-                self.toggle_tool(tool);
-            }
-            DrawBarEvent::ToggleColorPopover => {
-                self.color_popover_open = !self.color_popover_open;
-            }
-            DrawBarEvent::SelectColor(col) => {
-                self.active_color = col;
-                self.color_popover_open = false;
-            }
-            DrawBarEvent::SelectSize(size) => {
-                self.stroke_size = size;
-            }
-            DrawBarEvent::Undo => {
-                self.commit_pending_text();
-                self.doc.undo();
-                self.doc_revision = self.doc_revision.wrapping_add(1);
-            }
-            DrawBarEvent::Redo => {
-                self.doc.redo();
-                self.doc_revision = self.doc_revision.wrapping_add(1);
-            }
-        }
     }
 
     fn commit_pending_text(&mut self) {
@@ -738,7 +385,8 @@ impl SnipOverlaySession {
                 focus_requested: false,
             });
         } else {
-            self.in_progress = DraftAnnotation::begin(tool, pt, self.active_color, self.stroke_size);
+            self.in_progress =
+                DraftAnnotation::begin(tool, pt, self.active_color, self.stroke_size);
         }
     }
 
@@ -778,366 +426,4 @@ fn compute_overlay_uv(window_rect: ScreenRect, capture_bounds: ScreenRect) -> Re
     let u1 = ((window_rect.right() - capture_bounds.x) as f32 / w).clamp(0.0, 1.0);
     let v1 = ((window_rect.bottom() - capture_bounds.y) as f32 / h).clamp(0.0, 1.0);
     Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1))
-}
-
-pub(crate) fn paint_resize_handles(
-    painter: &egui::Painter,
-    sel_logical: Rect,
-    active_handle: Option<ResizeHandle>,
-) {
-    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 105);
-    let glow_col = Color32::from_rgba_unmultiplied(255, 77, 46, 68);
-    let show_h_edges = sel_logical.width() >= 48.0;
-    let show_v_edges = sel_logical.height() >= 48.0;
-
-    for handle in ResizeHandle::ALL {
-        let is_active = active_handle == Some(handle);
-        let center = handle.anchor_pos(sel_logical);
-
-        match handle {
-            // 4 corners: sleek concentric optical circles (zero jagged stroke-ring seam)
-            ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw => {
-                let outer_r = if is_active { 5.4 } else { 4.4 };
-                let inner_r = if is_active { 3.4 } else { 2.8 };
-                if is_active {
-                    painter.circle_filled(center, outer_r + 3.0, glow_col);
-                } else {
-                    painter.circle_filled(center + Vec2::new(0.0, 0.8), outer_r + 1.4, shadow_col);
-                }
-                painter.circle_filled(center, outer_r, SEL_ACCENT);
-                painter.circle_filled(center, inner_r, Color32::WHITE);
-            }
-            // Edge midpoints: crisp horizontal (N/S) or vertical (E/W) pill grips
-            ResizeHandle::N | ResizeHandle::S | ResizeHandle::E | ResizeHandle::W => {
-                let horiz = matches!(handle, ResizeHandle::N | ResizeHandle::S);
-                if (horiz && !show_h_edges) || (!horiz && !show_v_edges) {
-                    continue;
-                }
-                let (long, short) = if is_active { (18.0, 5.6) } else { (14.0, 4.6) };
-                let size = if horiz { Vec2::new(long, short) } else { Vec2::new(short, long) };
-                let pill = Rect::from_center_size(center, size);
-                if is_active {
-                    painter.rect_filled(pill.expand(2.5), CornerRadius::same(5), glow_col);
-                } else {
-                    painter.rect_filled(
-                        pill.translate(Vec2::new(0.0, 0.8)).expand(1.0),
-                        CornerRadius::same(4),
-                        shadow_col,
-                    );
-                }
-                painter.rect_filled(pill, CornerRadius::same(3), SEL_ACCENT);
-                painter.rect_filled(pill.shrink(1.25), CornerRadius::same(2), Color32::WHITE);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::snip::win32::{compute_overlay_window_styles, is_gl_canvas_synced};
-    use egui::{Modifiers, ViewportCommand};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    };
-
-    #[test]
-    fn hidden_and_active_overlay_builders_never_trigger_window_recreation() {
-        let mut hidden = SnipOverlaySession::hidden_viewport_builder();
-        let active = SnipOverlaySession::active_viewport_builder();
-
-        let (cmds, recreate_to_active) = hidden.patch(active.clone());
-        assert!(
-            !recreate_to_active,
-            "switching overlay viewport from hidden to active must never recreate the native window"
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(
-                c,
-                ViewportCommand::OuterPosition(_) | ViewportCommand::InnerSize(_)
-            )),
-            "active overlay builder must not emit DPI-skewed winit OuterPosition/InnerSize commands"
-        );
-
-        let mut active_builder = active;
-        let (hide_cmds, recreate_to_hidden) =
-            active_builder.patch(SnipOverlaySession::hidden_viewport_builder());
-        assert!(
-            !recreate_to_hidden,
-            "switching overlay viewport from active to hidden must never recreate the native window"
-        );
-        assert!(
-            !hide_cmds
-                .iter()
-                .any(|c| matches!(c, ViewportCommand::InnerSize(_))),
-            "hiding overlay must preserve HWND size so subsequent Alt+O triggers never jump"
-        );
-    }
-
-    #[test]
-    fn gl_canvas_sync_check_tolerates_dpi_rounding_and_rejects_stale_sizes() {
-        let expected = ScreenRect {
-            x: -1080,
-            y: 0,
-            width: 3960,
-            height: 1920,
-        };
-        // Exact match at 1.25 DPI (Monitor 2)
-        let exact = Rect::from_min_size(Pos2::ZERO, Vec2::new(3960.0 / 1.25, 1920.0 / 1.25));
-        assert!(is_gl_canvas_synced(exact, 1.25, expected));
-
-        // Stale 1x1 or primary-only size must be rejected so overlay stays cloaked
-        let stale_primary = Rect::from_min_size(Pos2::ZERO, Vec2::new(2880.0 / 1.75, 1800.0 / 1.75));
-        assert!(!is_gl_canvas_synced(stale_primary, 1.25, expected));
-        assert!(!is_gl_canvas_synced(stale_primary, 1.75, expected));
-    }
-
-    #[test]
-    fn overlay_styles_mark_tool_popup_and_strip_tileable_overlapped_flags() {
-        let winit_default_style =
-            WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
-        let winit_default_ex = WS_EX_APPWINDOW.0;
-
-        let (style, ex) = compute_overlay_window_styles(winit_default_style, winit_default_ex);
-        assert_ne!(style & WS_POPUP.0, 0, "must set WS_POPUP");
-        assert_eq!(style & WS_CAPTION.0, 0, "must clear WS_CAPTION");
-        assert_eq!(style & WS_THICKFRAME.0, 0, "must clear WS_THICKFRAME");
-        assert_eq!(style & WS_SYSMENU.0, 0, "must clear WS_SYSMENU");
-        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0, "must set WS_EX_TOOLWINDOW");
-        assert_ne!(ex & WS_EX_TOPMOST.0, 0, "must set WS_EX_TOPMOST");
-        assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "must clear WS_EX_APPWINDOW");
-    }
-
-    #[test]
-    fn overlay_uv_maps_exact_physical_subregion_on_mixed_dpi_dual_monitors() {
-        let virtual_desktop = ScreenRect {
-            x: -1080,
-            y: 0,
-            width: 3960,
-            height: 1920,
-        };
-        // Full virtual desktop match -> exact 0..1 UVs
-        let full = compute_overlay_uv(virtual_desktop, virtual_desktop);
-        assert_eq!(full, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
-
-        // If OS temporarily clamped window to primary monitor (0, 0, 2880, 1800),
-        // UV must start at 1080/3960 so Monitor 2 never bleeds onto Monitor 1.
-        let primary_only = ScreenRect {
-            x: 0,
-            y: 0,
-            width: 2880,
-            height: 1800,
-        };
-        let sub = compute_overlay_uv(primary_only, virtual_desktop);
-        assert!((sub.min.x - (1080.0 / 3960.0)).abs() < 1e-5);
-        assert!((sub.max.x - 1.0).abs() < 1e-5);
-        assert!((sub.min.y - 0.0).abs() < 1e-5);
-        assert!((sub.max.y - (1800.0 / 1920.0)).abs() < 1e-5);
-    }
-
-    fn make_test_session(
-        ctx: &egui::Context,
-        monitors: Vec<ScreenRect>,
-        windows: Vec<WindowCandidate>,
-        mode: SnipMode,
-    ) -> SnipOverlaySession {
-        let bounds = ScreenRect {
-            x: 0,
-            y: 0,
-            width: 320,
-            height: 180,
-        };
-        let capture = VirtualScreenCapture {
-            origin_x: bounds.x,
-            origin_y: bounds.y,
-            width: bounds.width,
-            height: bounds.height,
-            bgra: vec![0u8; (bounds.width * bounds.height * 4) as usize],
-        };
-        let mut session = SnipOverlaySession::new(ctx, capture, mode);
-        session.monitors = monitors;
-        session.windows = windows;
-        session.window.bounds = bounds;
-        session.active_idle_monitor = session.monitors.first().copied().unwrap_or(bounds);
-        session.last_cursor_phys = ScreenPt { x: 50, y: 50 };
-        session
-    }
-
-    #[test]
-    fn corner_drag_uses_press_and_release_positions_when_events_share_a_frame() {
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        for (start, end, released) in [
-            (Pos2::ZERO, Pos2::ZERO, true),
-            (Pos2::ZERO, Pos2::new(80.0, 60.0), false),
-            (Pos2::new(319.0, 0.0), Pos2::new(239.0, 60.0), true),
-        ] {
-            let ctx = egui::Context::default();
-            let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::QuickCopy);
-            let bounds = session.capture.bounds();
-            let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0));
-            let mut events = vec![button(start, true), egui::Event::PointerMoved(end)];
-            if released {
-                events.push(button(end, false));
-                events.push(egui::Event::PointerMoved(Pos2::new(150.0, 100.0)));
-            }
-            let raw = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut command = None;
-            let mut out = ctx.run_ui(raw, |ui| {
-                let response = ui.allocate_rect(canvas, Sense::click_and_drag());
-                command = session.handle_pointer(ui.ctx(), &response, canvas, bounds, None);
-            });
-            out.textures_delta.clear();
-            if start == end {
-                assert_eq!(command, None);
-                assert_eq!(session.stage, OverlayStage::Idle);
-                continue;
-            }
-            assert_eq!(
-                session.stage.selection_rect(),
-                Some(ScreenRect {
-                    x: start.x.min(end.x) as i32,
-                    y: 0,
-                    width: 80,
-                    height: 60,
-                })
-            );
-            assert_eq!(command, released.then_some(SnipCommand::CopyImage));
-        }
-    }
-
-    fn press_key(
-        ctx: &egui::Context,
-        session: &mut SnipOverlaySession,
-        key: Key,
-        modifiers: Modifiers,
-    ) -> Option<SnipCommand> {
-        let mut cmd = None;
-        let raw = egui::RawInput {
-            events: vec![
-                egui::Event::ModifiersChanged(modifiers),
-                egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                },
-            ],
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| {
-            cmd = session.handle_keyboard(ui.ctx());
-            let _ = render_capture_mode_bar(ui, session.capture_shape, session.monitors.len().max(1));
-        });
-        out.textures_delta.clear();
-        cmd
-    }
-
-    #[test]
-    fn tab_cycles_capture_modes_without_auto_locking_single_monitor_fullscreen() {
-        let ctx = egui::Context::default();
-        let mon = ScreenRect {
-            x: 0,
-            y: 0,
-            width: 320,
-            height: 180,
-        };
-        let mut session = make_test_session(&ctx, vec![mon], vec![], SnipMode::QuickCopy);
-        assert_eq!(session.capture_shape, CaptureShape::Area);
-
-        // Tab: Area -> Window
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::Window);
-        assert_eq!(session.stage, OverlayStage::Idle);
-        assert_eq!(
-            ctx.memory(|m| m.focused()),
-            None,
-            "Tab must not move egui keyboard focus onto mode-bar buttons"
-        );
-
-        // Tab: Window -> FullScreen (must preview in Idle, NOT auto-copy/lock on QuickCopy!)
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
-        assert_eq!(session.stage, OverlayStage::Idle);
-
-        // Alt+Tab must NOT change capture mode
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::ALT), None);
-        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
-
-        // Tab: FullScreen -> Area (wraps on single monitor)
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::Area);
-
-        // Shift+Tab: Area -> FullScreen, then Enter confirms QuickCopy
-        assert_eq!(
-            press_key(&ctx, &mut session, Key::Tab, Modifiers::SHIFT),
-            None
-        );
-        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
-        assert_eq!(
-            press_key(&ctx, &mut session, Key::Enter, Modifiers::NONE),
-            Some(SnipCommand::CopyImage)
-        );
-        assert_eq!(session.stage.selection_rect(), Some(mon));
-    }
-
-    #[test]
-    fn tab_includes_all_displays_on_multi_monitor_and_enter_captures_window() {
-        let ctx = egui::Context::default();
-        let mon1 = ScreenRect {
-            x: 0,
-            y: 0,
-            width: 160,
-            height: 180,
-        };
-        let mon2 = ScreenRect {
-            x: 160,
-            y: 0,
-            width: 160,
-            height: 180,
-        };
-        let win = WindowCandidate {
-            rect: ScreenRect {
-                x: 20,
-                y: 20,
-                width: 100,
-                height: 80,
-            },
-            title: "Editor".to_string(),
-        };
-        let mut session = make_test_session(
-            &ctx,
-            vec![mon1, mon2],
-            vec![win.clone()],
-            SnipMode::Interactive,
-        );
-
-        // Area -> Window -> FullScreen -> AllDisplays -> Area
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::Window);
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::FullScreen);
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::AllDisplays);
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::Area);
-
-        // Tab to Window and press Enter -> locks the window under last_cursor_phys
-        assert_eq!(press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE), None);
-        assert_eq!(session.capture_shape, CaptureShape::Window);
-        assert_eq!(
-            press_key(&ctx, &mut session, Key::Enter, Modifiers::NONE),
-            None
-        );
-        assert_eq!(session.stage.selection_rect(), Some(win.rect));
-    }
 }

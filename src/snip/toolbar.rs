@@ -1,8 +1,4 @@
 pub(crate) use super::icons::*;
-pub use super::spotlight::{
-    dim_color, paint_dimmed_surround, paint_selection_size_tag, paint_window_spotlight_frame,
-    paint_window_spotlight_tag, SEL_ACCENT,
-};
 use crate::snip::annotate::{rgba_to_c32, AnnotationTool, StrokeSize, PALETTE};
 use crate::snip::state::{CaptureShape, SnipCommand};
 use crate::ui::theme;
