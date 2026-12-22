@@ -68,7 +68,7 @@ impl SshTunnelManager {
     pub fn stop(&mut self) {
         if let Some((_, worker)) = self.active.take() {
             worker.stopped.store(true, Ordering::Release);
-            if let Some(mut child) = worker.child.lock().unwrap().take() {
+            if let Some(mut child) = worker.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -114,7 +114,7 @@ impl TunnelWorker {
     }
 
     fn wait_for_child_exit(&self, mut child: Child) {
-        let mut slot = self.child.lock().unwrap();
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
@@ -126,7 +126,7 @@ impl TunnelWorker {
                 Ok(None) => {
                     drop(slot);
                     thread::sleep(Duration::from_millis(250));
-                    slot = self.child.lock().unwrap();
+                    slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
                 Ok(Some(status)) => {

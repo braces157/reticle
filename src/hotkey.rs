@@ -91,7 +91,7 @@ fn parse_shortcut(spec: &str) -> Result<ParsedShortcut, HotkeyError> {
         spec: spec.to_string(),
     })?;
     Ok(ParsedShortcut {
-        hotkey: HotKey::new(Some(mods), code),
+        hotkey: HotKey::new((!mods.is_empty()).then_some(mods), code),
         vk,
         modifiers,
     })

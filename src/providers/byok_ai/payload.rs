@@ -18,11 +18,12 @@ impl OpenAiGateway {
             .next()
             .unwrap_or_default();
         let matches = |domain: &str| {
-            let Some(start) = host.len().checked_sub(domain.len()) else {
+            let bytes = host.as_bytes();
+            let Some(start) = bytes.len().checked_sub(domain.len()) else {
                 return false;
             };
-            (start == 0 || host.as_bytes()[start - 1] == b'.')
-                && host[start..].eq_ignore_ascii_case(domain)
+            (start == 0 || bytes[start - 1] == b'.')
+                && bytes[start..].eq_ignore_ascii_case(domain.as_bytes())
         };
         if matches("openrouter.ai") {
             Self::OpenRouter
