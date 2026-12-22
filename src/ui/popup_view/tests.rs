@@ -99,6 +99,8 @@ fn ocr_view_renders_inline_editor_and_supports_smart_format_join_and_reset() {
         format_kind: None,
         format_badge: None,
         ai_enhancing: false,
+        local_ocr_pending: false,
+        pending_ai_error: None,
         user_edited: false,
         is_formatted_view: false,
     };

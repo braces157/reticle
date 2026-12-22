@@ -147,6 +147,14 @@ pub fn encode_rgba_to_vision_jpeg_sized(
     max_edge: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected_len != Some(rgba.len()) {
+        return Err(CaptureError::PngEncode(
+            "invalid RGBA buffer length".to_string(),
+        ));
+    }
     let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
         .ok_or_else(|| CaptureError::PngEncode("invalid RGBA buffer length".to_string()))?;
     let (enc_w, enc_h, resized) = if width > max_edge || height > max_edge {
@@ -469,5 +477,8 @@ mod tests {
             encode_rgba_to_vision_jpeg_sized(4, 4, &big_rgba, 2, 88).unwrap(),
             (expected_resized, 2, 2)
         );
+        let mut oversized = rgba.to_vec();
+        oversized.extend_from_slice(&[0; 4]);
+        assert!(encode_rgba_to_vision_jpeg_sized(2, 1, &oversized, 8, 93).is_err());
     }
 }

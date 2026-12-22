@@ -324,7 +324,22 @@ fn finish_vision(
             } else {
                 trim_owned(content)
             };
-            if cleaned.eq_ignore_ascii_case("NO_TEXT_DETECTED") {
+            if cleaned.trim().eq_ignore_ascii_case("NO_TEXT_DETECTED") {
+                if action != SnipAction::Ocr
+                    && let Some(raw_ocr) = ocr_text
+                {
+                    return Ok(SnipOutput {
+                        primary_text: String::new(),
+                        original_text: Some(raw_ocr),
+                        detected_language: None,
+                        provider_label,
+                        warning: Some(
+                            "Vision model detected no text. Showing local OCR text below."
+                                .to_string(),
+                        ),
+                        is_markdown: false,
+                    });
+                }
                 return Err(SnipError::NoTextDetected);
             }
             Ok(SnipOutput {

@@ -477,4 +477,20 @@ fn noop_undo_and_redo_do_not_bump_doc_revision() {
     press_key(&ctx, &mut session, Key::Z, Modifiers::CTRL);
     press_key(&ctx, &mut session, Key::Y, Modifiers::CTRL);
     assert_eq!(session.doc_revision, start_rev);
+
+    session.doc.push(AnnotationOp::Rect {
+        from: ScreenPt { x: 25, y: 25 },
+        to: ScreenPt { x: 60, y: 60 },
+        color: PALETTE[0],
+        stroke_px: 3.0,
+    });
+    assert!(session.doc.undo());
+    assert!(session.doc.is_empty());
+    assert!(session.doc.can_redo());
+    assert_eq!(session.handle_secondary_click(), None);
+    assert_eq!(session.stage, OverlayStage::Idle);
+    assert!(
+        !session.doc.can_redo(),
+        "resetting selection must clear stale redo history"
+    );
 }

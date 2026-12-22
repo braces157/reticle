@@ -83,6 +83,8 @@ pub(crate) enum PopupContent {
         format_kind: Option<SmartFormatKind>,
         format_badge: Option<&'static str>,
         ai_enhancing: bool,
+        local_ocr_pending: bool,
+        pending_ai_error: Option<SnipError>,
         user_edited: bool,
         is_formatted_view: bool,
     },
@@ -110,6 +112,10 @@ impl PopupContent {
                 }
                 | Self::Ocr {
                     ai_enhancing: true,
+                    ..
+                }
+                | Self::Ocr {
+                    local_ocr_pending: true,
                     ..
                 }
                 | Self::QuickAsk(QuickAskState {
@@ -1143,6 +1149,8 @@ mod tests {
             format_kind: None,
             format_badge: None,
             ai_enhancing: true,
+            local_ocr_pending: false,
+            pending_ai_error: None,
             user_edited: true,
             is_formatted_view: false,
         };
@@ -1273,10 +1281,16 @@ mod tests {
             format_kind: None,
             format_badge: None,
             ai_enhancing: true,
+            local_ocr_pending: false,
+            pending_ai_error: None,
             user_edited: false,
             is_formatted_view: false,
         };
+        app.apply_ai_ocr_delta(&ctx, "```text");
+        assert!(matches!(&app.content, PopupContent::Ocr { text, .. } if text == "local preview"));
         app.apply_ai_ocr_delta(&ctx, "```text\nNO_TEXT_");
+        assert!(matches!(&app.content, PopupContent::Ocr { text, .. } if text == "local preview"));
+        app.apply_ai_ocr_delta(&ctx, "```text\nNO_TEXT_DETECTED\n``");
         assert!(matches!(&app.content, PopupContent::Ocr { text, .. } if text == "local preview"));
         app.apply_ai_ocr_final(&ctx, Err(SnipError::NoTextDetected));
         assert!(matches!(
@@ -1295,6 +1309,8 @@ mod tests {
             format_kind: None,
             format_badge: None,
             ai_enhancing: true,
+            local_ocr_pending: false,
+            pending_ai_error: None,
             user_edited: false,
             is_formatted_view: false,
         };
@@ -1310,6 +1326,8 @@ mod tests {
             format_kind: None,
             format_badge: None,
             ai_enhancing: true,
+            local_ocr_pending: false,
+            pending_ai_error: None,
             user_edited: false,
             is_formatted_view: false,
         };
@@ -1324,6 +1342,96 @@ mod tests {
                 },
                 ..
             } if title == "OCR Failed" && message.contains("502 Bad Gateway")
+        ));
+    }
+
+    #[test]
+    fn fast_ai_ocr_failure_waits_for_pending_local_ocr_and_defers_toast() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut cfg = AppConfig {
+            mode: crate::config::ProviderMode::Byok,
+            ..Default::default()
+        };
+        cfg.ai_provider.api_key = "test-key".into();
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            cfg,
+            std::env::temp_dir().join("reticle-ai-before-local-ocr-test.json"),
+            tx,
+            rx,
+            Arc::default(),
+            TrayController::noop(),
+        );
+        let rect = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 40,
+        };
+
+        // Case 1: fast AI error arrives before local OCR succeeds -> local OCR rescues the card.
+        app.ocr_copy_request_id = 10;
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 10,
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            local_ocr_pending: true,
+            pending_ai_error: None,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("timeout".into())));
+        assert_eq!(app.ocr_copy_request_id, 10);
+        assert!(matches!(
+            &app.content,
+            PopupContent::Ocr {
+                ai_enhancing: false,
+                local_ocr_pending: true,
+                pending_ai_error: Some(SnipError::ProviderFailed(_)),
+                ..
+            }
+        ));
+        app.present_ocr_result(&ctx, rect, 10, Ok("rescued local text".into()));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Ocr {
+                text,
+                local_ocr_pending: false,
+                pending_ai_error: None,
+                ..
+            } if text == "rescued local text"
+        ));
+
+        // Case 2: fast AI error arrives, then local OCR also returns empty -> deferred OCR Failed toast fires.
+        app.ocr_copy_request_id = 11;
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 11,
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            local_ocr_pending: true,
+            pending_ai_error: None,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("503 Unavailable".into())));
+        app.present_ocr_result(&ctx, rect, 11, Ok(String::new()));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Toast {
+                kind: ToastKind::Notice {
+                    title,
+                    message,
+                    is_warning: true,
+                },
+                ..
+            } if title == "OCR Failed" && message.contains("503 Unavailable")
         ));
     }
 

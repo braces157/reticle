@@ -128,6 +128,7 @@ impl TunnelWorker {
             thread::Builder::new()
                 .name("ssh-stderr".to_string())
                 .spawn(move || drain_first_diagnostic_line(stderr))
+                .map_err(|err| log::warn!("Failed to spawn ssh-stderr drain thread: {err}"))
                 .ok()
         });
         let exited = {
@@ -152,7 +153,11 @@ impl TunnelWorker {
                         continue;
                     }
                     Ok(Some(status)) => exit_info = Some((child.id(), status)),
-                    Err(err) => log::warn!("SSH tunnel wait error: {err}"),
+                    Err(err) => {
+                        log::warn!("SSH tunnel wait error: {err}");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                 }
                 *slot = None;
             }

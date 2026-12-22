@@ -191,11 +191,22 @@ fn finish_vision_rejects_no_text_sentinel_even_when_local_ocr_exists() {
     let err = finish_vision(
         SnipAction::Ocr,
         "OpenAI".into(),
-        Ok(("NO_TEXT_DETECTED".into(), 0, StreamStats::default())),
+        Ok(("```text\n  NO_TEXT_DETECTED  \n```".into(), 0, StreamStats::default())),
         Some("local preview".into()),
     )
     .unwrap_err();
     assert_eq!(err, SnipError::NoTextDetected);
+
+    let fallback = finish_vision(
+        SnipAction::Translate,
+        "OpenAI".into(),
+        Ok(("NO_TEXT_DETECTED".into(), 0, StreamStats::default())),
+        Some("local preview".into()),
+    )
+    .expect("translate sentinel should preserve local OCR fallback");
+    assert!(fallback.primary_text.is_empty());
+    assert_eq!(fallback.original_text.as_deref(), Some("local preview"));
+    assert!(fallback.warning.is_some());
 }
 
 #[test]

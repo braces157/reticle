@@ -135,9 +135,12 @@ impl SnipOverlaySession {
             if let Some(target) = self.shape_click_target(pt, bounds) {
                 return self.lock_selection(target, bounds);
             }
-            if !self.doc.is_empty() {
+            let had_ops = !self.doc.is_empty();
+            if had_ops || self.doc.can_redo() {
                 self.doc = AnnotationDoc::default();
-                self.doc_revision = self.doc_revision.wrapping_add(1);
+                if had_ops {
+                    self.doc_revision = self.doc_revision.wrapping_add(1);
+                }
             }
             self.stage = OverlayStage::Selecting {
                 anchor: pt,
@@ -169,9 +172,12 @@ impl SnipOverlaySession {
         } else if self.stage == OverlayStage::Idle {
             return Some(SnipCommand::Cancel);
         } else {
-            if !self.doc.is_empty() {
+            let had_ops = !self.doc.is_empty();
+            if had_ops || self.doc.can_redo() {
                 self.doc = AnnotationDoc::default();
-                self.doc_revision = self.doc_revision.wrapping_add(1);
+                if had_ops {
+                    self.doc_revision = self.doc_revision.wrapping_add(1);
+                }
             }
             self.stage = OverlayStage::Idle;
             if self.capture_shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {

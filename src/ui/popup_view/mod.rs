@@ -620,6 +620,7 @@ fn render_ocr(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
         format_kind,
         format_badge,
         ai_enhancing,
+        local_ocr_pending,
         user_edited,
         is_formatted_view,
         ..
@@ -633,7 +634,7 @@ fn render_ocr(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
             ui,
             *format_kind,
             *format_badge,
-            *ai_enhancing,
+            *ai_enhancing || *local_ocr_pending,
             *is_formatted_view,
         );
         ui.add_space(12.0);
