@@ -34,92 +34,68 @@ fn is_fullwidth_cjk_punct(ch: char) -> bool {
 }
 
 pub fn score_ocr_text(text: &str) -> usize {
-    let mut ascii_alpha = 0usize;
-    let mut non_ascii_alpha = 0usize;
-    let mut cjk_alpha = 0usize;
+    let mut ascii = 0usize;
+    let mut other_letters = 0usize;
+    let mut cjk = 0usize;
     let mut adjacent_cjk = false;
     let mut fullwidth_punct = 0usize;
     let mut digits = 0usize;
     let mut prev_was_cjk = false;
 
-    for ch in text.chars() {
-        if is_cjk_char(ch) {
-            cjk_alpha += 1;
-            non_ascii_alpha += 1;
-            if prev_was_cjk {
-                adjacent_cjk = true;
-            }
-            prev_was_cjk = true;
-        } else {
-            if ch.is_alphabetic() {
-                if ch.is_ascii() {
-                    ascii_alpha += 1;
-                } else {
-                    non_ascii_alpha += 1;
-                }
-            } else if ch.is_ascii_digit() {
-                digits += 1;
-            } else if is_fullwidth_cjk_punct(ch) {
-                fullwidth_punct += 1;
-            }
-            if !ch.is_whitespace() {
-                prev_was_cjk = false;
-            }
+    // Windows OCR may insert spaces even between adjacent CJK characters.
+    for ch in text.chars().filter(|ch| !ch.is_whitespace()) {
+        let current_cjk = is_cjk_char(ch);
+        if current_cjk {
+            cjk += 1;
+            adjacent_cjk |= prev_was_cjk;
+        } else if ch.is_ascii_alphabetic() {
+            ascii += 1;
+        } else if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch.is_alphabetic() {
+            other_letters += 1;
+        } else if is_fullwidth_cjk_punct(ch) {
+            fullwidth_punct += 1;
         }
+        prev_was_cjk = current_cjk;
     }
 
-    let total_alpha = ascii_alpha + non_ascii_alpha;
-    if total_alpha == 0 && digits == 0 {
+    let letters = ascii + other_letters + cjk;
+    if letters == 0 && digits == 0 {
         return 0;
     }
 
-    // Genuine CJK/multilingual content has either adjacent CJK clusters (even across Windows OCR
-    // single spaces) or meaningful CJK density, rather than 1-3 stray glyphs in 98% ASCII code.
-    let genuine_cjk = cjk_alpha >= 2 && (adjacent_cjk || cjk_alpha * 10 >= total_alpha);
-    let latin_dominant = ascii_alpha >= 12 && ascii_alpha * 10 >= total_alpha * 8;
+    // CJK recognizers sometimes insert isolated glyphs and punctuation into Latin code.
+    let genuine_cjk = cjk >= 2 && (adjacent_cjk || cjk * 10 >= letters);
+    let latin_dominant = ascii >= 12 && ascii * 10 >= letters * 8;
+    let cjk_score = match (genuine_cjk, latin_dominant) {
+        (true, false) => 6 * cjk as isize,
+        (true, true) => 5 * cjk as isize,
+        (false, true) => -10 * cjk as isize - 12 * fullwidth_punct as isize,
+        (false, false) => 4 * cjk as isize,
+    };
+    let base = (2 * ascii + digits + 5 * other_letters) as isize;
+    (base + cjk_score + token_score(text)).max(0) as usize
+}
 
-    let mut score: isize = (ascii_alpha as isize) * 2 + (digits as isize);
-
-    let non_cjk_non_ascii = non_ascii_alpha.saturating_sub(cjk_alpha);
-    score += (non_cjk_non_ascii as isize) * 5;
-
-    if genuine_cjk && !latin_dominant {
-        score += (cjk_alpha as isize) * 6;
-    } else if genuine_cjk {
-        score += (cjk_alpha as isize) * 5;
-    } else if latin_dominant {
-        // Isolated stray CJK glyphs (like `还`, `的`) inside English/code are hallucinations.
-        score -= (cjk_alpha as isize) * 10;
-    } else {
-        score += (cjk_alpha as isize) * 4;
-    }
-
-    // Fullwidth CJK punctuation (`：`, `）`, `．`, `「`) inside Latin-dominant text is strong noise.
-    if latin_dominant && !genuine_cjk {
-        score -= (fullwidth_punct as isize) * 12;
-    }
-
-    let mut single_ascii_run = 0usize;
+fn token_score(text: &str) -> isize {
+    let mut score = 0;
+    let mut previous_single = false;
     for tok in text.split_whitespace() {
         let bytes = tok.as_bytes();
-        if bytes.len() >= 3
+        let single = matches!(bytes, [c] if c.is_ascii_alphanumeric() || *c == b'/');
+        if single && previous_single {
+            score -= 5;
+        } else if bytes.len() >= 3
             && bytes
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
         {
             score += 2;
-            single_ascii_run = 0;
-        } else if matches!(bytes, [c] if c.is_ascii_alphanumeric() || *c == b'/') {
-            single_ascii_run += 1;
-            if single_ascii_run >= 2 {
-                score -= 5;
-            }
-        } else {
-            single_ascii_run = 0;
         }
+        previous_single = single;
     }
-
-    score.max(0) as usize
+    score
 }
 
 #[test]

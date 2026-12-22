@@ -100,8 +100,7 @@ fn render_styled_png(
         ReleaseDC(None, screen_dc);
 
         for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
+            *px = crate::capture::swap_red_blue_opaque(*px);
         }
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
