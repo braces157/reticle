@@ -212,10 +212,7 @@ pub(super) fn render_quick_ask_body(
 ) -> Option<f32> {
     let body_w = ui.available_width().max(120.0);
     let has_last_crop = app.last_crop.is_some();
-    let just_copied = app
-        .copied_at
-        .map(|t| t.elapsed() < COPY_FEEDBACK_DURATION)
-        .unwrap_or(false);
+    let just_copied = app.just_copied();
 
     let escape_pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let mut actions = AskActions::default();

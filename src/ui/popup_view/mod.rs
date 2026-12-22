@@ -12,8 +12,8 @@ use crate::snip::toolbar::{
 };
 use crate::ui::ocr_highlight;
 use crate::ui::popup::{
-    COPY_FEEDBACK_DURATION, POPUP_HEIGHT_MAX_RESULT, PopupContent, QUICK_ASK_HEIGHT_MAX,
-    QuickAskPreview, QuickAskState, SnipPopupApp, ToastKind,
+    POPUP_HEIGHT_MAX_RESULT, PopupContent, QUICK_ASK_HEIGHT_MAX, QuickAskPreview, QuickAskState,
+    SnipPopupApp, ToastKind,
 };
 use crate::ui::theme;
 use egui::text::{LayoutJob, TextFormat};
@@ -130,23 +130,7 @@ pub fn render_popup(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Conte
         .frame(Frame::NONE.fill(theme::BG_WINDOW))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let is_streaming_bar = matches!(
-                app.content,
-                PopupContent::Loading { .. }
-                    | PopupContent::Result {
-                        is_streaming: true,
-                        ..
-                    }
-                    | PopupContent::Ocr {
-                        ai_enhancing: true,
-                        ..
-                    }
-                    | PopupContent::QuickAsk(QuickAskState {
-                        is_streaming: true,
-                        ..
-                    })
-            );
-            if is_streaming_bar {
+            if app.content.is_streaming() {
                 render_loading_shimmer(ui);
             }
             measured_body_h = render_body(app, ui, ctx);
@@ -1220,10 +1204,7 @@ fn render_footer(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let just_copied = app
-                    .copied_at
-                    .map(|t| t.elapsed() < COPY_FEEDBACK_DURATION)
-                    .unwrap_or(false);
+                let just_copied = app.just_copied();
 
                 if just_copied {
                     copied_status_pill(ui);

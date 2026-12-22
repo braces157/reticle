@@ -12,7 +12,7 @@ fn test_popup_with_error(ctx: &egui::Context) -> (SnipPopupApp, ()) {
     let (tx, rx) = mpsc::channel::<UiEvent>();
     let slot = Arc::new(OnceLock::new());
     let _ = slot.set(ctx.clone());
-    let mut app = SnipPopupApp::new_for_test(
+    let mut app = SnipPopupApp::with_context(
         ctx,
         AppConfig::default(),
         std::env::temp_dir().join("snip-ui-test-config.json"),

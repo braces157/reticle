@@ -40,7 +40,7 @@ pub(crate) fn render_v2_toast(
                                 override_print_screen,
                             } => render_ready(ui, hotkey, *override_print_screen, hovered),
                             ToastKind::CopiedImage { cropped, thumb } => {
-                                render_copied(ui, cropped, thumb.as_ref(), hovered)
+                                render_copied(ui, cropped, thumb, hovered)
                             }
                             ToastKind::Notice {
                                 title,
@@ -62,7 +62,7 @@ pub(crate) fn render_v2_toast(
     match action {
         Some(ToastAction::Dismiss) => app.hide_popup(ctx),
         Some(ToastAction::Pin) => app.pin_copied_toast_image(ctx),
-        Some(ToastAction::Save) => app.save_copied_toast_image(ctx),
+        Some(ToastAction::Save) => app.save_copied_toast_image(),
         Some(ToastAction::Snip) => app.trigger_snip_overlay(ctx),
         None => {}
     }
@@ -136,7 +136,7 @@ fn render_ready(ui: &mut egui::Ui, hotkey: &str, override_print_screen: bool, ho
 fn render_copied(
     ui: &mut egui::Ui,
     cropped: &crate::capture::CroppedImage,
-    thumb: Option<&egui::TextureHandle>,
+    thumb: &egui::TextureHandle,
     hovered: bool,
 ) {
     paint_image_toast_thumb(ui, thumb);
@@ -207,38 +207,14 @@ fn paint_ready_toast_badge(ui: &mut egui::Ui) {
     paint_toast_ok_badge(p, rect);
 }
 
-fn paint_image_toast_thumb(ui: &mut egui::Ui, thumb: Option<&egui::TextureHandle>) {
+fn paint_image_toast_thumb(ui: &mut egui::Ui, thumb: &egui::TextureHandle) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
     let p = ui.painter();
     let r = CornerRadius::same(theme::RADIUS_MD);
     p.rect_filled(rect, r, Color32::from_rgb(24, 26, 36));
-    if let Some(tex) = thumb {
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        let inner = rect.shrink(1.0);
-        p.image(tex.id(), inner, uv, Color32::WHITE);
-    } else {
-        let bar = Color32::from_rgb(58, 61, 77);
-        p.rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(6.0, 8.0), Vec2::new(18.0, 3.0)),
-            CornerRadius::same(2),
-            bar,
-        );
-        p.rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(6.0, 15.0), Vec2::new(28.0, 3.0)),
-            CornerRadius::same(2),
-            bar,
-        );
-        p.rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(6.0, 21.0), Vec2::new(20.0, 3.0)),
-            CornerRadius::same(2),
-            bar,
-        );
-        p.rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(6.0, 28.0), Vec2::new(14.0, 3.0)),
-            CornerRadius::same(2),
-            Color32::from_rgb(45, 79, 122),
-        );
-    }
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let inner = rect.shrink(1.0);
+    p.image(thumb.id(), inner, uv, Color32::WHITE);
     p.rect_stroke(
         rect,
         r,

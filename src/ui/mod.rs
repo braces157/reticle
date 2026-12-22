@@ -11,13 +11,34 @@ use crate::config::AppConfig;
 use crate::providers::{SnipAction, SnipError, SnipOutput};
 use crate::snip::SnipMode;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc::Sender};
 
 pub type EguiContextSlot = Arc<OnceLock<egui::Context>>;
 
 pub fn wake_ui(slot: &EguiContextSlot) {
     if let Some(ctx) = slot.get() {
         ctx.request_repaint();
+    }
+}
+
+#[derive(Clone)]
+struct UiSender {
+    tx: Sender<UiEvent>,
+    slot: EguiContextSlot,
+}
+
+impl UiSender {
+    fn send(&self, event: UiEvent) {
+        let _ = self.tx.send(event);
+        wake_ui(&self.slot);
+    }
+
+    fn toast(&self, title: &str, message: impl Into<String>, is_warning: bool) {
+        self.send(UiEvent::ShowToast {
+            title: title.into(),
+            message: message.into(),
+            is_warning,
+        });
     }
 }
 

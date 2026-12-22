@@ -6,7 +6,7 @@ use crate::hotkey::{
 };
 use crate::snip::SnipMode;
 use crate::ui::brand::build_tray_icon;
-use crate::ui::{EguiContextSlot, UiEvent, wake_ui};
+use crate::ui::{EguiContextSlot, UiEvent, UiSender};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -140,27 +140,6 @@ fn post_tray_msg(tid: u32, msg: u32) {
         unsafe {
             let _ = PostThreadMessageW(tid, msg, Default::default(), Default::default());
         }
-    }
-}
-
-#[derive(Clone)]
-struct UiSender {
-    tx: Sender<UiEvent>,
-    slot: EguiContextSlot,
-}
-
-impl UiSender {
-    fn send(&self, event: UiEvent) {
-        let _ = self.tx.send(event);
-        wake_ui(&self.slot);
-    }
-
-    fn toast(&self, title: &str, message: impl Into<String>, is_warning: bool) {
-        self.send(UiEvent::ShowToast {
-            title: title.into(),
-            message: message.into(),
-            is_warning,
-        });
     }
 }
 
