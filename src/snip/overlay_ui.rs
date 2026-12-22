@@ -21,21 +21,10 @@ use crate::snip::toolbar::{
 use egui::{
     Area, Color32, CornerRadius, CursorIcon, FocusDirection, FontId, Frame, Id, Key, Margin,
     Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
-    TextureOptions, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
-use windows::core::w;
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOSENDCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-};
+pub use super::win32::{hide_overlay_viewport, prepare_overlay_window_cloaked};
+use super::win32::{initial_cursor_state, OverlayWindow};
 
 pub const OVERLAY_VIEWPORT_TITLE: &str = "SnipToolOverlayViewport";
 
@@ -72,11 +61,7 @@ pub struct SnipOverlaySession {
     stage: OverlayStage,
     capture_shape: CaptureShape,
     mode: SnipMode,
-    revealed: bool,
-    cloak_frames: u8,
-    stable_frames: u8,
-    reposition_attempts: u8,
-    window_phys_rect: ScreenRect,
+    window: OverlayWindow,
     active_idle_monitor: ScreenRect,
     last_cursor_phys: ScreenPt,
     mode_bar_id: Id,
@@ -108,8 +93,6 @@ pub struct SnipOverlaySession {
 impl SnipOverlaySession {
     pub fn new(ctx: &egui::Context, capture: VirtualScreenCapture, mode: SnipMode) -> Self {
         let initial_bounds = capture.bounds();
-        // Run BGRA->ColorImage conversion in parallel with Win32 monitor/window enumeration so
-        // DWM window queries add zero wall-clock latency to snip overlay open.
         let (color_image, (monitors, windows)) = std::thread::scope(|s| {
             let win_handle = s.spawn(|| (monitor_rects(), visible_windows(initial_bounds)));
             let img = capture.to_color_image();
@@ -128,11 +111,7 @@ impl SnipOverlaySession {
             stage: OverlayStage::Idle,
             capture_shape: CaptureShape::Area,
             mode,
-            revealed: false,
-            cloak_frames: 0,
-            stable_frames: 0,
-            reposition_attempts: 0,
-            window_phys_rect: initial_bounds,
+            window: OverlayWindow::new(initial_bounds),
             active_idle_monitor,
             last_cursor_phys,
             mode_bar_id: Id::unique("snip-capture-mode-bar"),
@@ -214,119 +193,9 @@ impl SnipOverlaySession {
         Self::base_viewport_builder().with_visible(false)
     }
 
-    fn sync_window_phys_rect(&mut self, expected: ScreenRect) -> Option<windows::Win32::Foundation::HWND> {
-        // SAFETY: Reads the physical bounding rect of our own uniquely titled overlay HWND.
-        unsafe {
-            let hwnd = FindWindowW(None, w!("SnipToolOverlayViewport")).ok()?;
-            if hwnd.is_invalid() {
-                return None;
-            }
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr).is_ok() {
-                let w = wr.right - wr.left;
-                let h = wr.bottom - wr.top;
-                if w > 0 && h > 0 {
-                    self.window_phys_rect = ScreenRect {
-                        x: wr.left,
-                        y: wr.top,
-                        width: w,
-                        height: h,
-                    };
-                    return Some(hwnd);
-                }
-            }
-            self.window_phys_rect = expected;
-            Some(hwnd)
-        }
-    }
-
-    fn ensure_win32_bounds_and_reveal(&mut self, ctx: &egui::Context, canvas_logical: Rect) {
-        let b = self.capture.bounds();
-        let hwnd = self.sync_window_phys_rect(b);
-
-        if !self.revealed {
-            // Stay invisibly cloaked (`DWMWA_CLOAK = 1`) until Win32 bounds, `WM_DPICHANGED`,
-            // AND the OpenGL/egui swapchain have all stabilized at exact `(b.x, b.y, b.w, b.h)`
-            // and swapped a full pixel-aligned frame to DWM. This eliminates both white flash
-            // and any visible multi-monitor move/snap-back jump on Alt+O.
-            set_overlay_cloaked(true);
-            self.cloak_frames = self.cloak_frames.saturating_add(1);
-
-            let bounds_match = self.window_phys_rect == b;
-            let ppp = ctx.pixels_per_point().max(1.0);
-            let gl_matches = is_gl_canvas_synced(canvas_logical, ppp, b);
-
-            // winit restores WS_CAPTION when showing the window, even at the correct size.
-            let style_changed = hwnd.is_some_and(apply_overlay_tool_popup_style);
-            if (style_changed || !bounds_match) && let Some(hwnd) = hwnd {
-                // SAFETY: Sizes our own cloaked overlay viewport in exact physical pixels.
-                // `SWP_NOSENDCHANGING` bypasses `WM_GETMINMAXINFO` single-monitor clamping.
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        b.x,
-                        b.y,
-                        b.width,
-                        b.height,
-                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
-                    );
-                }
-                let _ = self.sync_window_phys_rect(b);
-                self.stable_frames = 0;
-            } else if bounds_match && gl_matches {
-                self.stable_frames = self.stable_frames.saturating_add(1);
-            } else {
-                self.stable_frames = 0;
-            }
-
-            // Reveal once we have 2 consecutive settled frames (at least 1 full-size GL swap
-            // already in DWM) or after a short safety cap (~160ms) so we never stay hidden.
-            let ready_to_reveal = self.stable_frames >= 2 || self.cloak_frames >= 10;
-            if ready_to_reveal {
-                if let Some(hwnd) = hwnd {
-                    // SAFETY: Atomically reveals our already-positioned, already-painted overlay.
-                    unsafe {
-                        set_overlay_cloaked(false);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
-                } else {
-                    set_overlay_cloaked(false);
-                }
-                self.revealed = true;
-            } else {
-                ctx.request_repaint();
-            }
-            return;
-        }
-
-        // Post-reveal drift guard (should rarely trigger now that stabilization happens cloaked).
-        if self.window_phys_rect != b
-            && self.reposition_attempts < 4
-            && let Some(hwnd) = hwnd
-        {
-            self.reposition_attempts += 1;
-            // SAFETY: Restores exact physical multi-monitor bounds on our own overlay HWND.
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    b.x,
-                    b.y,
-                    b.width,
-                    b.height,
-                    SWP_NOACTIVATE | SWP_NOSENDCHANGING,
-                );
-            }
-            let _ = self.sync_window_phys_rect(b);
-            ctx.request_repaint();
-        }
-    }
-
-    /// Renders the interactive overlay inside its viewport and returns `Some(result)` when finished.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<SnipOverlayResult> {
         let ctx = ui.ctx().clone();
-        self.ensure_win32_bounds_and_reveal(&ctx, ui.max_rect());
+        self.window.sync(&ctx, ui.max_rect(), self.capture.bounds());
 
         if let Some(cmd) = self.handle_keyboard(&ctx) {
             return Some(self.finalize_command(cmd));
@@ -337,7 +206,7 @@ impl SnipOverlaySession {
         let capture_bounds = self.capture.bounds();
         // Always map canvas pixels and texture UVs against the HWND's ACTUAL physical rect so
         // Monitor 2 can never bleed onto Monitor 1 even during mixed-DPI transitions.
-        let bounds = self.window_phys_rect;
+        let bounds = self.window.bounds;
         let uv_rect = compute_overlay_uv(bounds, capture_bounds);
 
         egui::CentralPanel::default()
@@ -880,7 +749,7 @@ impl SnipOverlaySession {
                     plain && i.consume_key(Modifiers::NONE, Key::Enter),
                 )
             });
-            let bounds = self.window_phys_rect;
+            let bounds = self.window.bounds;
             if tab_next || tab_prev {
                 self.capture_shape = self
                     .capture_shape
@@ -1274,54 +1143,6 @@ impl SnipOverlaySession {
     }
 }
 
-fn set_overlay_cloaked(cloaked: bool) {
-    let flag: i32 = i32::from(cloaked);
-    // SAFETY: Standard DWM cloak attribute on our own uniquely titled overlay window.
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("SnipToolOverlayViewport"))
-            && !hwnd.is_invalid()
-        {
-            let disable_transitions: i32 = 1;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                (&raw const disable_transitions).cast(),
-                std::mem::size_of_val(&disable_transitions) as u32,
-            );
-            let no_border: u32 = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&raw const no_border).cast(),
-                std::mem::size_of_val(&no_border) as u32,
-            );
-            let square_corners = DWMWCP_DONOTROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const square_corners).cast(),
-                std::mem::size_of_val(&square_corners) as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAK,
-                (&raw const flag).cast(),
-                std::mem::size_of_val(&flag) as u32,
-            );
-        }
-    }
-}
-
-/// Checks whether the egui/OpenGL canvas physical dimensions match the target virtual screen
-/// within a tiny DPI rounding tolerance (4 physical px).
-fn is_gl_canvas_synced(canvas_logical: Rect, ppp: f32, expected: ScreenRect) -> bool {
-    let phys_w = (canvas_logical.width() * ppp).round() as i32;
-    let phys_h = (canvas_logical.height() * ppp).round() as i32;
-    (phys_w - expected.width).abs() <= 4 && (phys_h - expected.height).abs() <= 4
-}
-
-/// Computes the normalized texture UV rectangle for the sub-region of `capture_bounds`
-/// physically covered by `window_rect`, guaranteeing 1:1 pixel alignment on mixed-DPI monitors.
 fn compute_overlay_uv(window_rect: ScreenRect, capture_bounds: ScreenRect) -> Rect {
     if capture_bounds.width <= 0 || capture_bounds.height <= 0 {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -1333,85 +1154,6 @@ fn compute_overlay_uv(window_rect: ScreenRect, capture_bounds: ScreenRect) -> Re
     let u1 = ((window_rect.right() - capture_bounds.x) as f32 / w).clamp(0.0, 1.0);
     let v1 = ((window_rect.bottom() - capture_bounds.y) as f32 / h).clamp(0.0, 1.0);
     Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1))
-}
-
-/// Computes Win32 `GWL_STYLE` and `GWL_EXSTYLE` for a true borderless topmost tool overlay
-/// (`WS_POPUP` + `WS_EX_TOOLWINDOW`, no `WS_CAPTION`/`WS_THICKFRAME`/`WS_EX_APPWINDOW`).
-/// This prevents Windows tiling window managers (GlazeWM, komorebi, FancyZones) and Aero Snap
-/// from hijacking, tiling, or shifting the multi-monitor overlay onto Monitor 1 on Alt+O.
-fn compute_overlay_window_styles(cur_style: u32, cur_ex_style: u32) -> (u32, u32) {
-    let strip_style = WS_CAPTION.0
-        | WS_THICKFRAME.0
-        | WS_MINIMIZEBOX.0
-        | WS_MAXIMIZEBOX.0
-        | WS_SYSMENU.0
-        | WS_BORDER.0
-        | WS_DLGFRAME.0;
-    let new_style = (cur_style & !strip_style) | WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0;
-    let new_ex_style =
-        (cur_ex_style & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
-    (new_style, new_ex_style)
-}
-
-fn apply_overlay_tool_popup_style(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    // SAFETY: Updates window styles on our own uniquely titled overlay HWND so tiling WMs
-    // treat it as an unmanaged fullscreen overlay rather than a tileable application window.
-    unsafe {
-        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let cur_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let (new_style, new_ex_style) = compute_overlay_window_styles(cur_style, cur_ex_style);
-        if new_style != cur_style {
-            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
-        }
-        if new_ex_style != cur_ex_style {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
-        }
-        new_style != cur_style || new_ex_style != cur_ex_style
-    }
-}
-
-/// Cloaks, applies unmanaged tool-popup styles, and pre-sizes the overlay HWND before making it
-/// visible so neither DWM nor tiling WMs (GlazeWM/komorebi) flash or shift it on Alt+O.
-pub fn prepare_overlay_window_cloaked(bounds: ScreenRect) {
-    set_overlay_cloaked(true);
-    // SAFETY: Configures styles and physical bounds on our own overlay viewport while cloaked.
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("SnipToolOverlayViewport"))
-            && !hwnd.is_invalid()
-        {
-            apply_overlay_tool_popup_style(hwnd);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
-            );
-        }
-    }
-}
-
-pub fn hide_overlay_viewport(ctx: &egui::Context) {
-    set_overlay_cloaked(true);
-    ctx.send_viewport_cmd_to(overlay_viewport_id(), ViewportCommand::Visible(false));
-}
-
-fn initial_cursor_state(monitors: &[ScreenRect], fallback: ScreenRect) -> (ScreenPt, ScreenRect) {
-    let mut pt = POINT::default();
-    // SAFETY: Standard read-only Win32 cursor position query.
-    if unsafe { GetCursorPos(&mut pt).is_ok() } {
-        let cursor = ScreenPt { x: pt.x, y: pt.y };
-        let mon = monitor_under_point(cursor, monitors, fallback).1;
-        return (cursor, mon);
-    }
-    let mon = monitors.first().copied().unwrap_or(fallback);
-    let center = ScreenPt {
-        x: mon.x + mon.width / 2,
-        y: mon.y + mon.height / 2,
-    };
-    (center, mon)
 }
 
 pub(crate) fn paint_resize_handles(
@@ -1478,6 +1220,12 @@ fn handle_cursor(handle: ResizeHandle) -> CursorIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snip::win32::{compute_overlay_window_styles, is_gl_canvas_synced};
+    use egui::ViewportCommand;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
 
     #[test]
     fn hidden_and_active_overlay_builders_never_trigger_window_recreation() {
@@ -1595,7 +1343,7 @@ mod tests {
         let mut session = SnipOverlaySession::new(ctx, capture, mode);
         session.monitors = monitors;
         session.windows = windows;
-        session.window_phys_rect = bounds;
+        session.window.bounds = bounds;
         session.active_idle_monitor = session.monitors.first().copied().unwrap_or(bounds);
         session.last_cursor_phys = ScreenPt { x: 50, y: 50 };
         session

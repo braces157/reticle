@@ -7,6 +7,7 @@ pub mod save;
 mod spotlight;
 pub mod state;
 pub mod toolbar;
+mod win32;
 
 pub use actions::{execute_snip_command, ActionOutcome};
 pub use overlay_ui::{
