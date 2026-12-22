@@ -64,6 +64,7 @@ impl SnipPopupApp {
         revision: u64,
     ) {
         self.invalidate_pending_ocr();
+        self.copied_at = None;
         let ocr_req = self.ocr_copy_request_id;
         let rect = crop.screen_rect;
         self.last_crop = Some((Arc::clone(&crop), revision));
@@ -349,11 +350,16 @@ impl SnipPopupApp {
                 other => {
                     if !raw_text.trim().is_empty() {
                         let preview = OcrPreview::new(raw_text);
+                        let needs_copy = *text != preview.text || self.copied_at.is_none();
                         *text = preview.text;
                         *format_kind = preview.kind;
                         *format_badge = preview.badge;
                         *is_formatted_view = preview.badge.is_some();
                         *pending_ai_error = None;
+                        if needs_copy {
+                            Self::copy_to_clipboard(ctx, text);
+                            self.copied_at = Some(Instant::now());
+                        }
                         let height = window::estimate_ocr_height(text);
                         self.sync_measured_height(ctx, height);
                         None

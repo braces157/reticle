@@ -1474,6 +1474,42 @@ mod tests {
                 ..
             } if text == "rescued after partial"
         ));
+
+        // Case 4 (reverse order): partial AI delta arrives, local OCR succeeds into raw_text
+        // without copying because text is non-empty, then AI fails -> restored local preview
+        // must be copied and mark copied_at.
+        app.ocr_copy_request_id = 13;
+        app.copied_at = None;
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 13,
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            local_ocr_pending: true,
+            pending_ai_error: None,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_delta(&ctx, "partial");
+        app.present_ocr_result(&ctx, rect, 13, Ok("local backup text".into()));
+        assert!(app.copied_at.is_none());
+        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("disconnect".into())));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Ocr {
+                text,
+                ai_enhancing: false,
+                local_ocr_pending: false,
+                pending_ai_error: None,
+                ..
+            } if text == "local backup text"
+        ));
+        assert!(
+            app.copied_at.is_some(),
+            "restored local fallback must copy to clipboard when not previously copied"
+        );
     }
 
     #[test]
