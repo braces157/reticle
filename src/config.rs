@@ -157,14 +157,10 @@ impl SshTunnelConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub hotkey: String,
-    /// Fast 1-step screenshot hotkey: drag & release (or click a window/display) to immediately
-    /// copy the image to clipboard without opening the annotation/action toolbars.
-    /// Set to `null` or `""` to disable.
     #[serde(default = "default_quick_copy_hotkey")]
     pub quick_copy_hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_translate_hotkey: Option<String>,
-    /// Global hotkey to summon Quick AI Ask directly. Set to `null` or `""` to disable.
     #[serde(default = "default_quick_ask_hotkey")]
     pub quick_ask_hotkey: Option<String>,
     /// Intercept bare PrintScreen (`VK_SNAPSHOT`) via a low-level Windows keyboard hook
@@ -175,19 +171,13 @@ pub struct AppConfig {
     pub save_dir: Option<String>,
     pub target_language: String,
     pub mode: ProviderMode,
-    /// Pre-run OCR + Translate + Explain in the background right after a snip box settles
-    /// so clicking any action displays instantly or joins an already-streaming response.
     #[serde(default = "default_speculative_prefetch")]
     pub speculative_prefetch: bool,
-    /// Launch Reticle automatically when signing in to Windows (`HKCU\...\Run`).
     #[serde(default)]
     pub auto_start: bool,
-    /// Optional explicit proxy URL (e.g. `"socks5h://127.0.0.1:1080"` or `"http://127.0.0.1:7890"`).
     /// When omitted, Reticle uses the Windows system proxy automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
-    /// Optional Reticle-managed hidden SSH SOCKS5 tunnel (`ssh -D 127.0.0.1:<local_port> -N`).
-    /// Toggleable directly from the system tray menu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelConfig>,
     pub ai_provider: AiProviderConfig,
@@ -213,12 +203,22 @@ impl Default for AppConfig {
     }
 }
 
+fn normalize_opt_string(value: &mut Option<String>, trim: bool) {
+    if let Some(s) = value {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            *value = None;
+        } else if trim && trimmed.len() != s.len() {
+            *s = trimmed.to_owned();
+        }
+    }
+}
+
 impl AppConfig {
     pub fn has_byok_key(&self) -> bool {
         self.ai_provider.has_api_key()
     }
 
-    /// Returns the active proxy URL: managed SSH SOCKS5 tunnel when enabled, otherwise `proxy`.
     pub fn effective_proxy(&self) -> Option<String> {
         if let Some(ref tunnel) = self.ssh_tunnel
             && tunnel.enabled
@@ -243,37 +243,11 @@ impl AppConfig {
         if cfg.hotkey.trim().is_empty() {
             cfg.hotkey = DEFAULT_HOTKEY.to_string();
         }
-        if cfg
-            .quick_copy_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.quick_copy_hotkey = None;
-        }
-        if cfg
-            .quick_translate_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.quick_translate_hotkey = None;
-        }
-        if cfg
-            .quick_ask_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.quick_ask_hotkey = None;
-        }
-        if cfg.save_dir.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            cfg.save_dir = None;
-        }
-        if let Some(proxy) = cfg.proxy.as_deref().map(str::trim) {
-            if proxy.is_empty() {
-                cfg.proxy = None;
-            } else {
-                cfg.proxy = Some(proxy.to_string());
-            }
-        }
+        normalize_opt_string(&mut cfg.quick_copy_hotkey, false);
+        normalize_opt_string(&mut cfg.quick_translate_hotkey, false);
+        normalize_opt_string(&mut cfg.quick_ask_hotkey, false);
+        normalize_opt_string(&mut cfg.save_dir, false);
+        normalize_opt_string(&mut cfg.proxy, true);
         if cfg.target_language.trim().is_empty() {
             cfg.target_language = DEFAULT_TARGET_LANGUAGE.to_string();
         }
@@ -285,13 +259,7 @@ impl AppConfig {
             if tunnel.local_port == 0 {
                 tunnel.local_port = default_ssh_local_port();
             }
-            if let Some(id) = tunnel.identity_file.as_deref().map(str::trim) {
-                tunnel.identity_file = if id.is_empty() {
-                    None
-                } else {
-                    Some(id.to_string())
-                };
-            }
+            normalize_opt_string(&mut tunnel.identity_file, true);
         }
         Ok(cfg)
     }
@@ -307,10 +275,12 @@ impl AppConfig {
                 source,
             })?;
         }
-        let json = self.to_pretty_json().map_err(|source| ConfigError::ParseFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let json = self
+            .to_pretty_json()
+            .map_err(|source| ConfigError::ParseFailed {
+                path: path.to_path_buf(),
+                source,
+            })?;
         fs::write(path, json).map_err(|source| ConfigError::WriteFailed {
             path: path.to_path_buf(),
             source,
@@ -472,10 +442,8 @@ mod tests {
 
     #[test]
     fn load_or_create_at_writes_and_reloads_file() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "snip-translate-cfg-test-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("snip-translate-cfg-test-{}", std::process::id()));
         let path = temp_dir.join("config.json");
         let _ = fs::remove_dir_all(&temp_dir);
 
@@ -487,6 +455,27 @@ mod tests {
         assert_eq!(reloaded, AppConfig::default());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn optional_fields_preserve_nonblank_paths_and_trim_network_settings() {
+        let cfg = AppConfig::from_json_str(
+            r#"{
+            "quick_copy_hotkey": " ", "quick_translate_hotkey": " ", "quick_ask_hotkey": " ",
+            "save_dir": " folder ", "proxy": " socks5h://localhost ",
+            "ssh_tunnel": {"identity_file": " key "}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.quick_copy_hotkey, None);
+        assert_eq!(cfg.quick_translate_hotkey, None);
+        assert_eq!(cfg.quick_ask_hotkey, None);
+        assert_eq!(cfg.save_dir.as_deref(), Some(" folder "));
+        assert_eq!(cfg.proxy.as_deref(), Some("socks5h://localhost"));
+        assert_eq!(
+            cfg.ssh_tunnel.unwrap().identity_file.as_deref(),
+            Some("key")
+        );
     }
 
     #[test]
