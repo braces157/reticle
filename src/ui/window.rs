@@ -1,24 +1,27 @@
-use crate::capture::{monitor_rects, ScreenRect};
+use crate::capture::{ScreenRect, monitor_rects};
 use crate::providers::SnipOutput;
 use crate::snip::state::active_monitor_for;
-use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, POPUP_WIDTH, QUICK_ASK_POPUP_WIDTH};
+#[cfg(test)]
+use crate::ui::popup::POPUP_WIDTH;
+use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, QUICK_ASK_POPUP_WIDTH};
 use egui::Pos2;
 use std::path::Path;
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, GWL_EXSTYLE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+use windows::core::w;
 
 const POPUP_HEIGHT_MIN_RESULT: f32 = 136.0;
 
@@ -29,7 +32,6 @@ pub(crate) fn compute_popup_window_ex_style(cur_ex_style: u32) -> u32 {
     (cur_ex_style & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0
 }
 
-/// Applies Windows 11 native DWM rounded corners, dark shadow, and clean neutral border.
 pub fn apply_popup_dwm_styling() -> bool {
     // SAFETY: Finds our own top-level viewport window and sets standard Windows 11 DWM attributes.
     unsafe {
@@ -58,7 +60,7 @@ pub fn apply_popup_dwm_styling() -> bool {
                 (&raw const disable_transitions).cast(),
                 std::mem::size_of_val(&disable_transitions) as u32,
             );
-            // Razor-thin obsidian rim RGB(36, 36, 41) -> COLORREF 0x00292424
+
             let border_color: u32 = 0x00292424;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -138,9 +140,8 @@ pub fn focus_popup_window() -> bool {
         } else {
             0
         };
-        let attached = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let ok = SetForegroundWindow(hwnd).as_bool();
         let _ = SetFocus(Some(hwnd));
@@ -203,10 +204,7 @@ pub fn estimate_result_height(output: &SnipOutput, ocr_expanded: bool) -> f32 {
 
     if let Some(ref raw) = output.original_text {
         if is_short_ocr(raw) {
-            let ocr_lines: usize = raw
-                .lines()
-                .map(|l| (l.chars().count() / 48) + 1)
-                .sum();
+            let ocr_lines: usize = raw.lines().map(|l| (l.chars().count() / 48) + 1).sum();
             h += 18.0 + (ocr_lines.max(1) as f32) * 18.0;
         } else if ocr_expanded {
             let ocr_lines: usize = raw
@@ -224,19 +222,11 @@ pub fn estimate_result_height(output: &SnipOutput, ocr_expanded: bool) -> f32 {
 }
 
 pub fn estimate_ocr_height(text: &str) -> f32 {
-    let wrapped: usize = text
-        .lines()
-        .map(|l| (l.chars().count() / 44) + 1)
-        .sum();
+    let wrapped: usize = text.lines().map(|l| (l.chars().count() / 44) + 1).sum();
     let h = 152.0 + (wrapped.max(2) as f32) * 21.0;
     h.clamp(POPUP_HEIGHT_MIN_RESULT + 24.0, POPUP_HEIGHT_MAX_RESULT)
 }
 
-/// Computes the popup top-left in logical points relative to `anchor` and the active monitor:
-/// 1) Directly to the RIGHT of the snipped image (top-aligned),
-/// 2) To the LEFT of the snipped image (top-aligned) if near the right monitor edge,
-/// 3) Docked along the right edge of the active monitor at the snip's vertical position
-///    if the snip spans nearly the full width (never dumped at the bottom of the screen).
 #[cfg(test)]
 pub fn compute_popup_pos_in_monitor(
     anchor: Option<ScreenRect>,
@@ -281,20 +271,13 @@ pub fn compute_popup_pos_in_monitor_with_width(
         } else if left_x >= mon_l + margin {
             (left_x, ry)
         } else {
-            // Very wide snip: keep beside the right edge at the snip's vertical level.
             (max_x, ry)
         }
     } else {
-        // Standalone system toast (no snip anchor): top-right/bottom-right primary corner.
         (mon_r - width - 20.0, mon_b - height - 62.0)
     };
 
     Pos2::new(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
-}
-
-#[allow(dead_code)]
-pub fn compute_popup_pos(ctx: &egui::Context, anchor: Option<ScreenRect>, height: f32) -> Pos2 {
-    compute_popup_pos_with_width(ctx, anchor, POPUP_WIDTH, height)
 }
 
 pub fn compute_popup_pos_with_width(
@@ -365,8 +348,7 @@ pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
         mon_l + 12.0,
         (mon_r - QUICK_ASK_POPUP_WIDTH - 12.0).max(mon_l + 12.0),
     );
-    let y = (mon_t + mon_h * 0.22)
-        .clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
+    let y = (mon_t + mon_h * 0.22).clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
     Pos2::new(x, y)
 }
 
@@ -452,7 +434,7 @@ mod tests {
             width: 1646,
             height: 1029,
         };
-        // Matches user's screenshot: center-right snip (x=560..1350) leaving only ~296px on right
+
         let snip = ScreenRect {
             x: 560,
             y: 280,
