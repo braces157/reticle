@@ -1,5 +1,5 @@
 use crate::capture::{ScreenRect, VirtualScreenCapture};
-use crate::snip::state::{phys_rect_to_logical, ScreenPt};
+use crate::snip::state::ScreenPt;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +265,13 @@ pub fn paint_op(
         } => {
             let p1 = phys_pt_to_logical(*from, canvas, bounds);
             let p2 = phys_pt_to_logical(*to, canvas, bounds);
-            paint_arrow(painter, p1, p2, rgba_to_c32(*color), (stroke_px * scale).max(1.5));
+            paint_arrow(
+                painter,
+                p1,
+                p2,
+                rgba_to_c32(*color),
+                (stroke_px * scale).max(1.5),
+            );
         }
         AnnotationOp::Freehand {
             points,
@@ -360,15 +366,21 @@ fn paint_live_mosaic(
     }
     let step = block_size.max(4) as i32;
     let full_w = capture.width as usize;
+    let sx = canvas.width() / bounds.width as f32;
+    let sy = canvas.height() / bounds.height as f32;
+    let logical_x = |x: i32| canvas.min.x + (x - bounds.x) as f32 * sx;
+    let logical_y = |y: i32| canvas.min.y + (y - bounds.y) as f32 * sy;
 
     let mut y = clamped.y;
     while y < clamped.bottom() {
         let bh = (clamped.bottom() - y).min(step);
+        let sample_y = (y + bh / 2 - bounds.y).clamp(0, capture.height - 1) as usize;
+        let top = logical_y(y);
+        let bottom = logical_y(y + bh);
         let mut x = clamped.x;
         while x < clamped.right() {
             let bw = (clamped.right() - x).min(step);
             let sample_x = (x + bw / 2 - bounds.x).clamp(0, capture.width - 1) as usize;
-            let sample_y = (y + bh / 2 - bounds.y).clamp(0, capture.height - 1) as usize;
             let idx = (sample_y * full_w + sample_x) * 4;
             let color = if idx + 3 < capture.bgra.len() {
                 Color32::from_rgb(
@@ -379,14 +391,11 @@ fn paint_live_mosaic(
             } else {
                 Color32::GRAY
             };
-            let cell = ScreenRect {
-                x,
-                y,
-                width: bw,
-                height: bh,
-            };
-            let cell_log = phys_rect_to_logical(cell, canvas, bounds);
-            painter.rect_filled(cell_log, 0.0, color);
+            let cell = Rect::from_min_max(
+                Pos2::new(logical_x(x), top),
+                Pos2::new(logical_x(x + bw), bottom),
+            );
+            painter.rect_filled(cell, 0.0, color);
             x += step;
         }
         y += step;
@@ -442,15 +451,24 @@ mod tests {
     #[test]
     fn mosaic_draft_resizes_reversibly_around_anchor() {
         let anchor = ScreenPt { x: 100, y: 100 };
-        let mut draft =
-            DraftAnnotation::begin(AnnotationTool::Mosaic, anchor, PALETTE[0], StrokeSize::Medium)
-                .expect("mosaic draft");
+        let mut draft = DraftAnnotation::begin(
+            AnnotationTool::Mosaic,
+            anchor,
+            PALETTE[0],
+            StrokeSize::Medium,
+        )
+        .expect("mosaic draft");
 
         draft.update(ScreenPt { x: 220, y: 180 });
         assert!(matches!(
             draft.op,
             AnnotationOp::Mosaic {
-                rect: ScreenRect { x: 100, y: 100, width: 120, height: 80 },
+                rect: ScreenRect {
+                    x: 100,
+                    y: 100,
+                    width: 120,
+                    height: 80
+                },
                 ..
             }
         ));
@@ -459,7 +477,12 @@ mod tests {
         assert!(matches!(
             draft.op,
             AnnotationOp::Mosaic {
-                rect: ScreenRect { x: 60, y: 70, width: 40, height: 30 },
+                rect: ScreenRect {
+                    x: 60,
+                    y: 70,
+                    width: 40,
+                    height: 30
+                },
                 ..
             }
         ));
