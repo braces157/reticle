@@ -18,22 +18,17 @@ struct OcrPreview {
 
 impl OcrPreview {
     fn new(raw: &str) -> Self {
-        let kind = (!raw.is_empty()).then(|| ocr_format::detect_kind(raw));
-        if matches!(kind, Some(SmartFormatKind::Json | SmartFormatKind::Code)) {
-            let formatted = ocr_format::smart_format(raw);
-            Self {
-                text: formatted.text,
-                kind,
-                badge: Some(formatted.kind.label()),
-            }
-        } else {
-            Self {
-                text: raw.to_owned(),
-                kind,
-                badge: None,
-            }
-        }
+        let (text, kind, badge) = ocr_format::format_preview(raw);
+        Self { text, kind, badge }
     }
+}
+
+fn is_no_text_sentinel_prefix(text: &str) -> bool {
+    const SENTINEL: &str = "NO_TEXT_DETECTED";
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= SENTINEL.len()
+        && SENTINEL[..trimmed.len()].eq_ignore_ascii_case(trimmed)
 }
 
 impl SnipPopupApp {
@@ -51,28 +46,36 @@ impl SnipPopupApp {
         )
     }
 
-    pub(super) fn start_ocr(&mut self, ctx: &egui::Context, cropped: CroppedImage, revision: u64) {
-        self.ocr_copy_request_id = self.ocr_copy_request_id.wrapping_add(1);
-        let rect = cropped.screen_rect;
-        let crop = Arc::new(cropped);
+    pub(super) fn start_ocr(
+        &mut self,
+        ctx: &egui::Context,
+        crop: Arc<CroppedImage>,
+        revision: u64,
+    ) {
+        self.invalidate_pending_ocr();
+        let ocr_req = self.ocr_copy_request_id;
+        let rect = crop.screen_rect;
         self.last_crop = Some((Arc::clone(&crop), revision));
         match self.attach_ocr(rect, revision) {
-            OcrAttach::Ready(result) => self.present_ocr_result(ctx, rect, result),
+            OcrAttach::Ready(result) => self.present_ocr_result(ctx, rect, ocr_req, result),
             OcrAttach::AttachedRunning => {
                 if self.use_ai_ocr() {
-                    self.open_ai_ocr_card_immediately(ctx, Some(rect));
+                    self.open_ai_ocr_card_immediately(ctx, Some(rect), ocr_req);
                 }
             }
             OcrAttach::Miss if self.use_ai_ocr() => {
-                self.open_ai_ocr_card_immediately(ctx, Some(rect));
-                self.attach_ocr(rect, revision);
+                self.open_ai_ocr_card_immediately(ctx, Some(rect), ocr_req);
+                if let OcrAttach::Ready(result) = self.attach_ocr(rect, revision) {
+                    self.present_ocr_result(ctx, rect, ocr_req, result);
+                }
             }
             OcrAttach::Miss => {
+                self.prefetch.cancel_all();
                 execute_snip_command(
-                    crop.as_ref().clone(),
+                    crop,
                     SnipCommand::OcrCopy,
                     &self.config,
-                    self.ocr_copy_request_id,
+                    ocr_req,
                     &self.ui.tx,
                     &self.ui.slot,
                 );
@@ -89,6 +92,7 @@ impl SnipPopupApp {
             ai_enhancing,
             user_edited,
             is_formatted_view,
+            ..
         } = &mut self.content
         else {
             return;
@@ -119,12 +123,18 @@ impl SnipPopupApp {
         &mut self,
         ctx: &egui::Context,
         screen_rect: ScreenRect,
+        request_id: u64,
         result: Result<String, String>,
     ) {
         let anchor = Some(screen_rect);
 
         let use_ai_ocr = self.use_ai_ocr();
-        if use_ai_ocr && matches!(self.content, PopupContent::Ocr { .. }) {
+        if use_ai_ocr
+            && matches!(
+                self.content,
+                PopupContent::Ocr { ocr_request_id, .. } if ocr_request_id == request_id
+            )
+        {
             if let Ok(local) = result {
                 self.merge_local_preview(ctx, &local);
             }
@@ -134,7 +144,7 @@ impl SnipPopupApp {
             Ok(text) => text,
             Err(err) => {
                 if use_ai_ocr && self.last_crop.is_some() {
-                    self.open_ai_ocr_card_immediately(ctx, anchor);
+                    self.open_ai_ocr_card_immediately(ctx, anchor, request_id);
                 } else {
                     self.show_toast(ctx, "OCR Failed", err, true, anchor);
                 }
@@ -153,6 +163,7 @@ impl SnipPopupApp {
         }
         let height = window::estimate_ocr_height(&preview.text);
         self.content = PopupContent::Ocr {
+            ocr_request_id: request_id,
             text: preview.text,
             raw_text: trimmed.to_owned(),
             format_kind: preview.kind,
@@ -177,9 +188,15 @@ impl SnipPopupApp {
         );
     }
 
-    fn open_ai_ocr_card_immediately(&mut self, ctx: &egui::Context, anchor: Option<ScreenRect>) {
+    fn open_ai_ocr_card_immediately(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: Option<ScreenRect>,
+        request_id: u64,
+    ) {
         let height = window::estimate_ocr_height("");
         self.content = PopupContent::Ocr {
+            ocr_request_id: request_id,
             text: String::new(),
             raw_text: String::new(),
             format_kind: None,
@@ -212,12 +229,11 @@ impl SnipPopupApp {
 
     pub(super) fn apply_ai_ocr_delta(&mut self, ctx: &egui::Context, raw_stream: &str) {
         let cleaned = strip_outer_code_fence(raw_stream);
-        if cleaned.is_empty() {
+        if cleaned.is_empty() || is_no_text_sentinel_prefix(&cleaned) {
             return;
         }
         if let PopupContent::Ocr {
             text,
-            format_kind,
             ai_enhancing,
             user_edited,
             ..
@@ -227,7 +243,6 @@ impl SnipPopupApp {
                 return;
             }
             *text = cleaned;
-            *format_kind = Some(ocr_format::detect_kind(text));
             *ai_enhancing = true;
             let est_h = window::estimate_ocr_height(text);
             self.sync_measured_height(ctx, est_h);
@@ -251,10 +266,8 @@ impl SnipPopupApp {
         } = &mut self.content
         {
             *ai_enhancing = false;
-            if let Ok(output) = result
-                && !output.primary_text.is_empty()
-            {
-                if !*user_edited {
+            match result {
+                Ok(output) if !output.primary_text.is_empty() && !*user_edited => {
                     *text = output.primary_text;
                     raw_text.clone_from(text);
                     *format_kind = Some(ocr_format::detect_kind(text));
@@ -264,10 +277,21 @@ impl SnipPopupApp {
                     let height = window::estimate_ocr_height(text);
                     self.sync_measured_height(ctx, height);
                 }
-            } else if !*user_edited && text.trim().is_empty() {
-                let anchor = self.last_crop.as_ref().map(|(c, _)| c.screen_rect);
-                self.no_ocr_text(ctx, anchor);
-                return;
+                Err(
+                    SnipError::ProviderFailed(msg)
+                    | SnipError::UnsupportedAction(msg)
+                    | SnipError::OcrFailed(msg),
+                ) if !*user_edited && text.trim().is_empty() => {
+                    let anchor = self.last_crop.as_ref().map(|(c, _)| c.screen_rect);
+                    self.show_toast(ctx, "OCR Failed", msg, true, anchor);
+                    return;
+                }
+                _ if !*user_edited && text.trim().is_empty() => {
+                    let anchor = self.last_crop.as_ref().map(|(c, _)| c.screen_rect);
+                    self.no_ocr_text(ctx, anchor);
+                    return;
+                }
+                _ => {}
             }
         }
         ctx.request_repaint();

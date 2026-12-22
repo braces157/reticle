@@ -324,7 +324,7 @@ fn finish_vision(
             } else {
                 trim_owned(content)
             };
-            if cleaned.eq_ignore_ascii_case("NO_TEXT_DETECTED") && ocr_text.is_none() {
+            if cleaned.eq_ignore_ascii_case("NO_TEXT_DETECTED") {
                 return Err(SnipError::NoTextDetected);
             }
             Ok(SnipOutput {

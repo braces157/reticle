@@ -155,6 +155,7 @@ fn disables_reasoning_for_openrouter_and_thinking_for_custom_gateways() {
             "https://example.com/openrouter.ai/v1",
             OpenAiGateway::Custom,
         ),
+        ("https://api.openrouter.ai/v1", OpenAiGateway::OpenRouter),
         (
             "https://api.OPENROUTER.ai:443/v1",
             OpenAiGateway::OpenRouter,
@@ -183,6 +184,18 @@ fn strip_outer_code_fence_removes_markdown_wrapper_preserving_indent() {
         "    pub fn demo() {\n        println!(\"ok\");\n    }"
     );
     assert_eq!(strip_outer_code_fence("plain text"), "plain text");
+}
+
+#[test]
+fn finish_vision_rejects_no_text_sentinel_even_when_local_ocr_exists() {
+    let err = finish_vision(
+        SnipAction::Ocr,
+        "OpenAI".into(),
+        Ok(("NO_TEXT_DETECTED".into(), 0, StreamStats::default())),
+        Some("local preview".into()),
+    )
+    .unwrap_err();
+    assert_eq!(err, SnipError::NoTextDetected);
 }
 
 #[test]
@@ -220,8 +233,12 @@ fn ask_payloads_handle_text_only_multi_turn_and_image_attachments() {
         json!(0)
     );
 
-    let openai_single =
-        build_openai_ask_body(OpenAiGateway::Official, "gpt-4o-mini", &single, true);
+    let openai_single = build_openai_ask_body(
+        OpenAiGateway::parse(DEFAULT_OPENAI_BASE_URL),
+        "gpt-4o-mini",
+        &single,
+        true,
+    );
     assert_eq!(openai_single["messages"][0]["role"], json!("system"));
     assert_eq!(openai_single["messages"][1]["role"], json!("user"));
     assert_eq!(

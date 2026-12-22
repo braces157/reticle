@@ -93,6 +93,7 @@ fn ocr_view_renders_inline_editor_and_supports_smart_format_join_and_reset() {
     let (mut app, _rt) = test_popup_with_error(&ctx);
     let raw = "Hello   wor-\nld ,\nnext line .";
     app.content = PopupContent::Ocr {
+        ocr_request_id: 1,
         text: raw.to_string(),
         raw_text: raw.to_string(),
         format_kind: None,

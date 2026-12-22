@@ -18,13 +18,14 @@ const MAX_OPACITY: f32 = 1.0;
 const HUD_DURATION: Duration = Duration::from_millis(1100);
 
 pub struct PinCommandEvent {
-    pub cropped: CroppedImage,
+    pub pin_id: u64,
+    pub cropped: Arc<CroppedImage>,
     pub command: SnipCommand,
 }
 
 struct PinRuntimeState {
     title: String,
-    cropped: CroppedImage,
+    cropped: Arc<CroppedImage>,
     texture: TextureHandle,
     base_size: Vec2,
     zoom: f32,
@@ -84,7 +85,7 @@ impl PinRuntimeState {
         &mut self,
         ui: &mut egui::Ui,
         total_pins: usize,
-        push_event: impl Fn(&CroppedImage, SnipCommand),
+        push_event: impl Fn(&Arc<CroppedImage>, SnipCommand),
     ) {
         self.sync_win32_style();
         let ctx = ui.ctx();
@@ -117,7 +118,7 @@ impl PinRuntimeState {
     fn handle_shortcuts(
         &mut self,
         ctx: &egui::Context,
-        push_event: impl FnOnce(&CroppedImage, SnipCommand),
+        push_event: impl FnOnce(&Arc<CroppedImage>, SnipCommand),
     ) {
         let (command, reset, scroll_y, shift) = ctx.input(|i| {
             let ctrl = i.modifiers.matches_logically(Modifiers::CTRL);
@@ -234,7 +235,7 @@ impl PinRuntimeState {
         &mut self,
         ui: &mut egui::Ui,
         total_pins: usize,
-        push_event: impl Fn(&CroppedImage, SnipCommand),
+        push_event: impl Fn(&Arc<CroppedImage>, SnipCommand),
     ) {
         let action = |ui: &mut egui::Ui, label: &str, command| {
             if ui.button(label).clicked() {
@@ -292,7 +293,7 @@ fn paint_close_button(painter: &egui::Painter, c: Pos2, over_close: bool) {
 }
 
 impl PinnedSnip {
-    fn new(id: u64, ctx: &egui::Context, cropped: CroppedImage) -> Self {
+    fn new(id: u64, ctx: &egui::Context, cropped: Arc<CroppedImage>) -> Self {
         let ppp = ctx.pixels_per_point().max(1.0);
         let color_image = ColorImage::from_rgba_unmultiplied(
             [cropped.width as usize, cropped.height as usize],
@@ -355,7 +356,7 @@ pub struct PinManager {
 }
 
 impl PinManager {
-    pub fn add_pin(&mut self, ctx: &egui::Context, cropped: CroppedImage) {
+    pub fn add_pin(&mut self, ctx: &egui::Context, cropped: Arc<CroppedImage>) {
         self.next_id = self.next_id.wrapping_add(1);
         let w = cropped.width;
         let h = cropped.height;
@@ -412,6 +413,7 @@ impl PinManager {
         let total_pins = self.pins.len();
 
         for pin in &self.pins {
+            let pin_id = pin.id;
             let vp_id = pin.viewport_id;
             let builder = pin.builder.clone();
             let state = Arc::clone(&pin.state);
@@ -426,7 +428,8 @@ impl PinManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(PinCommandEvent {
-                            cropped: cropped.clone(),
+                            pin_id,
+                            cropped: Arc::clone(cropped),
                             command,
                         });
                     vp_ctx.request_repaint_of(ViewportId::ROOT);
@@ -464,7 +467,7 @@ mod tests {
                 height: 1,
             },
         };
-        let pin = PinnedSnip::new(1, &ctx, crop);
+        let pin = PinnedSnip::new(1, &ctx, Arc::new(crop));
         let mut state = pin.state.lock().unwrap();
         state.apply_scroll(&ctx, 1.0, false);
         state.apply_scroll(&ctx, -1.0, true);

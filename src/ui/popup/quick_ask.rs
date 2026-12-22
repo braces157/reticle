@@ -110,7 +110,7 @@ fn encode_image(crop: &CroppedImage) -> Result<EncodedVisionAsset, String> {
         .map_err(|e| e.to_string())?;
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpeg);
     Ok(EncodedVisionAsset {
-        jpeg: Arc::new(jpeg),
+        jpeg_len: jpeg.len(),
         b64: Arc::new(b64),
         dims: (w, h),
     })
@@ -328,7 +328,7 @@ impl SnipPopupApp {
                     let mut input = SnipInput::from_preencoded_jpeg(
                         asset.b64,
                         asset.dims,
-                        asset.jpeg.len(),
+                        asset.jpeg_len,
                         None,
                         SnipAction::ExplainCode,
                         target_lang,
@@ -361,6 +361,7 @@ impl SnipPopupApp {
     pub(crate) fn open_quick_ask_standalone(&mut self, ctx: &egui::Context) {
         let summoned_at = Instant::now();
         self.abort_active_ask();
+        self.invalidate_pending_ocr();
         self.reload_config_if_modified();
         if self.prev_foreground_hwnd.is_none() {
             self.prev_foreground_hwnd = window::capture_foreground_window();
@@ -377,20 +378,22 @@ impl SnipPopupApp {
     pub(crate) fn open_quick_ask_with_crop(
         &mut self,
         ctx: &egui::Context,
-        crop: CroppedImage,
+        crop: Arc<CroppedImage>,
         doc_revision: u64,
     ) {
         let summoned_at = Instant::now();
         self.abort_active_ask();
+        self.invalidate_pending_ocr();
         self.reload_config_if_modified();
         let anchor = Some(crop.screen_rect);
 
         let mut state = QuickAskState::new(None, Some(summoned_at));
-        state.attach(
-            self.snip_attachment(ctx, &crop, doc_revision)
-                .map_err(|err| format!("Could not attach snip image: {err}")),
-        );
-        self.last_crop = Some((Arc::new(crop), doc_revision));
+        let attachment = self
+            .snip_attachment(ctx, &crop, doc_revision)
+            .map_err(|err| format!("Could not attach snip image: {err}"));
+        self.prefetch.cancel_all();
+        state.attach(attachment);
+        self.last_crop = Some((crop, doc_revision));
         self.copied_at = None;
         self.content = PopupContent::QuickAsk(state);
         self.show_or_resize_popup(ctx, anchor, 260.0, true);

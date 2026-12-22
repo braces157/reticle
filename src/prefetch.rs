@@ -61,7 +61,7 @@ const STREAM_DELTA_UI_THROTTLE: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Clone)]
 pub struct EncodedVisionAsset {
-    pub jpeg: Arc<Vec<u8>>,
+    pub jpeg_len: usize,
     pub b64: Arc<String>,
     pub dims: (u32, u32),
 }
@@ -527,7 +527,7 @@ fn encode_vision_asset_blocking(
         .map_err(|e| e.to_string())?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     Ok(EncodedVisionAsset {
-        jpeg: Arc::new(jpeg),
+        jpeg_len: jpeg.len(),
         b64: Arc::new(b64),
         dims: (w, h),
     })
@@ -595,7 +595,7 @@ impl ActionTask {
                 Ok(SnipInput::from_preencoded_jpeg(
                     asset.b64,
                     asset.dims,
-                    asset.jpeg.len(),
+                    asset.jpeg_len,
                     watch.ready_text(),
                     self.action,
                     self.target_language,
@@ -851,8 +851,12 @@ mod tests {
         let asset = mgr
             .cached_vision_asset(rect, 0)
             .expect("cached vision asset ready");
-        assert!(asset.jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(!asset.b64.is_empty());
+        let decoded_jpeg = base64::engine::general_purpose::STANDARD
+            .decode(asset.b64.as_bytes())
+            .expect("valid base64");
+        assert!(decoded_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_eq!(decoded_jpeg.len(), asset.jpeg_len);
         let task = ActionTask {
             crop: Arc::new(CroppedImage {
                 width: 0,
@@ -868,7 +872,7 @@ mod tests {
             .prepare_action_input(&session.state, &CancelToken::new())
             .unwrap();
         assert!(input.image_bytes.is_empty());
-        assert_eq!(input.image_bytes_len, Some(asset.jpeg.len()));
+        assert_eq!(input.image_bytes_len, Some(asset.jpeg_len));
         assert!(Arc::ptr_eq(input.image_b64.as_ref().unwrap(), &asset.b64));
     }
 

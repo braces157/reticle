@@ -44,6 +44,7 @@ const FOCUS_GRACE_PERIOD: Duration = Duration::from_millis(380);
 const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(3);
 const POPUP_HIDE_CAPTURE_DELAY: Duration = Duration::from_millis(55);
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1600);
+const PIN_REVISION_BIT: u64 = 1 << 63;
 
 pub(crate) enum ToastKind {
     Ready {
@@ -76,6 +77,7 @@ pub(crate) enum PopupContent {
         is_streaming: bool,
     },
     Ocr {
+        ocr_request_id: u64,
         text: String,
         raw_text: String,
         format_kind: Option<SmartFormatKind>,
@@ -276,8 +278,13 @@ impl SnipPopupApp {
         }
     }
 
+    pub(super) fn invalidate_pending_ocr(&mut self) {
+        self.ocr_copy_request_id = self.ocr_copy_request_id.wrapping_add(1);
+    }
+
     pub(crate) fn hide_popup(&mut self, ctx: &egui::Context) {
         self.abort_active_ask();
+        self.invalidate_pending_ocr();
         self.visible = false;
         self.was_focused = false;
         self.popup_cloak_frames = None;
@@ -419,6 +426,7 @@ impl SnipPopupApp {
     }
 
     fn start_snip_overlay_now(&mut self, ctx: &egui::Context, mode: SnipMode) {
+        self.invalidate_pending_ocr();
         self.prefetch.cancel_all();
         self.reload_config_if_modified();
         match capture_virtual_screen() {
@@ -480,6 +488,7 @@ impl SnipPopupApp {
         total: Duration,
     ) {
         self.abort_active_ask();
+        self.invalidate_pending_ocr();
         self.content = PopupContent::Toast {
             kind,
             total,
@@ -498,7 +507,7 @@ impl SnipPopupApp {
         {
             let img = Arc::clone(cropped);
             self.hide_popup(ctx);
-            self.pins.add_pin(ctx, Arc::unwrap_or_clone(img));
+            self.pins.add_pin(ctx, img);
         }
     }
 
@@ -550,7 +559,7 @@ impl SnipPopupApp {
                 command,
                 doc_revision,
             } => {
-                self.execute_cropped_command(ctx, cropped, command, doc_revision);
+                self.execute_cropped_command(ctx, Arc::new(cropped), command, doc_revision);
             }
         }
     }
@@ -558,7 +567,7 @@ impl SnipPopupApp {
     fn execute_cropped_command(
         &mut self,
         ctx: &egui::Context,
-        cropped: CroppedImage,
+        cropped: Arc<CroppedImage>,
         command: SnipCommand,
         doc_revision: u64,
     ) {
@@ -566,7 +575,10 @@ impl SnipPopupApp {
             self.start_ocr(ctx, cropped, doc_revision);
             return;
         }
-        if !matches!(command, SnipCommand::Translate | SnipCommand::ExplainCode) {
+        if !matches!(
+            command,
+            SnipCommand::Translate | SnipCommand::ExplainCode | SnipCommand::QuickAsk
+        ) {
             self.prefetch.cancel_all();
         }
 
@@ -585,7 +597,7 @@ impl SnipPopupApp {
                 self.present_toast(
                     ctx,
                     ToastKind::CopiedImage {
-                        cropped: Arc::new(img),
+                        cropped: img,
                         thumb,
                     },
                     anchor,
@@ -605,7 +617,7 @@ impl SnipPopupApp {
                 is_warning,
             } => self.show_toast(ctx, title, message, is_warning, None),
             ActionOutcome::ProcessCrop { crop, action } => {
-                self.last_crop = Some((Arc::new(crop), doc_revision));
+                self.last_crop = Some((crop, doc_revision));
                 self.copied_at = None;
                 self.dispatch_processing(ctx, action, true);
             }
@@ -673,6 +685,7 @@ impl SnipPopupApp {
         };
         let anchor = Some(crop.screen_rect);
         self.abort_active_ask();
+        self.invalidate_pending_ocr();
         self.active_action = action;
         match self.dispatch_action(action) {
             ActionAttach::Ready(output) => {
@@ -770,7 +783,7 @@ impl SnipPopupApp {
                     result,
                 } => {
                     if request_id == self.ocr_copy_request_id {
-                        self.present_ocr_result(ctx, screen_rect, result);
+                        self.present_ocr_result(ctx, screen_rect, request_id, result);
                     }
                 }
                 ProcessingDelta {
@@ -915,6 +928,7 @@ impl SnipPopupApp {
         self.config_mtime = std::fs::metadata(&self.config_path)
             .ok()
             .and_then(|m| m.modified().ok());
+        self.invalidate_pending_ocr();
         self.prefetch.cancel_all();
 
         if !warnings.is_empty() {
@@ -975,7 +989,7 @@ impl eframe::App for SnipPopupApp {
         self.poll_pending_capture(ctx);
         let pin_events = self.pins.drain_pending_events(ctx);
         for ev in pin_events {
-            self.execute_cropped_command(ctx, ev.cropped, ev.command, 0);
+            self.execute_cropped_command(ctx, ev.cropped, ev.command, PIN_REVISION_BIT | ev.pin_id);
         }
     }
 
@@ -993,7 +1007,7 @@ impl SnipPopupApp {
 
         let pin_events = self.pins.render_all(&ctx);
         for ev in pin_events {
-            self.execute_cropped_command(&ctx, ev.cropped, ev.command, 0);
+            self.execute_cropped_command(&ctx, ev.cropped, ev.command, PIN_REVISION_BIT | ev.pin_id);
         }
 
         if !self.visible {
@@ -1123,6 +1137,7 @@ mod tests {
             TrayController::noop(),
         );
         app.content = PopupContent::Ocr {
+            ocr_request_id: 1,
             text: String::new(),
             raw_text: "original".into(),
             format_kind: None,
@@ -1207,6 +1222,109 @@ mod tests {
             !root_cmds_2.contains(&ViewportCommand::Visible(false)),
             "expected Frame 2 not to repeatedly emit ViewportCommand::Visible(false); got {root_cmds_2:?}"
         );
+    }
+
+    #[test]
+    fn stale_local_ocr_does_not_overwrite_quick_ask() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            AppConfig::default(),
+            std::env::temp_dir().join("reticle-stale-ocr-test-config.json"),
+            tx,
+            rx,
+            Arc::default(),
+            TrayController::noop(),
+        );
+        let old_ocr_req = app.ocr_copy_request_id;
+        app.open_quick_ask_standalone(&ctx);
+        app.ui.send(UiEvent::OcrCopyFinished {
+            request_id: old_ocr_req,
+            screen_rect: ScreenRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 40,
+            },
+            result: Ok("stale ocr text".into()),
+        });
+        app.process_events(&ctx);
+        assert!(matches!(app.content, PopupContent::QuickAsk(_)));
+    }
+
+    #[test]
+    fn ai_ocr_suppresses_sentinel_preserves_local_preview_and_surfaces_provider_error() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            AppConfig::default(),
+            std::env::temp_dir().join("reticle-sentinel-ocr-test-config.json"),
+            tx,
+            rx,
+            Arc::default(),
+            TrayController::noop(),
+        );
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 1,
+            text: "local preview".into(),
+            raw_text: "local preview".into(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_delta(&ctx, "```text\nNO_TEXT_");
+        assert!(matches!(&app.content, PopupContent::Ocr { text, .. } if text == "local preview"));
+        app.apply_ai_ocr_final(&ctx, Err(SnipError::NoTextDetected));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Ocr {
+                text,
+                ai_enhancing: false,
+                ..
+            } if text == "local preview"
+        ));
+
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 2,
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_delta(&ctx, "NO_TEXT_DETECTED_EXTRA");
+        assert!(
+            matches!(&app.content, PopupContent::Ocr { text, .. } if text == "NO_TEXT_DETECTED_EXTRA")
+        );
+
+        app.content = PopupContent::Ocr {
+            ocr_request_id: 3,
+            text: String::new(),
+            raw_text: String::new(),
+            format_kind: None,
+            format_badge: None,
+            ai_enhancing: true,
+            user_edited: false,
+            is_formatted_view: false,
+        };
+        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("502 Bad Gateway".into())));
+        assert!(matches!(
+            &app.content,
+            PopupContent::Toast {
+                kind: ToastKind::Notice {
+                    title,
+                    message,
+                    is_warning: true,
+                },
+                ..
+            } if title == "OCR Failed" && message.contains("502 Bad Gateway")
+        ));
     }
 
     #[test]

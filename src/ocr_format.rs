@@ -93,6 +93,30 @@ pub fn smart_format(raw: &str) -> SmartFormatResult {
     SmartFormatResult { text, kind }
 }
 
+pub fn format_preview(raw: &str) -> (String, Option<SmartFormatKind>, Option<&'static str>) {
+    if raw.is_empty() {
+        return (String::new(), None, None);
+    }
+    let normalized = normalize_lines(raw);
+    let trimmed = normalized.trim();
+    if let Some(value) = parse_ocr_json(trimmed)
+        && let Ok(text) = serde_json::to_string_pretty(&value)
+    {
+        return (
+            text,
+            Some(SmartFormatKind::Json),
+            Some(SmartFormatKind::Json.label()),
+        );
+    }
+    let lines: Vec<_> = trimmed.lines().collect();
+    let kind = classify_lines(trimmed, &lines);
+    if kind == SmartFormatKind::Code {
+        (format_code(&lines), Some(kind), Some(kind.label()))
+    } else {
+        (raw.to_owned(), Some(kind), None)
+    }
+}
+
 fn normalize_quotes(text: &str) -> Cow<'_, str> {
     if !text.contains(['“', '”', '‘', '’']) {
         return Cow::Borrowed(text);
