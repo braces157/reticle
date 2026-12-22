@@ -1460,7 +1460,7 @@ impl SnipPopupApp {
             return;
         }
 
-        self.request_id = self.request_id.wrapping_add(1);
+        self.abort_active_ask();
         let req_id = self.request_id;
         self.active_action = SnipAction::ExplainCode;
         self.content = PopupContent::Loading {

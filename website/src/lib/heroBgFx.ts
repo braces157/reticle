@@ -46,7 +46,7 @@ export function initHeroBgFx(): void {
   // Fallback image for cropping if video hasn't decoded a frame yet or reduced motion is active
   const fallbackImg = new Image();
   fallbackImg.decoding = 'async';
-  fallbackImg.src = reduced ? '/hero-freeze-poster.webp' : '/hero-bg.webp';
+  fallbackImg.src = reduced ? './hero-freeze-poster.webp' : './hero-bg.webp';
 
   let visible = true;
   let rafId = 0;

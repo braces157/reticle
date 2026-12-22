@@ -173,6 +173,20 @@ pub fn copy_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(), C
     })
 }
 
+fn extract_bitfield_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let shifted_mask = mask >> shift;
+    let val = (pixel & mask) >> shift;
+    if shifted_mask == 0xFF {
+        val as u8
+    } else {
+        ((val.saturating_mul(255) + shifted_mask / 2) / shifted_mask).min(255) as u8
+    }
+}
+
 fn decode_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let min_hdr = std::mem::size_of::<BITMAPINFOHEADER>();
     if bytes.len() < min_hdr {
@@ -199,13 +213,33 @@ fn decode_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if hdr.biCompression != BI_RGB.0 && hdr.biCompression != BI_BITFIELDS.0 {
         return None;
     }
+    if bpp == 24 && hdr.biCompression == BI_BITFIELDS.0 {
+        return None;
+    }
 
     // Standard BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS appends 12 bytes of channel masks.
+    // BITMAPV4HEADER / BITMAPV5HEADER embed those masks at byte offsets 40..52 inside the header.
     let extra_masks = if hdr.biCompression == BI_BITFIELDS.0 && hdr_size == min_hdr {
         12
     } else {
         0
     };
+    let custom_masks = if hdr.biCompression == BI_BITFIELDS.0 {
+        if (hdr_size > min_hdr && hdr_size < min_hdr + 12) || bytes.len() < min_hdr + 12 {
+            return None;
+        }
+        let r_mask = u32::from_le_bytes(bytes[min_hdr..min_hdr + 4].try_into().ok()?);
+        let g_mask = u32::from_le_bytes(bytes[min_hdr + 4..min_hdr + 8].try_into().ok()?);
+        let b_mask = u32::from_le_bytes(bytes[min_hdr + 8..min_hdr + 12].try_into().ok()?);
+        if (r_mask, g_mask, b_mask) == (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
+            None
+        } else {
+            Some((r_mask, g_mask, b_mask))
+        }
+    } else {
+        None
+    };
+
     let palette_bytes = (hdr.biClrUsed as usize).saturating_mul(4);
     let pixel_offset = hdr_size.checked_add(extra_masks)?.checked_add(palette_bytes)?;
     let bytes_per_px = (bpp / 8) as usize;
@@ -222,16 +256,31 @@ fn decode_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let src = &pixels[src_row * src_stride..src_row * src_stride + w * bytes_per_px];
         let dst = &mut rgba[dst_row * w * 4..(dst_row + 1) * w * 4];
         if bpp == 32 {
-            for (s, d) in src
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+            if let Some((r_mask, g_mask, b_mask)) = custom_masks {
+                for (s, d) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let px = u32::from_le_bytes(*s);
+                    d[0] = extract_bitfield_channel(px, r_mask);
+                    d[1] = extract_bitfield_channel(px, g_mask);
+                    d[2] = extract_bitfield_channel(px, b_mask);
+                    d[3] = 255;
+                }
+            } else {
+                for (s, d) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
             }
         } else {
             for (s, d) in src
@@ -346,5 +395,37 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(&rgba[0..4], &[3, 2, 1, 255]);
         assert_eq!(&rgba[8..12], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn decodes_bitfields_dib_with_rgba_channel_masks() {
+        let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let hdr = BITMAPINFOHEADER {
+            biSize: hdr_size as u32,
+            biWidth: 1,
+            biHeight: -1, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_BITFIELDS.0,
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; hdr_size + 12 + 4];
+        unsafe {
+            copy_nonoverlapping(
+                &hdr as *const BITMAPINFOHEADER as *const u8,
+                buf.as_mut_ptr(),
+                hdr_size,
+            );
+        }
+        // RGBA masks: R=0x000000FF, G=0x0000FF00, B=0x00FF0000
+        buf[hdr_size..hdr_size + 4].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        buf[hdr_size + 4..hdr_size + 8].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        buf[hdr_size + 8..hdr_size + 12].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        // Pixel bytes in RGBA order: R=200, G=100, B=50, A=0
+        buf[hdr_size + 12..hdr_size + 16].copy_from_slice(&[200, 100, 50, 0]);
+
+        let (w, h, rgba) = decode_dib_bytes(&buf).expect("valid BI_BITFIELDS DIB");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(&rgba, &[200, 100, 50, 255]);
     }
 }

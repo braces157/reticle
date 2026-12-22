@@ -2,7 +2,7 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Stroke, Style,
     TextStyle, Visuals,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // v2 Obsidian + Windows 11 Snipping Tool precision palette (4px grid)
@@ -60,8 +60,16 @@ pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(220, 62, 66); // #DC3E42
 
 pub const CLEAR_COLOR_RGBA: [f32; 4] = [11.0 / 255.0, 11.0 / 255.0, 14.0 / 255.0, 1.0];
 
-fn load_font_if_exists(fonts: &mut FontDefinitions, name: &str, path: &str) -> bool {
-    if Path::new(path).exists()
+fn windows_fonts_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
+
+fn load_font_if_exists(fonts: &mut FontDefinitions, name: &str, path: &Path) -> bool {
+    if path.exists()
         && let Ok(bytes) = std::fs::read(path)
     {
         fonts
@@ -105,34 +113,42 @@ fn build_font_definitions(script_mask: u8) -> FontDefinitions {
     let mut fonts = FontDefinitions::empty();
     let mut proportional_chain = Vec::new();
     let mut mono_chain = Vec::new();
+    let fonts_dir = windows_fonts_dir();
 
-    if load_font_if_exists(&mut fonts, "segoe_ui_var", r"C:\Windows\Fonts\SegUIVar.ttf") {
+    if load_font_if_exists(&mut fonts, "segoe_ui_var", &fonts_dir.join("SegUIVar.ttf")) {
         proportional_chain.push("segoe_ui_var".to_owned());
     }
-    if load_font_if_exists(&mut fonts, "segoe_ui", r"C:\Windows\Fonts\segoeui.ttf") {
+    if load_font_if_exists(&mut fonts, "segoe_ui", &fonts_dir.join("segoeui.ttf")) {
         proportional_chain.push("segoe_ui".to_owned());
     }
-    if load_font_if_exists(&mut fonts, "cascadia_code", r"C:\Windows\Fonts\CascadiaCode.ttf") {
+    if proportional_chain.is_empty()
+        && load_font_if_exists(&mut fonts, "arial", &fonts_dir.join("arial.ttf"))
+    {
+        proportional_chain.push("arial".to_owned());
+    }
+    if load_font_if_exists(&mut fonts, "cascadia_code", &fonts_dir.join("CascadiaCode.ttf")) {
         mono_chain.push("cascadia_code".to_owned());
     }
-    if load_font_if_exists(&mut fonts, "cascadia_mono", r"C:\Windows\Fonts\CascadiaMono.ttf") {
+    if load_font_if_exists(&mut fonts, "cascadia_mono", &fonts_dir.join("CascadiaMono.ttf")) {
         mono_chain.push("cascadia_mono".to_owned());
-    } else if load_font_if_exists(&mut fonts, "consolas", r"C:\Windows\Fonts\consola.ttf") {
+    } else if load_font_if_exists(&mut fonts, "consolas", &fonts_dir.join("consola.ttf")) {
         mono_chain.push("consolas".to_owned());
     } else if !proportional_chain.is_empty() {
         mono_chain.push(proportional_chain[0].clone());
     }
 
     let optional_scripts = [
-        (SCRIPT_THAI, "leelawadee", r"C:\Windows\Fonts\LeelawUI.ttf"),
-        (SCRIPT_INDIC, "nirmala", r"C:\Windows\Fonts\Nirmala.ttc"),
-        (SCRIPT_CJK, "msyh", r"C:\Windows\Fonts\msyh.ttc"),
-        (SCRIPT_JP, "yugothic", r"C:\Windows\Fonts\YuGothR.ttc"),
-        (SCRIPT_KR, "malgun", r"C:\Windows\Fonts\malgun.ttf"),
-        (SCRIPT_SYMBOL, "segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
+        (SCRIPT_THAI, "leelawadee", "LeelawUI.ttf"),
+        (SCRIPT_INDIC, "nirmala", "Nirmala.ttc"),
+        (SCRIPT_CJK, "msyh", "msyh.ttc"),
+        (SCRIPT_JP, "yugothic", "YuGothR.ttc"),
+        (SCRIPT_KR, "malgun", "malgun.ttf"),
+        (SCRIPT_SYMBOL, "segoe_sym", "seguisym.ttf"),
     ];
-    for (bit, name, path) in optional_scripts {
-        if (script_mask & bit) != 0 && load_font_if_exists(&mut fonts, name, path) {
+    for (bit, name, file) in optional_scripts {
+        if (script_mask & bit) != 0
+            && load_font_if_exists(&mut fonts, name, &fonts_dir.join(file))
+        {
             proportional_chain.push(name.to_owned());
             mono_chain.push(name.to_owned());
         }

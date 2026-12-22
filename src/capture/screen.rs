@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
+    GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -587,9 +587,10 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
             });
         }
 
+        let _ = GdiFlush();
+        let _ = SelectObject(mem_dc_guard.0, prev_obj);
         let byte_len = (width as usize) * (height as usize) * 4;
         let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
-        let _ = SelectObject(mem_dc_guard.0, prev_obj);
 
         Ok(VirtualScreenCapture {
             origin_x,

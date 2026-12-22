@@ -582,7 +582,13 @@ pub fn spawn_tray_and_hotkey_thread(
             let hk_quick_ask_id_slot = Arc::clone(&quick_ask_hotkey_id);
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 if event.state == HotKeyState::Pressed {
-                    mark_native_shortcut_delivery(event.id);
+                    if !mark_native_shortcut_delivery(event.id) {
+                        log::debug!(
+                            "Skipping duplicate native hotkey delivery (event_id={})",
+                            event.id
+                        );
+                        return;
+                    }
                     let primary = hk_id_slot.load(Ordering::SeqCst);
                     let fast_copy = hk_fast_copy_id_slot.load(Ordering::SeqCst);
                     let quick = hk_quick_id_slot.load(Ordering::SeqCst);
@@ -652,6 +658,16 @@ pub fn spawn_tray_and_hotkey_thread(
                                             active_hotkey_id.load(Ordering::SeqCst) != 0,
                                             print_screen_hook.is_some(),
                                         );
+                                    }
+                                    if let Some(hook) = shortcut_hook.as_mut() {
+                                        hook.update(fallback_bindings(
+                                            &updated,
+                                            print_screen_hook.is_some(),
+                                            active_hotkey_id.load(Ordering::SeqCst),
+                                            quick_copy_hotkey_id.load(Ordering::SeqCst),
+                                            quick_translate_hotkey_id.load(Ordering::SeqCst),
+                                            quick_ask_hotkey_id.load(Ordering::SeqCst),
+                                        ));
                                     }
                                     let _ = ui_tx.send(UiEvent::ConfigUpdated {
                                         config: updated,

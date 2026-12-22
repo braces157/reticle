@@ -1,8 +1,9 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::GlobalHotKeyManager;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -367,12 +368,36 @@ pub struct FallbackShortcut {
 struct ShortcutHookState {
     bindings: Vec<FallbackShortcut>,
     held_vks: HashSet<u32>,
-    last_delivery: std::collections::HashMap<u32, Instant>,
     on_trigger: Option<Box<dyn Fn(u32) + 'static>>,
 }
 
 thread_local! {
     static SHORTCUT_HOOK_STATE: RefCell<Option<ShortcutHookState>> = const { RefCell::new(None) };
+}
+
+static SHORTCUT_DELIVERY_LOG: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
+
+fn claim_shortcut_delivery_at(
+    log: &mut HashMap<u32, Instant>,
+    id: u32,
+    now: Instant,
+) -> bool {
+    if log
+        .get(&id)
+        .is_some_and(|at| now.saturating_duration_since(*at) < SHORTCUT_DEDUP_WINDOW)
+    {
+        return false;
+    }
+    log.insert(id, now);
+    true
+}
+
+fn claim_shortcut_delivery_nonblocking(id: u32) -> bool {
+    let mutex = SHORTCUT_DELIVERY_LOG.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut log) = mutex.try_lock() else {
+        return true;
+    };
+    claim_shortcut_delivery_at(&mut log, id, Instant::now())
 }
 
 fn fallback_modifier_match(required: u32, flags: u32) -> bool {
@@ -407,7 +432,6 @@ unsafe extern "system" fn shortcut_hook_proc(
             if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || !state.held_vks.insert(kb.vkCode) {
                 return;
             }
-            let now = Instant::now();
             let ids: Vec<u32> = state
                 .bindings
                 .iter()
@@ -417,14 +441,9 @@ unsafe extern "system" fn shortcut_hook_proc(
                 })
                 .collect();
             for id in ids {
-                if state
-                    .last_delivery
-                    .get(&id)
-                    .is_some_and(|at| now.saturating_duration_since(*at) < SHORTCUT_DEDUP_WINDOW)
-                {
+                if !claim_shortcut_delivery_nonblocking(id) {
                     continue;
                 }
-                state.last_delivery.insert(id, now);
                 if let Some(callback) = state.on_trigger.as_ref() {
                     callback(id);
                 }
@@ -449,7 +468,6 @@ impl ShortcutFallbackHook {
             *slot.borrow_mut() = Some(ShortcutHookState {
                 bindings,
                 held_vks: HashSet::new(),
-                last_delivery: std::collections::HashMap::new(),
                 on_trigger: Some(Box::new(on_trigger)),
             });
         });
@@ -482,12 +500,14 @@ impl Drop for ShortcutFallbackHook {
     }
 }
 
-pub fn mark_native_shortcut_delivery(id: u32) {
-    SHORTCUT_HOOK_STATE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.last_delivery.insert(id, Instant::now());
-        }
-    });
+/// Records a native `WM_HOTKEY` delivery and returns `false` if the same shortcut ID
+/// was already delivered within `SHORTCUT_DEDUP_WINDOW` (e.g. by the low-level fallback hook).
+pub fn mark_native_shortcut_delivery(id: u32) -> bool {
+    let mutex = SHORTCUT_DELIVERY_LOG.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut log) = mutex.lock() else {
+        return true;
+    };
+    claim_shortcut_delivery_at(&mut log, id, Instant::now())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -741,5 +761,24 @@ mod tests {
     fn installs_and_drops_print_screen_hook() {
         let hook = PrintScreenHook::install(|| {}).expect("install WH_KEYBOARD_LL hook");
         drop(hook);
+    }
+
+    #[test]
+    fn shortcut_delivery_deduplicates_both_native_and_fallback_races() {
+        let mut log = HashMap::new();
+        let t0 = Instant::now();
+        assert!(claim_shortcut_delivery_at(&mut log, 42, t0));
+        assert!(
+            !claim_shortcut_delivery_at(&mut log, 42, t0 + Duration::from_millis(20)),
+            "second delivery inside dedup window must be suppressed"
+        );
+        assert!(
+            claim_shortcut_delivery_at(&mut log, 99, t0 + Duration::from_millis(20)),
+            "different shortcut IDs must not interfere"
+        );
+        assert!(
+            claim_shortcut_delivery_at(&mut log, 42, t0 + SHORTCUT_DEDUP_WINDOW),
+            "subsequent press after dedup window must fire"
+        );
     }
 }

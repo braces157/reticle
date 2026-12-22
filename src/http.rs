@@ -141,9 +141,10 @@ pub struct ParsedUrl {
 
 pub fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     let trimmed = raw.trim();
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let (is_https, rest) = if let Some(r) = without_fragment.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
+    } else if let Some(r) = without_fragment.strip_prefix("http://") {
         (false, r)
     } else {
         return Err(format!("unsupported URL scheme in '{trimmed}'"));
@@ -387,6 +388,13 @@ fn socks5h_connect(
 }
 
 fn relay_bidirectional(mut a: TcpStream, mut b: TcpStream) {
+    // Clear handshake-phase socket timeouts so long SSE streams and pooled keep-alive/HTTP2
+    // tunnels are governed by WinHTTP's own request timeouts and CancelToken::abort().
+    let _ = a.set_read_timeout(None);
+    let _ = a.set_write_timeout(None);
+    let _ = b.set_read_timeout(None);
+    let _ = b.set_write_timeout(None);
+
     let (Ok(mut a_r), Ok(mut b_w)) = (a.try_clone(), b.try_clone()) else {
         return;
     };
@@ -717,6 +725,9 @@ impl HttpClient {
         let _req = HandleGuard::with_cancel(req_raw, cancel)?;
 
         for (k, v) in headers {
+            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+                return Err(format!("invalid CR/LF character in HTTP header '{k}'"));
+            }
             let line = format!("{k}: {v}\r\n");
             let line_w: Vec<u16> = line.encode_utf16().collect();
             unsafe {
@@ -725,7 +736,13 @@ impl HttpClient {
                     &line_w,
                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
                 )
-                .map_err(|e| format!("WinHttpAddRequestHeaders({k}): {e}"))?;
+                .map_err(|e| {
+                    if cancel.is_some_and(CancelToken::is_cancelled) {
+                        "request cancelled".to_string()
+                    } else {
+                        format!("WinHttpAddRequestHeaders({k}): {e}")
+                    }
+                })?;
             }
         }
 
@@ -765,7 +782,13 @@ impl HttpClient {
                 &mut status_len,
                 std::ptr::null_mut(),
             )
-            .map_err(|e| format!("failed to query HTTP status: {e}"))?;
+            .map_err(|e| {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    "request cancelled".to_string()
+                } else {
+                    format!("failed to query HTTP status: {e}")
+                }
+            })?;
         }
 
         let mut ct_buf = [0u16; 256];
@@ -844,13 +867,26 @@ mod tests {
         assert_eq!(u.port, 443);
         assert_eq!(u.path_and_query, "/v1/chat/completions?foo=1");
 
-        let u2 = parse_url("http://127.0.0.1:8080/test").unwrap();
+        let u2 = parse_url("http://127.0.0.1:8080/test#section").unwrap();
         assert!(!u2.is_https);
         assert_eq!(u2.host, "127.0.0.1");
         assert_eq!(u2.port, 8080);
         assert_eq!(u2.path_and_query, "/test");
 
         assert!(parse_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn rejects_crlf_in_request_headers() {
+        let client = HttpClient::new(None).unwrap();
+        let err = client
+            .get(
+                "http://127.0.0.1:1/test",
+                &[("Authorization", "Bearer abc\r\nX-Injected: 1")],
+                None,
+            )
+            .expect_err("header with CR/LF must be rejected");
+        assert!(err.contains("CR/LF"));
     }
 
     #[test]
