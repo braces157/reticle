@@ -142,7 +142,7 @@ fn build_preprocessed_bgra(raw_rgba: &[u8], rw: u32, rh: u32, mode: ContrastMode
     let width = rw as usize;
     let pixels = &raw_rgba.as_chunks::<4>().0[..width * rh as usize];
     if let ContrastMode::None = mode {
-        let bgra = |&[r, g, b, _]: &[u8; 4]| [b, g, r, 255];
+        let bgra = |px: &[u8; 4]| crate::capture::swap_red_blue_opaque(*px);
         return padded_bgra(pixels, width, bgra(&pixels[0]), bgra);
     }
 

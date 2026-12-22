@@ -1,27 +1,9 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
-use image::imageops::{resize, FilterType};
+use image::imageops::{FilterType, resize};
 use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use thiserror::Error;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-};
-use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
-};
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-};
 
-/// Minimum valid snip dimension in physical pixels (ignores accidental tiny drags).
 pub const MIN_SNIP_SIZE: i32 = 8;
 
 #[derive(Debug, Error)]
@@ -30,7 +12,9 @@ pub enum CaptureError {
     InvalidScreenBounds { width: i32, height: i32 },
     #[error("Win32 GDI call failed ({call}): {detail}")]
     GdiFailed { call: &'static str, detail: String },
-    #[error("selection too small ({width}x{height} px; minimum {MIN_SNIP_SIZE}x{MIN_SNIP_SIZE} px)")]
+    #[error(
+        "selection too small ({width}x{height} px; minimum {MIN_SNIP_SIZE}x{MIN_SNIP_SIZE} px)"
+    )]
     SelectionTooSmall { width: i32, height: i32 },
     #[error("failed to encode PNG: {0}")]
     PngEncode(String),
@@ -132,11 +116,8 @@ pub const VISION_QUALITY_OCR: u8 = 82;
 
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CaptureError> {
     let mut png_bytes = Vec::with_capacity(((width as usize) * (height as usize)) / 2);
-    let encoder = PngEncoder::new_with_quality(
-        &mut png_bytes,
-        CompressionType::Fast,
-        PngFilterType::Sub,
-    );
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, PngFilterType::Sub);
     encoder
         .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| CaptureError::PngEncode(e.to_string()))?;
@@ -166,27 +147,29 @@ pub fn encode_rgba_to_vision_jpeg_sized(
     max_edge: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32), CaptureError> {
-    let (enc_w, enc_h, rgb): (u32, u32, Vec<u8>) = if width > max_edge || height > max_edge {
+    let resized;
+    let (enc_w, enc_h, rgba) = if width > max_edge || height > max_edge {
         let scale = (max_edge as f32 / width.max(height) as f32).min(1.0);
         let target_w = ((width as f32 * scale).round() as u32).max(1);
         let target_h = ((height as f32 * scale).round() as u32).max(1);
         let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
             .ok_or_else(|| CaptureError::PngEncode("invalid RGBA buffer length".to_string()))?;
-        let resized = resize(&src, target_w, target_h, FilterType::Triangle);
-        let mut rgb = Vec::with_capacity((target_w as usize) * (target_h as usize) * 3);
-        for px in resized.as_raw().as_chunks::<4>().0 {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        (target_w, target_h, rgb)
+        resized = resize(&src, target_w, target_h, FilterType::Triangle);
+        (target_w, target_h, resized.as_raw().as_slice())
     } else {
-        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-        for px in rgba.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        (width, height, rgb)
+        (width, height, rgba)
     };
 
-    let mut jpeg_bytes = Vec::with_capacity((enc_w as usize * enc_h as usize) / 4);
+    let pixel_count = enc_w as usize * enc_h as usize;
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.len() != pixel_count {
+        return Err(CaptureError::PngEncode("invalid RGBA buffer length".into()));
+    }
+    let mut rgb = vec![0u8; pixel_count * 3];
+    for (src, dst) in pixels.iter().zip(rgb.as_chunks_mut::<3>().0) {
+        dst.copy_from_slice(&src[..3]);
+    }
+    let mut jpeg_bytes = Vec::with_capacity(pixel_count / 4);
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
     encoder
         .encode(&rgb, enc_w, enc_h, ExtendedColorType::Rgb8)
@@ -201,6 +184,45 @@ pub struct CapturedRegion {
     pub screen_rect: ScreenRect,
 }
 
+pub(crate) fn swap_red_blue_opaque([r, g, b, _]: [u8; 4]) -> [u8; 4] {
+    [b, g, r, 255]
+}
+
+fn to_color32(&[b, g, r, _]: &[u8; 4]) -> egui::Color32 {
+    egui::Color32::from_rgb(r, g, b)
+}
+
+fn desktop_pixels(src: &[[u8; 4]], width: usize) -> Vec<egui::Color32> {
+    const PARALLEL_THRESHOLD: usize = 512 * 1024;
+    let workers = if src.len() >= PARALLEL_THRESHOLD {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    } else {
+        1
+    };
+    if workers == 1 || width == 0 {
+        return src.iter().map(to_color32).collect();
+    }
+
+    let band_size = src.len().div_ceil(width).div_ceil(workers) * width;
+    let mut pixels = Vec::with_capacity(src.len());
+    let dst = &mut pixels.spare_capacity_mut()[..src.len()];
+    std::thread::scope(|scope| {
+        for (input, output) in src.chunks(band_size).zip(dst.chunks_mut(band_size)) {
+            scope.spawn(move || {
+                for (pixel, slot) in input.iter().zip(output) {
+                    slot.write(to_color32(pixel));
+                }
+            });
+        }
+    });
+    // SAFETY: Both slices have equal length and identical chunk boundaries.
+    // The scope joins every writer before we expose the initialized pixels.
+    unsafe {
+        pixels.set_len(src.len());
+    }
+    pixels
+}
+
 impl VirtualScreenCapture {
     pub fn bounds(&self) -> ScreenRect {
         ScreenRect {
@@ -211,21 +233,11 @@ impl VirtualScreenCapture {
         }
     }
 
-    /// Converts the full virtual desktop capture directly from BGRA into an `egui::ColorImage`
-    /// in a single pass, avoiding a 30MB+ intermediate RGBA allocation + copy on HiDPI multi-monitor setups.
     pub fn to_color_image(&self) -> egui::ColorImage {
-        let pixels = self
-            .bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|px| egui::Color32::from_rgb(px[2], px[1], px[0]))
-            .collect();
-        egui::ColorImage::new([self.width as usize, self.height as usize], pixels)
+        let size = [self.width as usize, self.height as usize];
+        egui::ColorImage::new(size, desktop_pixels(self.bgra.as_chunks::<4>().0, size[0]))
     }
 
-    /// Crops a rectangle in virtual-screen coordinates into opaque RGBA pixels.
-    /// Rejects selections smaller than `MIN_SNIP_SIZE`x`MIN_SNIP_SIZE`.
     pub fn crop_to_rgba(&self, screen_rect: ScreenRect) -> Result<CroppedImage, CaptureError> {
         let clamped = screen_rect.clamp_to(self.bounds());
         if !clamped.is_valid_snip() {
@@ -241,29 +253,20 @@ impl VirtualScreenCapture {
         let crop_h = clamped.height as usize;
         let full_w = self.width as usize;
 
-        let mut rgba = vec![0u8; crop_w * crop_h * 4];
-        for row in 0..crop_h {
-            let src_row_start = ((rel_y + row) * full_w + rel_x) * 4;
-            let dst_row_start = row * crop_w * 4;
-            let src_slice = &self.bgra[src_row_start..src_row_start + crop_w * 4];
-            let dst_slice = &mut rgba[dst_row_start..dst_row_start + crop_w * 4];
-            for (src, dst) in src_slice
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
-            {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
+        let mut rgba = Vec::with_capacity(crop_w * crop_h);
+        let pixels = self.bgra.as_chunks::<4>().0;
+        for row in pixels.chunks_exact(full_w).skip(rel_y).take(crop_h) {
+            rgba.extend(
+                row[rel_x..rel_x + crop_w]
+                    .iter()
+                    .copied()
+                    .map(swap_red_blue_opaque),
+            );
         }
-
         Ok(CroppedImage {
             width: crop_w as u32,
             height: crop_h as u32,
-            rgba,
+            rgba: rgba.into_flattened(),
             screen_rect: clamped,
         })
     }
@@ -271,334 +274,6 @@ impl VirtualScreenCapture {
     #[cfg(test)]
     pub fn crop_to_png(&self, screen_rect: ScreenRect) -> Result<CapturedRegion, CaptureError> {
         self.crop_to_rgba(screen_rect)?.to_captured_region()
-    }
-}
-
-/// Enumerates all active display monitors in physical virtual-screen coordinates.
-pub fn monitor_rects() -> Vec<ScreenRect> {
-    unsafe extern "system" fn enum_proc(
-        monitor: HMONITOR,
-        _dc: HDC,
-        _rect: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        // SAFETY: `data` points to a valid `Vec<ScreenRect>` alive for the duration of EnumDisplayMonitors.
-        let out = unsafe { &mut *(data.0 as *mut Vec<ScreenRect>) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `info.cbSize` is initialized and `monitor` is supplied by Windows.
-        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
-            let r = info.rcMonitor;
-            let w = r.right - r.left;
-            let h = r.bottom - r.top;
-            if w > 0 && h > 0 {
-                out.push(ScreenRect {
-                    x: r.left,
-                    y: r.top,
-                    width: w,
-                    height: h,
-                });
-            }
-        }
-        BOOL(1)
-    }
-
-    let mut rects = Vec::new();
-    // SAFETY: Standard read-only Win32 monitor enumeration with a stack-owned Vec pointer.
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            None,
-            None,
-            Some(enum_proc),
-            LPARAM((&raw mut rects) as isize),
-        );
-    }
-    rects
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowCandidate {
-    pub rect: ScreenRect,
-    pub title: String,
-}
-
-fn is_ignored_window_class(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "Progman"
-            | "WorkerW"
-            | "Windows.Internal.Shell.TabProxyWindow"
-            | "EdgeUiInputTopWndClass"
-            | "DummyDWMListenerWindow"
-            | "Shell_Dim"
-            | "ForegroundStaging"
-    )
-}
-
-fn is_taskbar_class(class_name: &str) -> bool {
-    matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
-}
-
-/// Enumerates visible, non-cloaked top-level windows in front-to-back Z-order using DWM
-/// extended frame bounds (excluding invisible drop-shadow padding and Reticle's own windows).
-pub fn visible_windows(bounds: ScreenRect) -> Vec<WindowCandidate> {
-    struct EnumState {
-        self_pid: u32,
-        bounds: ScreenRect,
-        out: Vec<WindowCandidate>,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, data: LPARAM) -> BOOL {
-        // SAFETY: `data` points to a stack-owned `EnumState` alive for the duration of `EnumWindows`.
-        let state = unsafe { &mut *(data.0 as *mut EnumState) };
-
-        // SAFETY: Read-only Win32 window visibility/state queries on an enumerated top-level HWND.
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                return BOOL(1);
-            }
-
-            let mut pid: u32 = 0;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == state.self_pid {
-                return BOOL(1);
-            }
-
-            let mut cloaked: u32 = 0;
-            if DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&raw mut cloaked).cast(),
-                std::mem::size_of_val(&cloaked) as u32,
-            )
-            .is_ok()
-                && cloaked != 0
-            {
-                return BOOL(1);
-            }
-
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT.0) != 0 {
-                return BOOL(1);
-            }
-
-            let mut class_buf = [0u16; 128];
-            let class_len = GetClassNameW(hwnd, &mut class_buf) as usize;
-            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
-            if is_ignored_window_class(&class_name) {
-                return BOOL(1);
-            }
-
-            let mut title_buf = [0u16; 256];
-            let title_len = GetWindowTextW(hwnd, &mut title_buf) as usize;
-            let mut title = String::from_utf16_lossy(&title_buf[..title_len])
-                .trim()
-                .to_string();
-
-            let is_taskbar = is_taskbar_class(&class_name);
-            if is_taskbar && title.is_empty() {
-                title = "Taskbar".to_string();
-            }
-
-            // Skip untitled tool/helper windows (IME, shadows, invisible overlays), except taskbar.
-            if !is_taskbar && (ex_style & WS_EX_TOOLWINDOW.0) != 0 && title.is_empty() {
-                return BOOL(1);
-            }
-
-            let mut wr = RECT::default();
-            let got_rect = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&raw mut wr).cast(),
-                std::mem::size_of_val(&wr) as u32,
-            )
-            .is_ok()
-                || GetWindowRect(hwnd, &mut wr).is_ok();
-            if !got_rect {
-                return BOOL(1);
-            }
-
-            let rect = ScreenRect {
-                x: wr.left,
-                y: wr.top,
-                width: wr.right - wr.left,
-                height: wr.bottom - wr.top,
-            }
-            .clamp_to(state.bounds);
-
-            if rect.is_valid_snip() {
-                state.out.push(WindowCandidate { rect, title });
-            }
-        }
-
-        BOOL(1)
-    }
-
-    // SAFETY: `GetCurrentProcessId` has no preconditions; `EnumWindows` is read-only.
-    let mut state = EnumState {
-        self_pid: unsafe { GetCurrentProcessId() },
-        bounds,
-        out: Vec::new(),
-    };
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize));
-    }
-    state.out
-}
-
-struct ScreenDcGuard(HDC);
-impl Drop for ScreenDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: self.0 was acquired from GetDC(None) and has not been released yet.
-            unsafe {
-                ReleaseDC(None, self.0);
-            }
-        }
-    }
-}
-
-struct MemDcGuard(HDC);
-impl Drop for MemDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: self.0 was created by CreateCompatibleDC and is owned exclusively by this guard.
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
-}
-
-struct BitmapGuard(HBITMAP);
-impl Drop for BitmapGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: self.0 is an owned HBITMAP that has been deselected from any DC.
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.0.0));
-            }
-        }
-    }
-}
-
-pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
-    // SAFETY: GetSystemMetrics is thread-safe and reads OS virtual desktop geometry.
-    let (origin_x, origin_y, width, height) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-
-    if width <= 0 || height <= 0 {
-        return Err(CaptureError::InvalidScreenBounds { width, height });
-    }
-
-    // SAFETY: All GDI handles are checked for validity and released by RAII guards on every exit path.
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return Err(CaptureError::GdiFailed {
-                call: "GetDC",
-                detail: std::io::Error::last_os_error().to_string(),
-            });
-        }
-        let screen_dc_guard = ScreenDcGuard(screen_dc);
-
-        let mem_dc = CreateCompatibleDC(Some(screen_dc_guard.0));
-        if mem_dc.is_invalid() {
-            return Err(CaptureError::GdiFailed {
-                call: "CreateCompatibleDC",
-                detail: std::io::Error::last_os_error().to_string(),
-            });
-        }
-        let mem_dc_guard = MemDcGuard(mem_dc);
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // Top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(
-            Some(mem_dc_guard.0),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        )
-        .map_err(|e| CaptureError::GdiFailed {
-            call: "CreateDIBSection",
-            detail: e.to_string(),
-        })?;
-        if bitmap.is_invalid() || bits.is_null() {
-            return Err(CaptureError::GdiFailed {
-                call: "CreateDIBSection",
-                detail: std::io::Error::last_os_error().to_string(),
-            });
-        }
-        let bitmap_guard = BitmapGuard(bitmap);
-
-        let prev_obj = SelectObject(mem_dc_guard.0, HGDIOBJ(bitmap_guard.0.0));
-        let blt_res = BitBlt(
-            mem_dc_guard.0,
-            0,
-            0,
-            width,
-            height,
-            Some(screen_dc_guard.0),
-            origin_x,
-            origin_y,
-            SRCCOPY | CAPTUREBLT,
-        )
-        .or_else(|_| {
-            // Fallback without CAPTUREBLT for drivers/sessions that disallow layered window capture.
-            BitBlt(
-                mem_dc_guard.0,
-                0,
-                0,
-                width,
-                height,
-                Some(screen_dc_guard.0),
-                origin_x,
-                origin_y,
-                SRCCOPY,
-            )
-        });
-        if let Err(err) = blt_res {
-            let _ = SelectObject(mem_dc_guard.0, prev_obj);
-            return Err(CaptureError::GdiFailed {
-                call: "BitBlt",
-                detail: err.to_string(),
-            });
-        }
-
-        let _ = GdiFlush();
-        let _ = SelectObject(mem_dc_guard.0, prev_obj);
-        let byte_len = (width as usize) * (height as usize) * 4;
-        let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
-
-        Ok(VirtualScreenCapture {
-            origin_x,
-            origin_y,
-            width,
-            height,
-            bgra,
-        })
     }
 }
 
@@ -724,20 +399,39 @@ mod tests {
     }
 
     #[test]
-    fn visible_windows_clamps_candidates_to_bounds() {
-        let bounds = ScreenRect {
-            x: 0,
-            y: 0,
-            width: 800,
-            height: 600,
+    fn large_desktop_preserves_every_pixel_across_uneven_bands() {
+        let (width, height) = (1027, 517);
+        let bgra = (0..width * height)
+            .flat_map(|i| [i as u8, (i >> 8) as u8, (i >> 16) as u8, 17])
+            .collect();
+        let capture = VirtualScreenCapture {
+            origin_x: -800,
+            origin_y: 0,
+            width,
+            height,
+            bgra,
         };
-        let wins = visible_windows(bounds);
-        for w in wins {
-            assert!(w.rect.is_valid_snip());
-            assert!(w.rect.x >= bounds.x);
-            assert!(w.rect.y >= bounds.y);
-            assert!(w.rect.right() <= bounds.right());
-            assert!(w.rect.bottom() <= bounds.bottom());
+        let image = capture.to_color_image();
+        assert_eq!(image.size, [1027, 517]);
+        assert_eq!(image.pixels.len(), 1027 * 517);
+        for (i, pixel) in image.pixels.iter().enumerate() {
+            assert_eq!(
+                pixel.to_array(),
+                [(i >> 16) as u8, (i >> 8) as u8, i as u8, 255]
+            );
         }
+    }
+
+    #[test]
+    fn unscaled_jpeg_matches_direct_rgb_encoding() {
+        let rgba = [4, 2, 99, 0, 77, 200, 10, 255];
+        let mut expected = Vec::new();
+        JpegEncoder::new_with_quality(&mut expected, 93)
+            .encode(&[4, 2, 99, 77, 200, 10], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(
+            encode_rgba_to_vision_jpeg_sized(2, 1, &rgba, 8, 93).unwrap(),
+            (expected, 2, 1)
+        );
     }
 }
