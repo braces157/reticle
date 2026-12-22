@@ -1,5 +1,5 @@
 use crate::config::{AiProviderConfig, AiProviderKind};
-use crate::http::{CancelToken, HttpClient};
+use crate::http::{CancelToken, HttpClient, HttpRequest};
 use crate::ocr;
 use crate::providers::stream::{SseProviderKind, SseStreamConsumer, StreamStats};
 use crate::providers::{
@@ -90,11 +90,13 @@ impl ByokAiProvider {
 
         if let Some(cb) = on_delta {
             let (status, _, (headers_ms, consumer, err_buf)) = self.http.send_stream_with_head(
-                "POST",
-                url,
-                &all_headers,
-                &payload,
-                cancel,
+                HttpRequest {
+                    method: "POST",
+                    url,
+                    headers: &all_headers,
+                    body: &payload,
+                    cancel,
+                },
                 |st, ct| {
                     let hms = started.elapsed().as_millis();
                     let c = (200..300)
