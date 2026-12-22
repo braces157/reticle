@@ -52,9 +52,6 @@ impl PinRuntimeState {
     }
 
     fn apply_scroll(&mut self, ctx: &egui::Context, scroll_y: f32, shift: bool) {
-        if scroll_y.abs() <= 0.1 {
-            return;
-        }
         let steps = if scroll_y > 0.0 { 1.0 } else { -1.0 };
         if shift {
             self.opacity = clamp_opacity(self.opacity + steps * 0.1);
@@ -95,9 +92,7 @@ impl PinRuntimeState {
             self.request_close(ctx);
             return;
         }
-        if let Some(command) = self.handle_shortcuts(ctx) {
-            push_event(&self.cropped, command);
-        }
+        self.handle_shortcuts(ctx, &push_event);
 
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -119,7 +114,11 @@ impl PinRuntimeState {
             });
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) -> Option<SnipCommand> {
+    fn handle_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        push_event: impl FnOnce(&CroppedImage, SnipCommand),
+    ) {
         let (command, reset, scroll_y, shift) = ctx.input(|i| {
             let ctrl = i.modifiers.matches_logically(Modifiers::CTRL);
             let plain = !ctrl && !i.modifiers.alt;
@@ -141,11 +140,14 @@ impl PinRuntimeState {
                 i.modifiers.shift,
             )
         });
-        if command.is_none() && reset {
+        if let Some(command) = command {
+            push_event(&self.cropped, command);
+        } else if reset {
             self.reset_view(ctx);
         }
-        self.apply_scroll(ctx, scroll_y, shift);
-        command
+        if scroll_y.abs() > 0.1 {
+            self.apply_scroll(ctx, scroll_y, shift);
+        }
     }
 
     fn paint_overlay_controls(
@@ -447,6 +449,63 @@ pub fn clamp_opacity(o: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_shortcuts_dispatch_the_original_crop_and_reset_the_view() {
+        let ctx = egui::Context::default();
+        let crop = CroppedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![17, 83, 21, 255],
+            screen_rect: crate::capture::ScreenRect {
+                x: -100,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        };
+        let pin = PinnedSnip::new(1, &ctx, crop);
+        let mut state = pin.state.lock().unwrap();
+        state.apply_scroll(&ctx, 1.0, false);
+        state.apply_scroll(&ctx, -1.0, true);
+        for (key, modifiers, expected) in [
+            (Key::C, Modifiers::CTRL, Some(SnipCommand::CopyImage)),
+            (Key::S, Modifiers::CTRL, Some(SnipCommand::SavePng)),
+            (Key::O, Modifiers::NONE, Some(SnipCommand::OcrCopy)),
+            (Key::T, Modifiers::NONE, Some(SnipCommand::Translate)),
+            (Key::T, Modifiers::ALT, None),
+            (Key::Num0, Modifiers::NONE, None),
+        ] {
+            let raw = egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut command = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                state.handle_shortcuts(ui.ctx(), |crop, action| {
+                    assert_eq!(crop.rgba, [17, 83, 21, 255]);
+                    command = Some(action);
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(command, expected);
+            let view = if key == Key::Num0 {
+                (1.0, 1.0)
+            } else {
+                (1.1, 0.9)
+            };
+            assert_eq!((state.zoom, state.opacity), view);
+        }
+    }
 
     #[test]
     fn clamps_zoom_and_opacity_to_safe_bounds() {
