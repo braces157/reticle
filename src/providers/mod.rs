@@ -60,6 +60,7 @@ pub struct AskRequest {
 #[derive(Debug, Clone)]
 pub struct SnipInput {
     pub image_bytes: Vec<u8>,
+    pub image_bytes_len: Option<usize>,
     pub image_mime: &'static str,
     pub image_b64: Option<Arc<String>>,
     pub image_dims: Option<(u32, u32)>,
@@ -74,6 +75,7 @@ impl SnipInput {
     pub fn from_png(png_bytes: Vec<u8>, action: SnipAction, target_language: String) -> Self {
         Self {
             image_bytes: png_bytes,
+            image_bytes_len: None,
             image_mime: "image/png",
             image_b64: None,
             image_dims: None,
@@ -92,6 +94,7 @@ impl SnipInput {
     ) -> Self {
         Self {
             image_bytes: jpeg_bytes,
+            image_bytes_len: None,
             image_mime: "image/jpeg",
             image_b64: None,
             image_dims: None,
@@ -99,6 +102,21 @@ impl SnipInput {
             action,
             target_language,
             custom_prompt: None,
+        }
+    }
+
+    pub fn from_preencoded_jpeg(
+        b64: Arc<String>,
+        dims: (u32, u32),
+        jpeg_bytes_len: usize,
+        precomputed_ocr: Option<String>,
+        action: SnipAction,
+        target_language: String,
+    ) -> Self {
+        Self {
+            image_bytes_len: Some(jpeg_bytes_len),
+            ..Self::from_jpeg(Vec::new(), precomputed_ocr, action, target_language)
+                .with_preencoded_b64(b64, dims)
         }
     }
 
@@ -202,6 +220,25 @@ pub fn build_http_client(proxy_url: Option<&str>) -> HttpClient {
 mod tests {
     use super::*;
     use crate::config::AiProviderConfig;
+
+    #[test]
+    fn preencoded_input_shares_base64_without_requiring_jpeg_storage() {
+        let b64 = Arc::new("AQID".to_owned());
+        let input = SnipInput::from_preencoded_jpeg(
+            Arc::clone(&b64),
+            (24, 32),
+            3,
+            Some("OCR".into()),
+            SnipAction::Ocr,
+            "en".into(),
+        );
+        assert!(input.image_bytes.is_empty());
+        assert_eq!(input.image_bytes_len, Some(3));
+        assert_eq!(input.image_dims, Some((24, 32)));
+        assert_eq!(input.image_mime, "image/jpeg");
+        assert_eq!(input.precomputed_ocr.as_deref(), Some("OCR"));
+        assert!(Arc::ptr_eq(&b64, input.image_b64.as_ref().unwrap()));
+    }
 
     #[test]
     fn defaults_to_free_provider_without_api_key() {

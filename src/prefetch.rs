@@ -503,7 +503,7 @@ impl PrefetchManager {
         }
 
         let preserved = self.active.as_ref().and_then(|s| {
-            if s.key.rect == rect_of(&crop) && s.key.doc_revision == doc_revision {
+            if s.key.rect == crop.screen_rect && s.key.doc_revision == doc_revision {
                 s.state.lock().ok().map(|g| {
                     let ocr_ready = match &g.ocr {
                         Some(OcrSlot::Ready(res)) => Some(res.clone()),
@@ -579,10 +579,6 @@ impl PrefetchManager {
         });
         ActionAttach::Miss
     }
-}
-
-fn rect_of(crop: &CroppedImage) -> ScreenRect {
-    crop.screen_rect
 }
 
 fn spawn_ocr_task(
@@ -767,13 +763,14 @@ fn spawn_action_task(
                 let ow = state.lock().ok().map(|g| g.ocr_watch.clone());
 
                 let inp = asset_res.map(|asset| {
-                    SnipInput::from_jpeg(
-                        asset.jpeg.as_ref().clone(),
+                    SnipInput::from_preencoded_jpeg(
+                        asset.b64,
+                        asset.dims,
+                        asset.jpeg.len(),
                         precomputed_ocr,
                         action,
                         target_language,
                     )
-                    .with_preencoded_b64(asset.b64, asset.dims)
                 });
                 (inp, ow)
             }
