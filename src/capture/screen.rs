@@ -194,26 +194,32 @@ fn to_color32(&[b, g, r, _]: &[u8; 4]) -> egui::Color32 {
 
 fn desktop_pixels(src: &[[u8; 4]], width: usize) -> Vec<egui::Color32> {
     const PARALLEL_THRESHOLD: usize = 512 * 1024;
+    const MIN_BAND_PIXELS: usize = 128 * 1024;
     let workers = if src.len() >= PARALLEL_THRESHOLD {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+        let max_bands = (src.len() / MIN_BAND_PIXELS).min(8);
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(max_bands))
     } else {
         1
     };
-    if workers == 1 || width == 0 {
+    if workers <= 1 || width == 0 {
         return src.iter().map(to_color32).collect();
     }
 
     let band_size = src.len().div_ceil(width).div_ceil(workers) * width;
     let mut pixels = Vec::with_capacity(src.len());
     let dst = &mut pixels.spare_capacity_mut()[..src.len()];
-    std::thread::scope(|scope| {
-        for (input, output) in src.chunks(band_size).zip(dst.chunks_mut(band_size)) {
-            scope.spawn(move || {
-                for (pixel, slot) in input.iter().zip(output) {
-                    slot.write(to_color32(pixel));
-                }
-            });
+    let convert = |input: &[[u8; 4]], output: &mut [std::mem::MaybeUninit<egui::Color32>]| {
+        for (pixel, slot) in input.iter().zip(output) {
+            slot.write(to_color32(pixel));
         }
+    };
+    std::thread::scope(|scope| {
+        let mut bands = src.chunks(band_size).zip(dst.chunks_mut(band_size));
+        let (first, output) = bands.next().unwrap();
+        for (input, output) in bands {
+            scope.spawn(move || convert(input, output));
+        }
+        convert(first, output);
     });
     // SAFETY: Both slices have equal length and identical chunk boundaries.
     // The scope joins every writer before we expose the initialized pixels.
