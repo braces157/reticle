@@ -26,29 +26,31 @@ struct SseDelta {
     reasoning_chars: usize,
 }
 
-/// Incremental SSE line decoder safe across arbitrary chunk boundaries (including split UTF-8).
 #[derive(Default)]
 pub struct SseLineDecoder {
     buf: Vec<u8>,
 }
 
 impl SseLineDecoder {
-    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
+    fn push_bytes(
+        &mut self,
+        chunk: &[u8],
+        mut emit: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
         let start = self.buf.len();
         self.buf.extend_from_slice(chunk);
-        let mut lines = Vec::new();
         let mut consumed = 0;
         for (i, &byte) in chunk.iter().enumerate() {
             if byte == b'\n' {
                 let end = start + i;
                 let line = &self.buf[consumed..end];
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                lines.push(String::from_utf8_lossy(line).into_owned());
+                emit(&String::from_utf8_lossy(line))?;
                 consumed = end + 1;
             }
         }
         self.buf.drain(..consumed);
-        lines
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Option<String> {
@@ -161,7 +163,6 @@ fn parse_gemini_sse_chunk(data: &str) -> Result<SseDelta, String> {
     })
 }
 
-/// Incremental SSE/JSON stream consumer for blocking WinHTTP chunk callbacks.
 pub struct SseStreamConsumer<'a> {
     kind: SseProviderKind,
     started: Instant,
@@ -201,10 +202,10 @@ impl<'a> SseStreamConsumer<'a> {
             self.json_buf.extend_from_slice(chunk);
             return Ok(());
         }
-        for line in self.decoder.push_bytes(chunk) {
-            self.process_line(&line)?;
-        }
-        Ok(())
+        let mut decoder = std::mem::take(&mut self.decoder);
+        let result = decoder.push_bytes(chunk, |line| self.process_line(line));
+        self.decoder = decoder;
+        result
     }
 
     fn process_line(&mut self, line: &str) -> Result<(), String> {
@@ -276,36 +277,53 @@ mod tests {
     #[test]
     fn decoder_handles_split_chunks_crlf_and_utf8() {
         let mut dec = SseLineDecoder::default();
-        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Xin chÃ o\"}}]}\r\n\r\n";
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Xin chào\"}}]}\r\n\r\n";
         let bytes = payload.as_bytes();
-        let mid = bytes.len() / 2;
+        let mid = payload.find('à').unwrap() + 1;
 
-        let l1 = dec.push_bytes(&bytes[..mid]);
-        let l2 = dec.push_bytes(&bytes[mid..]);
-        let all: Vec<String> = l1.into_iter().chain(l2).collect();
+        let mut all = Vec::new();
+        for chunk in [&bytes[..mid], &bytes[mid..]] {
+            dec.push_bytes(chunk, |line| {
+                all.push(line.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
         assert_eq!(all.len(), 2);
         let delta = parse_openai_sse_chunk(all[0].strip_prefix("data:").unwrap())
             .expect("valid sse")
             .content
             .expect("has delta");
-        assert_eq!(delta, "Xin chÃ o");
+        assert_eq!(delta, "Xin chào");
     }
 
     #[test]
     fn decoder_handles_large_batches_and_split_codepoints() {
         let mut decoder = SseLineDecoder::default();
-        assert_eq!(decoder.push_bytes(b"a\r\nb\n\xe2"), ["a", "b"]);
-        assert!(decoder.push_bytes(b"\x82").is_empty());
-        assert_eq!(decoder.push_bytes(b"\xac\r"), Vec::<String>::new());
+        let mut count = 0;
         let batch = format!("\n{}tail\r", "data: ok\r\n\n".repeat(8192));
-        let lines = decoder.push_bytes(batch.as_bytes());
-        assert_eq!(lines.len(), 16385);
-        assert_eq!(lines[0], "€");
-        assert!(
-            lines[1..]
-                .chunks_exact(2)
-                .all(|pair| pair == ["data: ok", ""])
-        );
+        for chunk in [
+            b"a\r\nb\n\xe2".as_slice(),
+            b"\x82",
+            b"\xac\r",
+            batch.as_bytes(),
+        ] {
+            decoder
+                .push_bytes(chunk, |line| {
+                    let expected = match count {
+                        0 => "a",
+                        1 => "b",
+                        2 => "€",
+                        n if n % 2 == 1 => "data: ok",
+                        _ => "",
+                    };
+                    assert_eq!(line, expected);
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(count, 16387);
         assert_eq!(decoder.finish().as_deref(), Some("tail"));
         assert!(decoder.finish().is_none());
     }
@@ -338,6 +356,29 @@ mod tests {
         assert_eq!(stats.reasoning_chars, "hidden thought".chars().count());
         assert_eq!(stats.content_chunks, 2);
         assert!(stats.ttft_ms.is_some());
+    }
+
+    #[test]
+    fn json_and_unlabelled_fallback_emit_one_complete_delta() {
+        for content_type in ["application/json; charset=utf-8", ""] {
+            let pieces = std::sync::Mutex::new(Vec::new());
+            let collect = |s: &str| pieces.lock().unwrap().push(s.to_owned());
+            let mut stream = SseStreamConsumer::new(
+                content_type,
+                SseProviderKind::OpenAi,
+                Instant::now(),
+                &collect,
+            );
+            let body = r#"{"choices":[{"message":{"content":"Xin chào"}}]}"#;
+            for byte in body.as_bytes().chunks(1) {
+                stream.push_chunk(byte).unwrap();
+            }
+            let (text, stats) = stream.finish().unwrap();
+            assert_eq!(text, "Xin chào");
+            assert_eq!(pieces.into_inner().unwrap(), [text]);
+            assert_eq!(stats.content_chunks, 1);
+            assert!(!stats.is_sse);
+        }
     }
 
     #[test]
