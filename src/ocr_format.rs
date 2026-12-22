@@ -1,6 +1,4 @@
-/// Offline, zero-latency smart formatting utilities for raw `Windows.Media.Ocr` output.
-/// Handles CJK inter-character space artifacts, wrapped prose paragraphs, hyphenated line breaks,
-/// noisy list bullets, and code-preserving cleanup.
+use crate::ocr::{is_cjk_char, is_cjk_punct};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmartFormatKind {
@@ -182,26 +180,6 @@ pub fn join_single_line(raw: &str) -> String {
         append_joined_line(&mut out, &cleaned);
     }
     clean_punctuation_spacing(&out)
-}
-
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xAC00..=0xD7AF
-            | 0xF900..=0xFAFF
-    )
-}
-
-fn is_cjk_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '「' | '」' | '『' | '』'
-            | '【' | '】' | '《' | '》'
-    )
 }
 
 fn has_significant_cjk(text: &str) -> bool {
