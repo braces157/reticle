@@ -7,7 +7,7 @@ use crate::clipboard;
 use crate::config::{self, AppConfig};
 use crate::ocr_format::SmartFormatKind;
 use crate::pin::PinManager;
-use crate::prefetch::{ActionAttach, PrefetchManager};
+use crate::prefetch::{ActionAttach, ActionSubscriber, PrefetchManager};
 use crate::providers::{
     SnipAction, SnipError, SnipOutput, build_http_client, try_build_http_client,
 };
@@ -698,14 +698,15 @@ impl SnipPopupApp {
             return ActionAttach::Miss;
         };
         self.prefetch.dispatch_or_attach_action(
-            crop.as_ref().clone(),
+            Arc::clone(crop),
             *revision,
             action,
             &self.config,
             &self.http,
-            self.request_id,
-            self.ui.tx.clone(),
-            self.ui.slot.clone(),
+            ActionSubscriber {
+                request_id: self.request_id,
+                ui: self.ui.clone(),
+            },
         )
     }
 
@@ -1155,6 +1156,18 @@ mod tests {
                 warning: None,
                 is_markdown: false,
             }),
+        });
+        app.process_events(&ctx);
+        assert!(
+            matches!(&app.content, PopupContent::Ocr {text,raw_text,ai_enhancing:false,..}
+            if text.is_empty() && raw_text == "original")
+        );
+
+        app.request_id = 3;
+        app.ui.send(UiEvent::ProcessingFinished {
+            request_id: 3,
+            action: SnipAction::Ocr,
+            result: Err(SnipError::NoTextDetected),
         });
         app.process_events(&ctx);
         assert!(

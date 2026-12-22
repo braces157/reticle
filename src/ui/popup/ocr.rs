@@ -264,7 +264,7 @@ impl SnipPopupApp {
                     let height = window::estimate_ocr_height(text);
                     self.sync_measured_height(ctx, height);
                 }
-            } else if text.trim().is_empty() {
+            } else if !*user_edited && text.trim().is_empty() {
                 let anchor = self.last_crop.as_ref().map(|(c, _)| c.screen_rect);
                 self.no_ocr_text(ctx, anchor);
                 return;

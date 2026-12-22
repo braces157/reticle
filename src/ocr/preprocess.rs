@@ -140,10 +140,14 @@ fn padded_bgra<T>(
 
 fn build_preprocessed_bgra(raw_rgba: &[u8], rw: u32, rh: u32, mode: ContrastMode) -> Vec<u8> {
     let width = rw as usize;
-    let pixels = &raw_rgba.as_chunks::<4>().0[..width * rh as usize];
+    let height = rh as usize;
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let pixels = &raw_rgba.as_chunks::<4>().0[..width * height];
     if let ContrastMode::None = mode {
         let bgra = |px: &[u8; 4]| crate::capture::swap_red_blue_opaque(*px);
-        return padded_bgra(pixels, width, bgra(&pixels[0]), bgra);
+        return padded_bgra(pixels, width, pixels.first().map_or([255; 4], bgra), bgra);
     }
 
     let invert = !matches!(mode, ContrastMode::BinarizeOtsu { invert: false });
@@ -200,6 +204,7 @@ pub(super) fn preprocess_to_software_bitmap(
 
 #[test]
 fn exact_bgra_pixels_and_quiet_zone_for_every_pass() {
+    assert!(build_preprocessed_bgra(&[], 0, 0, ContrastMode::None).is_empty());
     let rgba = [
         255, 0, 0, 7, 20, 20, 20, 0, 100, 100, 100, 255, 220, 220, 220, 88,
     ];

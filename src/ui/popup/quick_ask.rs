@@ -325,13 +325,14 @@ impl SnipPopupApp {
                 .map_or_else(|| encode_image(&crop), Ok)
                 .map_err(SnipError::ProviderFailed)
                 .and_then(|asset| {
-                    let mut input = SnipInput::from_jpeg(
-                        Arc::unwrap_or_clone(asset.jpeg),
+                    let mut input = SnipInput::from_preencoded_jpeg(
+                        asset.b64,
+                        asset.dims,
+                        asset.jpeg.len(),
                         None,
                         SnipAction::ExplainCode,
                         target_lang,
-                    )
-                    .with_preencoded_b64(asset.b64, asset.dims);
+                    );
                     input.custom_prompt = Some(prompt);
                     provider.process_streaming(input, on_delta, Some(&cancel))
                 });

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 pub fn composite_annotations(cropped: &mut CroppedImage, doc: &AnnotationDoc) {
-    if doc.is_empty() {
+    if doc.is_empty() || cropped.width == 0 || cropped.height == 0 {
         return;
     }
     let ox = cropped.screen_rect.x as f32;
@@ -243,8 +243,12 @@ fn draw_rect_stroke(
 fn draw_filled_disc(cropped: &mut CroppedImage, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
     let r_lim = radius + 0.5;
     let r_lim_sq = r_lim * r_lim;
-    let inner_r = (radius - 0.5).max(0.0);
-    let inner_r_sq = inner_r * inner_r;
+    let inner_r_sq = if radius >= 0.5 {
+        let inner_r = radius - 0.5;
+        inner_r * inner_r
+    } else {
+        -1.0
+    };
     let min_x = ((cx - radius - 1.0).floor() as i32).max(0);
     let max_x = ((cx + radius + 1.0).ceil() as i32).min(cropped.width as i32 - 1);
     let min_y = ((cy - radius - 1.0).floor() as i32).max(0);
@@ -275,8 +279,12 @@ fn draw_thick_segment(
 ) {
     let r_lim = radius + 0.5;
     let r_lim_sq = r_lim * r_lim;
-    let inner_r = (radius - 0.5).max(0.0);
-    let inner_r_sq = inner_r * inner_r;
+    let inner_r_sq = if radius >= 0.5 {
+        let inner_r = radius - 0.5;
+        inner_r * inner_r
+    } else {
+        -1.0
+    };
     let min_x = ((x1.min(x2) - radius - 1.0).floor() as i32).max(0);
     let max_x = ((x1.max(x2) + radius + 1.0).ceil() as i32).min(cropped.width as i32 - 1);
     let min_y = ((y1.min(y2) - radius - 1.0).floor() as i32).max(0);
@@ -612,6 +620,20 @@ mod tests {
         assert_eq!(pixel(&crop, 5, 3), [128, 128, 128, 255]);
         assert_eq!(pixel(&crop, 5, 4), [67, 67, 67, 255]);
         assert_eq!(pixel(&crop, 6, 3), BLACK);
+
+        let mut tiny = solid_crop(3, 3, BLACK);
+        draw_filled_disc(&mut tiny, 1.5, 1.5, 0.25, WHITE);
+        assert_eq!(pixel(&tiny, 1, 1), [191, 191, 191, 255]);
+
+        let mut empty = solid_crop(0, 0, BLACK);
+        let mut doc = AnnotationDoc::default();
+        doc.push(AnnotationOp::Rect {
+            from: ScreenPt { x: 100, y: 200 },
+            to: ScreenPt { x: 110, y: 210 },
+            color: WHITE,
+            stroke_px: 2.0,
+        });
+        composite_annotations(&mut empty, &doc);
     }
 
     #[test]

@@ -22,18 +22,23 @@ pub fn wake_ui(slot: &EguiContextSlot) {
 }
 
 #[derive(Clone)]
-struct UiSender {
-    tx: Sender<UiEvent>,
-    slot: EguiContextSlot,
+pub(crate) struct UiSender {
+    pub(crate) tx: Sender<UiEvent>,
+    pub(crate) slot: EguiContextSlot,
 }
 
 impl UiSender {
-    fn send(&self, event: UiEvent) {
+    #[cfg(test)]
+    pub(crate) fn new(tx: Sender<UiEvent>, slot: EguiContextSlot) -> Self {
+        Self { tx, slot }
+    }
+
+    pub(crate) fn send(&self, event: UiEvent) {
         let _ = self.tx.send(event);
         wake_ui(&self.slot);
     }
 
-    fn toast(&self, title: &str, message: impl Into<String>, is_warning: bool) {
+    pub(crate) fn toast(&self, title: &str, message: impl Into<String>, is_warning: bool) {
         self.send(UiEvent::ShowToast {
             title: title.into(),
             message: message.into(),

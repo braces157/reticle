@@ -9,7 +9,7 @@ use crate::providers::{
     DeltaCallback, ProviderKind, SnipAction, SnipError, SnipInput, SnipOutput,
     resolve_provider_kind, select_provider,
 };
-use crate::ui::{EguiContextSlot, UiEvent, wake_ui};
+use crate::ui::{EguiContextSlot, UiEvent, UiSender, wake_ui};
 use base64::Engine;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -124,10 +124,9 @@ type ActionResult = Result<SnipOutput, SnipError>;
 type SharedState = Arc<Mutex<SessionState>>;
 
 #[derive(Clone)]
-struct ActionSubscriber {
-    request_id: u64,
-    ui_tx: Sender<UiEvent>,
-    egui_slot: EguiContextSlot,
+pub(crate) struct ActionSubscriber {
+    pub(crate) request_id: u64,
+    pub(crate) ui: UiSender,
 }
 
 enum ActionSlot {
@@ -411,17 +410,14 @@ impl PrefetchManager {
         OcrAttach::AttachedRunning
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_or_attach_action(
+    pub(crate) fn dispatch_or_attach_action(
         &mut self,
-        crop: CroppedImage,
+        crop: Arc<CroppedImage>,
         doc_revision: u64,
         action: SnipAction,
         config: &AppConfig,
         http: &HttpClient,
-        request_id: u64,
-        ui_tx: Sender<UiEvent>,
-        egui_slot: EguiContextSlot,
+        subscriber: ActionSubscriber,
     ) -> ActionAttach {
         let key = PrefetchKey {
             rect: crop.screen_rect,
@@ -429,12 +425,6 @@ impl PrefetchManager {
             target_language: config.normalized_target_language(),
         };
 
-        let subscriber = ActionSubscriber {
-            request_id,
-            ui_tx,
-            egui_slot,
-        };
-        let crop = Arc::new(crop);
         if let Some(session) = self.active.as_mut().filter(|s| s.key == key) {
             session.abort_other_actions(action);
             if let Ok(mut state) = session.state.lock() {
@@ -690,8 +680,7 @@ fn build_action_delta_callback(
             };
             (sub.clone(), event)
         };
-        let _ = sub.ui_tx.send(event);
-        wake_ui(&sub.egui_slot);
+        sub.ui.send(event);
     })
 }
 
@@ -719,12 +708,11 @@ fn complete_action_slot(
         let Some(delivery) = delivery else { return };
         delivery
     };
-    let _ = sub.ui_tx.send(UiEvent::ProcessingFinished {
+    sub.ui.send(UiEvent::ProcessingFinished {
         request_id: sub.request_id,
         action,
         result,
     });
-    wake_ui(&sub.egui_slot);
 }
 
 #[cfg(test)]
@@ -930,14 +918,15 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let slot = Arc::new(std::sync::OnceLock::new());
         let attach = mgr.dispatch_or_attach_action(
-            crop(),
+            Arc::new(crop()),
             1,
             action,
             &cfg,
             &http,
-            7,
-            tx.clone(),
-            slot.clone(),
+            ActionSubscriber {
+                request_id: 7,
+                ui: UiSender::new(tx.clone(), slot.clone()),
+            },
         );
         assert!(
             matches!(attach, ActionAttach::AttachedStreaming { text_so_far, .. } if text_so_far == "first")
@@ -977,7 +966,17 @@ mod tests {
             panic!("expected completed action")
         };
         assert_eq!(out.original_text.as_deref(), Some("local"));
-        let cached = mgr.dispatch_or_attach_action(crop(), 1, action, &cfg, &http, 8, tx, slot);
+        let cached = mgr.dispatch_or_attach_action(
+            Arc::new(crop()),
+            1,
+            action,
+            &cfg,
+            &http,
+            ActionSubscriber {
+                request_id: 8,
+                ui: UiSender::new(tx, slot),
+            },
+        );
         assert!(matches!(cached, ActionAttach::Ready(hit) if hit == out));
     }
 }
