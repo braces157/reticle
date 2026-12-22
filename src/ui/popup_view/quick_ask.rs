@@ -1,4 +1,5 @@
 use super::*;
+
 fn quick_ask_chip_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
@@ -101,54 +102,7 @@ fn render_quick_ask_image_preview(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
-                    let (thumb_rect, _) = ui.allocate_exact_size(thumb_size, Sense::hover());
-                    let p = ui.painter();
-                    let r = CornerRadius::same(theme::RADIUS_SM);
-                    p.rect_filled(thumb_rect, r, theme::BG_WINDOW);
-                    if let Some(prev) = preview {
-                        let inner = thumb_rect.shrink(1.0);
-                        if inner.width() > 0.0 && inner.height() > 0.0 {
-                            p.image(
-                                prev.texture.id(),
-                                inner,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        }
-                    } else {
-                        let bar = Color32::from_rgb(58, 61, 77);
-                        p.rect_filled(
-                            Rect::from_min_size(
-                                thumb_rect.min + Vec2::new(8.0, 10.0),
-                                Vec2::new(28.0, 4.0),
-                            ),
-                            CornerRadius::same(2),
-                            bar,
-                        );
-                        p.rect_filled(
-                            Rect::from_min_size(
-                                thumb_rect.min + Vec2::new(8.0, 19.0),
-                                Vec2::new(42.0, 4.0),
-                            ),
-                            CornerRadius::same(2),
-                            bar,
-                        );
-                        p.rect_filled(
-                            Rect::from_min_size(
-                                thumb_rect.min + Vec2::new(8.0, 28.0),
-                                Vec2::new(22.0, 4.0),
-                            ),
-                            CornerRadius::same(2),
-                            Color32::from_rgb(45, 79, 122),
-                        );
-                    }
-                    p.rect_stroke(
-                        thumb_rect,
-                        r,
-                        Stroke::new(1.0, theme::BORDER_SUBTLE),
-                        StrokeKind::Inside,
-                    );
-
+                    paint_preview(ui, thumb_size, preview);
                     let title = quick_ask_preview_title(raw_label);
                     let dims_text = preview
                         .map(|p| format!("{} × {} px", p.dims.0, p.dims.1))
@@ -194,6 +148,44 @@ fn render_quick_ask_image_preview(
             );
         });
     removed
+}
+
+fn paint_preview(ui: &mut egui::Ui, thumb_size: Vec2, preview: Option<&QuickAskPreview>) {
+    let (thumb_rect, _) = ui.allocate_exact_size(thumb_size, Sense::hover());
+    let p = ui.painter();
+    let r = CornerRadius::same(theme::RADIUS_SM);
+    p.rect_filled(thumb_rect, r, theme::BG_WINDOW);
+    if let Some(prev) = preview {
+        let inner = thumb_rect.shrink(1.0);
+        if inner.width() > 0.0 && inner.height() > 0.0 {
+            p.image(
+                prev.texture.id(),
+                inner,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    } else {
+        let bar = Color32::from_rgb(58, 61, 77);
+
+        for (y, width, color) in [
+            (10.0, 28.0, bar),
+            (19.0, 42.0, bar),
+            (28.0, 22.0, Color32::from_rgb(45, 79, 122)),
+        ] {
+            p.rect_filled(
+                Rect::from_min_size(thumb_rect.min + Vec2::new(8.0, y), Vec2::new(width, 4.0)),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+    }
+    p.rect_stroke(
+        thumb_rect,
+        r,
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
 }
 
 #[derive(Default)]
@@ -397,50 +389,35 @@ fn render_context_controls(
             if !has_image_preview {
                 if let Some(ref att) = state.pending_attachment {
                     let chip_text = format!("{}  ×", att.label());
-                    if quick_ask_chip_btn(ui, &chip_text, true)
+                    actions.remove = quick_ask_chip_btn(ui, &chip_text, true)
                         .on_hover_text("Remove attached context")
-                        .clicked()
-                    {
-                        actions.remove = true;
-                    }
+                        .clicked();
                 } else {
-                    if quick_ask_chip_btn(ui, "+ Clipboard", false)
+                    actions.clipboard = quick_ask_chip_btn(ui, "+ Clipboard", false)
                         .on_hover_text("Attach text or image from clipboard")
-                        .clicked()
-                    {
-                        actions.clipboard = true;
-                    }
+                        .clicked();
                     let snip_tip = if has_last_crop {
                         "Attach your most recent snip"
                     } else {
                         "No recent snip yet"
                     };
-                    if quick_ask_chip_btn(ui, "+ Last Snip", false)
+                    actions.last_snip = quick_ask_chip_btn(ui, "+ Last Snip", false)
                         .on_hover_text(snip_tip)
-                        .clicked()
-                    {
-                        actions.last_snip = true;
-                    }
+                        .clicked();
                 }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if state.is_streaming {
-                    if quick_ask_chip_btn(ui, "Stop", true)
+                    actions.stop = quick_ask_chip_btn(ui, "Stop", true)
                         .on_hover_text("Stop streaming (Esc)")
-                        .clicked()
-                    {
-                        actions.stop = true;
-                    }
+                        .clicked();
                 } else if has_answer {
                     let label = if just_copied { "Copied" } else { "Copy" };
-                    if quick_ask_chip_btn(ui, label, just_copied)
+                    actions.copy = quick_ask_chip_btn(ui, label, just_copied)
                         .on_hover_text("Copy latest answer")
-                        .clicked()
-                    {
-                        actions.copy = true;
-                    }
+                        .clicked();
                 }
             });
         });

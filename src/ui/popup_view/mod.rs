@@ -4,8 +4,7 @@ mod quick_ask;
 mod tests;
 mod toast;
 
-use crate::providers::SnipOutput;
-use crate::providers::{AskAttachment, AskRole, SnipAction};
+use crate::providers::{AskAttachment, AskRole, SnipAction, SnipOutput};
 use crate::snip::toolbar::{
     paint_area_icon, paint_close_icon, paint_copy_icon, paint_download_icon,
     paint_highlight_tool_icon, paint_pin_icon,
@@ -23,6 +22,7 @@ use egui::{
 };
 use markdown::{detect_code_language, render_v2_markdown};
 use quick_ask::render_quick_ask_body;
+use std::borrow::Cow;
 use toast::render_v2_toast;
 
 const HEADER_HEIGHT: f32 = 52.0;
@@ -63,35 +63,35 @@ const QUICK_LANGUAGES: &[(&str, &str)] = &[
     ("bn", "Bengali"),
 ];
 
-fn language_display_name(code: &str) -> String {
+fn language_display_name(code: &str) -> Cow<'static, str> {
     let trimmed = code.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        return "Auto".to_string();
+        return Cow::Borrowed("Auto");
     }
     for &(c, name) in QUICK_LANGUAGES {
         if c.eq_ignore_ascii_case(trimmed) {
-            return name.to_string();
+            return Cow::Borrowed(name);
         }
     }
     if trimmed.eq_ignore_ascii_case("zh") {
-        return "Chinese".to_string();
+        return Cow::Borrowed("Chinese");
     }
     let mut chars = trimmed.chars();
     match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => "Auto".to_string(),
+        Some(first) => Cow::Owned(format!("{}{}", first.to_uppercase(), chars.as_str())),
+        None => Cow::Borrowed("Auto"),
     }
 }
 
-fn short_provider_display(raw: &str) -> String {
+fn short_provider_display(raw: &str) -> &str {
     let base = raw.split(" (").next().unwrap_or(raw).trim();
     if let Some((_, right)) = base.rsplit_once(" · ") {
         let r = right.trim();
         if !r.is_empty() {
-            return r.to_string();
+            return r;
         }
     }
-    base.to_string()
+    base
 }
 
 pub fn render_popup(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -385,7 +385,7 @@ fn language_chip_dropdown(
     id_salt: &str,
     prefix: Option<&str>,
     current_code: &str,
-) -> Option<String> {
+) -> Option<&'static str> {
     let display = language_display_name(current_code);
     let mut chosen = None;
 
@@ -450,7 +450,7 @@ fn language_chip_dropdown(
                 for &(code, name) in QUICK_LANGUAGES {
                     let selected = current_code.eq_ignore_ascii_case(code);
                     if ui.selectable_label(selected, name).clicked() {
-                        chosen = Some(code.to_string());
+                        chosen = Some(code);
                     }
                 }
             });
@@ -459,7 +459,7 @@ fn language_chip_dropdown(
     chosen
 }
 
-fn static_chip(ui: &mut egui::Ui, label: &str, dot: Option<(Color32, bool)>) {
+fn static_chip(ui: &mut egui::Ui, label: &str, dot: Option<Color32>) {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::proportional(12.0),
@@ -473,13 +473,10 @@ fn static_chip(ui: &mut egui::Ui, label: &str, dot: Option<(Color32, bool)>) {
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), theme::BG_PILL);
     let mut x = rect.left() + 10.0;
-    if let Some((col, is_square)) = dot {
-        if is_square {
-            let sq = Rect::from_center_size(Pos2::new(x + 4.0, rect.center().y), Vec2::splat(8.0));
-            p.rect_filled(sq, CornerRadius::same(2), col);
-        } else {
-            p.circle_filled(Pos2::new(x + 3.0, rect.center().y), 3.0, col);
-        }
+    if let Some(col) = dot {
+        let sq = Rect::from_center_size(Pos2::new(x + 4.0, rect.center().y), Vec2::splat(8.0));
+        p.rect_filled(sq, CornerRadius::same(2), col);
+
         x += 14.0;
     }
     p.galley(
@@ -489,41 +486,21 @@ fn static_chip(ui: &mut egui::Ui, label: &str, dot: Option<(Color32, bool)>) {
     );
 }
 
-fn paint_status_badge(ui: &mut egui::Ui, is_warning: bool) {
+fn paint_status_badge(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
     let p = ui.painter();
     let c = rect.center();
-    if is_warning {
-        p.circle_filled(c, 12.5, theme::WARN_ICON_BG);
-        p.circle_stroke(
-            c,
-            12.5,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(224, 154, 18, 72)),
-        );
-        p.line_segment(
-            [Pos2::new(c.x, c.y - 4.6), Pos2::new(c.x, c.y + 1.0)],
-            Stroke::new(1.8, theme::WARN_TEXT),
-        );
-        p.circle_filled(Pos2::new(c.x, c.y + 4.6), 1.2, theme::WARN_TEXT);
-    } else {
-        p.circle_filled(c, 12.5, theme::OK_EMERALD_BG);
-        p.circle_stroke(c, 12.5, Stroke::new(1.0, theme::OK_EMERALD_BORDER));
-        let s = Stroke::new(1.7, theme::OK_EMERALD);
-        p.line_segment(
-            [
-                Pos2::new(c.x - 4.2, c.y + 0.4),
-                Pos2::new(c.x - 1.0, c.y + 3.5),
-            ],
-            s,
-        );
-        p.line_segment(
-            [
-                Pos2::new(c.x - 1.0, c.y + 3.5),
-                Pos2::new(c.x + 4.8, c.y - 3.2),
-            ],
-            s,
-        );
-    }
+    p.circle_filled(c, 12.5, theme::WARN_ICON_BG);
+    p.circle_stroke(
+        c,
+        12.5,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(224, 154, 18, 72)),
+    );
+    p.line_segment(
+        [Pos2::new(c.x, c.y - 4.6), Pos2::new(c.x, c.y + 1.0)],
+        Stroke::new(1.8, theme::WARN_TEXT),
+    );
+    p.circle_filled(Pos2::new(c.x, c.y + 4.6), 1.2, theme::WARN_TEXT);
 }
 
 fn render_header(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -543,21 +520,15 @@ fn render_header(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
                 paint_reticle_mark(ui);
                 ui.add_space(4.0);
 
-                match &app.content {
+                let (title, detail) = match &app.content {
                     PopupContent::Ocr { text, .. } => {
                         let lines = text.lines().count().max(1);
-                        ui.label(
-                            RichText::new("Text")
-                                .size(14.0)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
                         let suffix = if lines == 1 {
-                            "1 line".to_string()
+                            Cow::Borrowed("1 line")
                         } else {
-                            format!("{lines} lines")
+                            Cow::Owned(format!("{lines} lines"))
                         };
-                        ui.label(RichText::new(suffix).size(12.0).color(theme::TEXT_MUTED));
+                        ("Text", Some(suffix))
                     }
                     PopupContent::Result { .. } | PopupContent::Loading { .. } => {
                         let title = match app.active_action {
@@ -565,36 +536,30 @@ fn render_header(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
                             SnipAction::ExplainCode => "Explain",
                             SnipAction::Ocr => "Text",
                         };
-                        ui.label(
-                            RichText::new(title)
-                                .size(14.0)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
+                        (title, None)
                     }
-                    PopupContent::QuickAsk(state) => {
-                        ui.label(
-                            RichText::new("Quick Ask")
-                                .size(14.0)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        if let Some(ref provider) = state.provider_label {
-                            ui.label(
-                                RichText::new(short_provider_display(provider))
-                                    .size(12.0)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
-                    }
-                    _ => {
-                        ui.label(
-                            RichText::new("Reticle")
-                                .size(14.0)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                    }
+                    PopupContent::QuickAsk(state) => (
+                        "Quick Ask",
+                        state
+                            .provider_label
+                            .as_deref()
+                            .map(short_provider_display)
+                            .map(Cow::Borrowed),
+                    ),
+                    _ => ("Reticle", None),
+                };
+                ui.label(
+                    RichText::new(title)
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                if let Some(detail) = detail {
+                    ui.label(
+                        RichText::new(detail.into_owned())
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -693,8 +658,7 @@ fn ocr_view_selector(
     formatted_active: bool,
 ) -> Option<bool> {
     let mut selected = None;
-    let (badge_fill, _badge_stroke, badge_text_col, badge_dot) =
-        ocr_highlight::format_badge_palette(active_kind);
+    let (badge_fill, badge_text_col, badge_dot) = ocr_highlight::format_badge_palette(active_kind);
     let status_label = if ai_enhancing {
         "AI OCR…".to_string()
     } else {
@@ -881,7 +845,7 @@ fn render_error(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_top(|ui| {
-                    paint_status_badge(ui, true);
+                    paint_status_badge(ui);
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.label(
@@ -969,7 +933,7 @@ fn render_result(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
             inner.response.rect.height()
         });
     if let Some(lang) = chosen_lang {
-        app.change_target_language(ctx, &lang);
+        app.change_target_language(ctx, lang);
     }
     if submit_followup {
         app.submit_explain_followup(ctx);
@@ -983,13 +947,13 @@ fn result_languages(
     output: &SnipOutput,
     is_explain: bool,
     current_tl: &str,
-) -> Option<String> {
+) -> Option<&'static str> {
     ui.horizontal(|ui| {
         ui.set_height(28.0);
         ui.spacing_mut().item_spacing.x = 8.0;
         if is_explain {
             if let Some((lang_name, lang_col)) = detect_code_language(&output.primary_text) {
-                static_chip(ui, lang_name, Some((lang_col, true)));
+                static_chip(ui, lang_name, Some(lang_col));
             }
             language_chip_dropdown(ui, "explain_lang_chip", Some("Answer in "), current_tl)
         } else {
@@ -1180,22 +1144,13 @@ fn render_followup_input(ui: &mut egui::Ui, text: &mut String) -> bool {
 
 fn render_footer(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let is_ocr_view = matches!(app.content, PopupContent::Ocr { .. });
-    let ocr_ai_enhancing = matches!(
-        app.content,
-        PopupContent::Ocr {
-            ai_enhancing: true,
-            ..
-        }
-    );
-    let (is_streaming, provider_tag) = match &app.content {
+    let streaming = app.content.is_streaming();
+    let provider_tag = match &app.content {
         PopupContent::Result {
             output,
-            is_streaming,
-        } => (
-            *is_streaming,
-            Some(short_provider_display(&output.provider_label)),
-        ),
-        _ => (false, None),
+            is_streaming: false,
+        } => Some(short_provider_display(&output.provider_label).to_owned()),
+        _ => None,
     };
     let mut join_ocr = false;
 
@@ -1204,9 +1159,7 @@ fn render_footer(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let just_copied = app.just_copied();
-
-                if just_copied {
+                if app.just_copied() {
                     copied_status_pill(ui);
                 } else if popover_action_btn(ui, "Copy", true, Some(paint_copy_icon))
                     .on_hover_text("Copy to clipboard (Ctrl+C)")
@@ -1231,7 +1184,7 @@ fn render_footer(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if is_streaming || ocr_ai_enhancing {
+                    if streaming {
                         ui.label(
                             RichText::new("Streaming…")
                                 .size(12.0)

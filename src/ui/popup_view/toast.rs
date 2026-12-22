@@ -1,4 +1,5 @@
 use super::*;
+
 pub(crate) fn render_v2_toast(
     app: &mut SnipPopupApp,
     ui: &mut egui::Ui,
@@ -141,7 +142,8 @@ fn render_copied(
 ) {
     paint_image_toast_thumb(ui, thumb);
 
-    let dims = format!("{} × {}", cropped.width, cropped.height);
+    let suffix = if hovered { "" } else { " ·" };
+    let dims = format!("{} × {}{suffix}", cropped.width, cropped.height);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
@@ -155,11 +157,7 @@ fn render_copied(
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    RichText::new(format!("{dims} ·"))
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
+                ui.label(RichText::new(dims).size(12.0).color(theme::TEXT_MUTED));
                 paint_kbd_chip(ui, "Ctrl V");
                 ui.label(
                     RichText::new("to paste")

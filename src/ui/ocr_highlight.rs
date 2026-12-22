@@ -13,32 +13,24 @@ const SYN_PUNCT: Color32 = Color32::from_rgb(113, 113, 124);
 const SYN_BODY: Color32 = Color32::from_rgb(212, 212, 216);
 const SYN_HEADING: Color32 = Color32::from_rgb(255, 255, 255);
 
-pub fn format_badge_palette(kind: Option<SmartFormatKind>) -> (Color32, Color32, Color32, Color32) {
+pub fn format_badge_palette(kind: Option<SmartFormatKind>) -> (Color32, Color32, Color32) {
     match kind {
         Some(SmartFormatKind::Code | SmartFormatKind::Json) => (
             Color32::from_rgba_unmultiplied(56, 189, 248, 26),
-            Color32::TRANSPARENT,
             SYN_KEY,
             Color32::from_rgb(56, 189, 248),
         ),
         Some(SmartFormatKind::Prose | SmartFormatKind::Cjk) => (
             Color32::from_rgba_unmultiplied(34, 197, 94, 26),
-            Color32::TRANSPARENT,
             SYN_STRING,
             theme::OK_EMERALD,
         ),
         Some(SmartFormatKind::List | SmartFormatKind::Table) => (
             Color32::from_rgba_unmultiplied(196, 181, 253, 26),
-            Color32::TRANSPARENT,
             SYN_KEYWORD,
             SYN_KEYWORD,
         ),
-        None => (
-            theme::BG_PILL,
-            Color32::TRANSPARENT,
-            theme::TEXT_TERTIARY,
-            theme::TEXT_MUTED,
-        ),
+        None => (theme::BG_PILL, theme::TEXT_TERTIARY, theme::TEXT_MUTED),
     }
 }
 
@@ -51,18 +43,19 @@ pub fn build_ocr_layout_job(
     job.wrap.max_width = wrap_width;
 
     job.text.reserve(text.len());
+    let font = FontId::monospace(12.0);
     match kind {
         Some(SmartFormatKind::Code | SmartFormatKind::Json) => {
-            highlight_code(&mut job, text, FontId::monospace(12.0));
+            highlight_code(&mut job, text, font);
         }
         Some(SmartFormatKind::Table) => {
-            highlight_table(&mut job, text, FontId::monospace(12.0));
+            highlight_table(&mut job, text, font);
         }
         Some(SmartFormatKind::List) => {
-            highlight_list(&mut job, text, FontId::monospace(12.0));
+            highlight_list(&mut job, text, font);
         }
         Some(SmartFormatKind::Prose | SmartFormatKind::Cjk) | None => {
-            highlight_prose(&mut job, text, FontId::monospace(12.0));
+            highlight_prose(&mut job, text, font);
         }
     }
 
