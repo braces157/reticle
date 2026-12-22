@@ -256,6 +256,11 @@ impl<'a> SseStreamConsumer<'a> {
             String::from_utf8_lossy(&self.json_buf)
         } else if !self.stats.is_sse && !self.raw_fallback.trim().is_empty() {
             self.raw_fallback.as_str().into()
+        } else if self.stats.reasoning_chunks > 0 {
+            return Err(format!(
+                "AI model spent all output tokens on hidden reasoning ({} chars) without producing visible text",
+                self.stats.reasoning_chars
+            ));
         } else {
             return Err("AI stream ended without text content".to_string());
         };
@@ -394,5 +399,23 @@ mod tests {
         let chunk = parse_gemini_sse_chunk(payload).expect("valid gemini sse");
         assert_eq!(chunk.content.as_deref(), Some("Step 1: parse input"));
         assert_eq!(chunk.reasoning_chars, "internal plan".chars().count());
+    }
+
+    #[test]
+    fn reasoning_only_sse_stream_reports_token_exhaustion() {
+        let collect = |_: &str| {};
+        let mut stream = SseStreamConsumer::new(
+            "text/event-stream",
+            SseProviderKind::OpenAi,
+            Instant::now(),
+            &collect,
+        );
+        stream
+            .process_line(r#"data: {"choices":[{"delta":{"reasoning_content":"long thought"}}]}"#)
+            .unwrap();
+        stream.process_line("data: [DONE]").unwrap();
+        let err = stream.finish().unwrap_err();
+        assert!(err.contains("hidden reasoning"));
+        assert!(err.contains("12 chars"));
     }
 }

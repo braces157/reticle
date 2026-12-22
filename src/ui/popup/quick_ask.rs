@@ -468,7 +468,7 @@ impl SnipPopupApp {
         let req = AskRequest {
             system_prompt: default_ask_system_prompt(&target_lang),
             turns,
-            max_tokens: 1536,
+            max_tokens: 4096,
             temperature: 0.3,
         };
         let provider = ByokAiProvider::new(self.http.clone(), self.config.ai_provider.clone());

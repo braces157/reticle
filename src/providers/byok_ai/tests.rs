@@ -78,7 +78,7 @@ fn disables_reasoning_for_openrouter_and_thinking_for_custom_gateways() {
     assert_eq!(openrouter_body["reasoning"]["enabled"], Value::Bool(false));
     assert!(openrouter_body.get("enable_thinking").is_none());
     assert_eq!(openrouter_body["stream"], Value::Bool(true));
-    assert_eq!(openrouter_body["max_tokens"], json!(2048));
+    assert_eq!(openrouter_body["max_tokens"], json!(4096));
     assert!(
         openrouter_body["messages"][0]["content"][1]["image_url"]["url"]
             .as_str()
@@ -98,7 +98,7 @@ fn disables_reasoning_for_openrouter_and_thinking_for_custom_gateways() {
     assert!(openai_body.get("reasoning").is_none());
     assert!(openai_body.get("enable_thinking").is_none());
     assert_eq!(openai_body["stream"], Value::Bool(false));
-    assert_eq!(openai_body["max_tokens"], json!(768));
+    assert_eq!(openai_body["max_tokens"], json!(4096));
 
     let custom_body = build_openai_request_body(
         OpenAiGateway::parse("http://127.0.0.1:3425/v1"),
@@ -134,7 +134,7 @@ fn disables_reasoning_for_openrouter_and_thinking_for_custom_gateways() {
     );
     assert_eq!(
         gemini_flash["generationConfig"]["maxOutputTokens"],
-        json!(768)
+        json!(4096)
     );
 
     let gemini_20 = build_gemini_request_body(

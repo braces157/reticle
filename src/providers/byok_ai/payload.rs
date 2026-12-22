@@ -98,8 +98,8 @@ fn generation_config(model: &str, temperature: f32, max_tokens: u32) -> Value {
 
 fn action_settings(action: SnipAction) -> (f32, u32) {
     match action {
-        SnipAction::ExplainCode => (0.2, 768),
-        SnipAction::Translate => (0.1, 2048),
+        SnipAction::ExplainCode => (0.2, 4096),
+        SnipAction::Translate => (0.1, 4096),
         SnipAction::Ocr => (0.0, 4096),
     }
 }
