@@ -545,6 +545,69 @@ mod tests {
         }
     }
 
+    fn pixel(crop: &CroppedImage, x: usize, y: usize) -> &[u8] {
+        let i = (y * crop.width as usize + x) * 4;
+        &crop.rgba[i..i + 4]
+    }
+
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255; 4];
+
+    #[test]
+    fn disc_has_solid_center_and_antialiased_rim() {
+        let mut crop = solid_crop(7, 7, BLACK);
+        draw_filled_disc(&mut crop, 3.5, 3.5, 2.0, WHITE);
+        assert_eq!(pixel(&crop, 4, 4), WHITE);
+        assert_eq!(pixel(&crop, 5, 3), [128, 128, 128, 255]);
+        assert_eq!(pixel(&crop, 5, 4), [67, 67, 67, 255]);
+        assert_eq!(pixel(&crop, 6, 3), BLACK);
+    }
+
+    #[test]
+    fn thick_segment_has_round_caps_and_matches_disc_at_zero_length() {
+        let mut crop = solid_crop(9, 7, BLACK);
+        draw_thick_segment(&mut crop, 2.5, 3.5, 6.5, 3.5, 2.0, WHITE);
+        assert_eq!(pixel(&crop, 4, 2), WHITE);
+        assert_eq!(pixel(&crop, 4, 1), [128, 128, 128, 255]);
+        assert_eq!(pixel(&crop, 0, 4), [67, 67, 67, 255]);
+        assert_eq!(pixel(&crop, 8, 1), BLACK);
+
+        let mut dot = solid_crop(5, 4, BLACK);
+        let mut segment = solid_crop(5, 4, BLACK);
+        draw_filled_disc(&mut dot, 0.5, 1.5, 1.5, WHITE);
+        draw_thick_segment(&mut segment, 0.5, 1.5, 0.5, 1.5, 1.5, WHITE);
+        assert_eq!(segment.rgba, dot.rgba);
+    }
+
+    #[test]
+    fn arrowhead_clips_to_crop_without_changing_edge_samples() {
+        let mut crop = solid_crop(3, 3, BLACK);
+        draw_filled_triangle(&mut crop, (-1., -1.), (4., -1.), (-1., 4.), WHITE);
+        assert_eq!(pixel(&crop, 0, 0), WHITE);
+        assert_eq!(pixel(&crop, 2, 0), [191, 191, 191, 255]);
+        assert_eq!(pixel(&crop, 1, 1), [191, 191, 191, 255]);
+        assert_eq!(pixel(&crop, 2, 1), BLACK);
+        let before = crop.rgba.clone();
+        draw_filled_triangle(&mut crop, (-1., 0.), (-5., 5.), (-5., -1.), WHITE);
+        assert_eq!(crop.rgba, before);
+    }
+
+    #[test]
+    fn highlighter_blends_each_segment_including_shared_endpoints() {
+        let mut crop = solid_crop(9, 5, [10, 40, 200, 255]);
+        let mut doc = AnnotationDoc::default();
+        doc.push(AnnotationOp::Freehand {
+            points: vec![ScreenPt { x: 101, y: 202 }, ScreenPt { x: 104, y: 202 }, ScreenPt { x: 107, y: 202 }],
+            color: [255, 200, 0, 255],
+            stroke_px: 3.0,
+            highlighter: true,
+        });
+        composite_annotations(&mut crop, &doc);
+        assert_eq!(pixel(&crop, 1, 2), [102, 100, 125, 255]);
+        assert_eq!(pixel(&crop, 4, 2), [160, 138, 78, 255]);
+        assert_eq!(pixel(&crop, 4, 4), [10, 40, 200, 255]);
+    }
+
     #[test]
     fn mosaic_averages_pixels_irreversibly() {
         let mut crop = solid_crop(16, 16, [0, 0, 0, 255]);
