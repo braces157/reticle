@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod annotate;
+mod icons;
 pub mod overlay_ui;
 pub mod raster;
 pub mod save;
+mod spotlight;
 pub mod state;
 pub mod toolbar;
 
