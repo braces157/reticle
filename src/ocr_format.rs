@@ -1,4 +1,5 @@
 use crate::ocr::{is_cjk_char, is_cjk_punct};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmartFormatKind {
@@ -29,155 +30,124 @@ pub struct SmartFormatResult {
     pub kind: SmartFormatKind,
 }
 
-/// Detects the structural kind of OCR text without modifying it (used for live editor coloring).
 pub fn detect_kind(raw: &str) -> SmartFormatKind {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return SmartFormatKind::Prose;
-    }
-    if try_format_json(trimmed).is_some() {
+    if parse_ocr_json(trimmed).is_some() {
         return SmartFormatKind::Json;
     }
-    let lines: Vec<&str> = trimmed.lines().collect();
-    if looks_like_code(&lines) {
-        return SmartFormatKind::Code;
-    }
-    if looks_like_list(&lines) {
-        return SmartFormatKind::List;
-    }
-    if looks_like_key_value_table(&lines) {
-        return SmartFormatKind::Table;
-    }
-    if has_significant_cjk(trimmed) {
+    classify_lines(trimmed, &trimmed.lines().collect::<Vec<_>>())
+}
+
+fn classify_lines(trimmed: &str, lines: &[&str]) -> SmartFormatKind {
+    if looks_like_code(lines) {
+        SmartFormatKind::Code
+    } else if looks_like_list(lines) {
+        SmartFormatKind::List
+    } else if looks_like_key_value_table(lines) {
+        SmartFormatKind::Table
+    } else if has_significant_cjk(trimmed) {
         SmartFormatKind::Cjk
     } else {
         SmartFormatKind::Prose
     }
 }
 
-/// Automatically detects whether OCR text is JSON, code, key-value pairs, a bullet/numbered list,
-/// CJK text, or prose, and applies tailored cleanup without destroying intentional structure.
-pub fn smart_format(raw: &str) -> SmartFormatResult {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return SmartFormatResult {
-            text: String::new(),
-            kind: SmartFormatKind::Prose,
-        };
+fn normalize_lines(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\r') {
+        return Cow::Borrowed(raw);
     }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            chars.next_if_eq(&'\n');
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
 
-    if let Some(pretty_json) = try_format_json(trimmed) {
+pub fn smart_format(raw: &str) -> SmartFormatResult {
+    let normalized = normalize_lines(raw);
+    let trimmed = normalized.trim();
+    if let Some(value) = parse_ocr_json(trimmed)
+        && let Ok(text) = serde_json::to_string_pretty(&value)
+    {
         return SmartFormatResult {
-            text: pretty_json,
+            text,
             kind: SmartFormatKind::Json,
         };
     }
 
-    let lines: Vec<&str> = trimmed.lines().collect();
-    if looks_like_code(&lines) {
-        return SmartFormatResult {
-            text: format_code(&lines),
-            kind: SmartFormatKind::Code,
-        };
-    }
-
-    if looks_like_list(&lines) {
-        return SmartFormatResult {
-            text: format_list(&lines),
-            kind: SmartFormatKind::List,
-        };
-    }
-
-    if looks_like_key_value_table(&lines) {
-        return SmartFormatResult {
-            text: format_key_value_table(&lines),
-            kind: SmartFormatKind::Table,
-        };
-    }
-
-    let is_cjk = has_significant_cjk(trimmed);
-    let formatted = format_prose(&lines);
-    SmartFormatResult {
-        text: formatted,
-        kind: if is_cjk {
-            SmartFormatKind::Cjk
-        } else {
-            SmartFormatKind::Prose
-        },
-    }
+    let lines: Vec<_> = trimmed.lines().collect();
+    let kind = classify_lines(trimmed, &lines);
+    let text = match kind {
+        SmartFormatKind::Code => format_code(&lines),
+        SmartFormatKind::List => format_list(&lines),
+        SmartFormatKind::Table => format_key_value_table(&lines),
+        SmartFormatKind::Prose | SmartFormatKind::Cjk => format_prose(&lines),
+        SmartFormatKind::Json => unreachable!(),
+    };
+    SmartFormatResult { text, kind }
 }
 
-fn try_format_json(trimmed: &str) -> Option<String> {
+fn normalize_quotes(text: &str) -> Cow<'_, str> {
+    if !text.contains(['“', '”', '‘', '’']) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|ch| match ch {
+                '“' | '”' => '"',
+                '‘' | '’' => '\'',
+                _ => ch,
+            })
+            .collect(),
+    )
+}
+
+fn parse_ocr_json(trimmed: &str) -> Option<serde_json::Value> {
     if !((trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']')))
     {
         return None;
     }
-    let cleaned = trimmed
-        .replace(['“', '”'], "\"")
-        .replace(['‘', '’'], "'");
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-        return serde_json::to_string_pretty(&val).ok();
-    }
-    let no_trailing = strip_trailing_json_commas(&cleaned);
-    let val = serde_json::from_str::<serde_json::Value>(&no_trailing).ok()?;
-    serde_json::to_string_pretty(&val).ok()
+    let cleaned = normalize_quotes(trimmed);
+    serde_json::from_str(&cleaned).ok().or_else(|| {
+        let repaired = strip_trailing_json_commas(&cleaned);
+        serde_json::from_str(&repaired).ok()
+    })
 }
 
 fn strip_trailing_json_commas(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut in_str = false;
     let mut escaped = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_str {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            i += 1;
+    for (i, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '"' {
+            in_str = !in_str;
+        } else if in_str && ch == '\\' {
+            escaped = true;
+        } else if !in_str && ch == ',' && input[i + 1..].trim_start().starts_with(['}', ']']) {
             continue;
-        }
-        if ch == '"' {
-            in_str = true;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if matches!(chars.get(j), Some('}' | ']')) {
-                i += 1;
-                continue;
-            }
         }
         out.push(ch);
-        i += 1;
     }
     out
 }
 
-/// Collapses all line breaks and extra whitespace into a single clean line (ideal for URLs,
-/// shell commands, or single-line search queries), while fixing CJK spacing and hyphen wraps.
 pub fn join_single_line(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::new();
+    let normalized = normalize_lines(raw);
+    let mut out = String::with_capacity(raw.len());
     for line in normalized.lines() {
-        let cleaned = clean_inline_spacing(line.trim());
-        if cleaned.is_empty() {
-            continue;
+        let line = line.trim();
+        if !line.is_empty() {
+            append_joined_line(&mut out, &clean_inline_spacing(line));
         }
-        append_joined_line(&mut out, &cleaned);
     }
     clean_punctuation_spacing(&out)
 }
@@ -196,62 +166,41 @@ fn has_significant_cjk(text: &str) -> bool {
     non_ws > 0 && (cjk * 4 >= non_ws)
 }
 
-/// Strips spurious spaces that `Windows.Media.Ocr` inserts between adjacent CJK characters
-/// and collapses runs of multiple ASCII spaces into a single space.
+fn cjk_neighbor(ch: char) -> bool {
+    is_cjk_char(ch) || is_cjk_punct(ch)
+}
+
 fn clean_inline_spacing(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == ' ' || ch == '\t' {
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                j += 1;
-            }
-            let prev = out.chars().last();
-            let next = chars.get(j).copied();
-            let drop_space = match (prev, next) {
-                (Some(p), Some(n))
-                    if (is_cjk_char(p) && is_cjk_char(n))
-                        || (is_cjk_char(p) && is_cjk_punct(n))
-                        || (is_cjk_punct(p) && is_cjk_char(n))
-                        || (is_cjk_punct(p) && is_cjk_punct(n)) =>
-                {
-                    true
-                }
-                (None, _) | (_, None) => true,
-                _ => false,
-            };
-            if !drop_space {
-                out.push(' ');
-            }
-            i = j;
-        } else {
-            out.push(ch);
-            i += 1;
+    let mut space = false;
+    for ch in line.chars() {
+        if matches!(ch, ' ' | '\t') {
+            space = true;
+            continue;
         }
+        if space
+            && let Some(prev) = out.chars().next_back()
+            && !(cjk_neighbor(prev) && cjk_neighbor(ch))
+        {
+            out.push(' ');
+        }
+        out.push(ch);
+        space = false;
     }
-
     out
 }
 
 fn clean_punctuation_spacing(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    for (idx, &ch) in chars.iter().enumerate() {
-        if ch == ' '
-            && let Some(&next) = chars.get(idx + 1)
-            && matches!(next, ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']')
-        {
-            // Keep space before `.` if it's a relative path/ellipsis like ` .env` or ` ...`
-            let is_dot_token = next == '.'
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if out.ends_with(' ') && matches!(ch, ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']') {
+            let dot_token = ch == '.'
                 && chars
-                    .get(idx + 2)
+                    .peek()
                     .is_some_and(|c| c.is_alphanumeric() || *c == '.');
-            if !is_dot_token {
-                continue;
+            if !dot_token {
+                out.pop();
             }
         }
         out.push(ch);
@@ -276,186 +225,126 @@ fn append_joined_line(dst: &mut String, next: &str) {
         return;
     }
 
-    let prev_last = dst.chars().last();
-    let next_first = next.chars().next();
-    let join_without_space = matches!(
-        (prev_last, next_first),
-        (Some(p), Some(n))
-            if (is_cjk_char(p) || is_cjk_punct(p)) && (is_cjk_char(n) || is_cjk_punct(n))
-    );
-
-    if !join_without_space {
+    if !(dst.chars().next_back().is_some_and(cjk_neighbor)
+        && next.chars().next().is_some_and(cjk_neighbor))
+    {
         dst.push(' ');
     }
     dst.push_str(next);
 }
 
 fn looks_like_code(lines: &[&str]) -> bool {
-    let non_empty: Vec<&str> = lines
+    let mut count = 0;
+    let mut signals = 0;
+    for line in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        count += 1;
+        if line.ends_with(['{', '}', ';']) {
+            signals += 1;
+        }
+        if ["=>", "::", "->", "==", "!=", "&&", "||"]
+            .iter()
+            .any(|op| line.contains(op))
+        {
+            signals += 1;
+        }
+        if [
+            "fn ", "pub ", "let ", "const ", "use ", "import ", "export ", "def ", "class ",
+            "return ", "if ", "for ", "while ", "match ", "//", "#[", "SELECT ", "cargo ", "npm ",
+            "git ",
+        ]
         .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return false;
-    }
-
-    let mut score = 0i32;
-    for line in &non_empty {
-        if line.ends_with('{') || line.ends_with('}') || line.ends_with(';') {
-            score += 2;
-        }
-        if line.contains("=>")
-            || line.contains("::")
-            || line.contains("->")
-            || line.contains("==")
-            || line.contains("!=")
-            || line.contains("&&")
-            || line.contains("||")
+        .any(|prefix| line.starts_with(prefix))
         {
-            score += 2;
-        }
-        if line.starts_with("fn ")
-            || line.starts_with("pub ")
-            || line.starts_with("let ")
-            || line.starts_with("const ")
-            || line.starts_with("use ")
-            || line.starts_with("import ")
-            || line.starts_with("export ")
-            || line.starts_with("def ")
-            || line.starts_with("class ")
-            || line.starts_with("return ")
-            || line.starts_with("if ")
-            || line.starts_with("for ")
-            || line.starts_with("while ")
-            || line.starts_with("match ")
-            || line.starts_with("//")
-            || line.starts_with("#[")
-            || line.starts_with("SELECT ")
-            || line.starts_with("cargo ")
-            || line.starts_with("npm ")
-            || line.starts_with("git ")
-        {
-            score += 2;
+            signals += 1;
         }
         if line.starts_with('"') && line.contains("\":") {
-            score += 2;
+            signals += 1;
+        }
+        if signals >= 2 {
+            return true;
         }
     }
-
-    score >= 3 || (non_empty.len() == 1 && score >= 2)
+    count == 1 && signals == 1
 }
 
 fn format_code(lines: &[&str]) -> String {
-    // Check if OCR flattened all leading indentation (every non-empty line starts at column 0)
-    // while containing brace blocks — if so, auto-reindent cleanly by brace depth.
-    let non_empty: Vec<&str> = lines
+    let has_original_indent = lines
         .iter()
-        .copied()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let has_original_indent = non_empty
-        .iter()
-        .any(|l| l.starts_with(' ') || l.starts_with('\t'));
-    let has_braces = non_empty.iter().any(|l| l.contains('{') && !l.contains('}'));
+        .any(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty());
+    let has_braces = lines.iter().any(|l| l.contains('{') && !l.contains('}'));
     let auto_indent_braces = !has_original_indent && has_braces;
-
-    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out = String::new();
     let mut prev_blank = false;
     let mut brace_depth: usize = 0;
 
-    for raw_line in lines {
-        let trimmed_end = raw_line.trim_end();
-        if trimmed_end.trim().is_empty() {
-            if !prev_blank && !out_lines.is_empty() {
-                out_lines.push(String::new());
-                prev_blank = true;
-            }
+    for raw in lines {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            prev_blank = true;
             continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if prev_blank { "\n\n" } else { "\n" });
         }
         prev_blank = false;
-
-        let indent_len = trimmed_end.len() - trimmed_end.trim_start().len();
-        let orig_indent = &trimmed_end[..indent_len];
-        let body = trimmed_end[indent_len..]
-            .replace(['“', '”'], "\"")
-            .replace(['‘', '’'], "'");
-        let cleaned_body = clean_code_line_spacing(&clean_inline_spacing(&body));
-
+        let body = line.trim_start();
+        let cleaned = clean_code_line_spacing(&clean_inline_spacing(&normalize_quotes(body)));
         if auto_indent_braces {
-            let leading_closes = cleaned_body
+            let leading_closes = cleaned
                 .chars()
-                .take_while(|&c| c == '}' || c == ')' || c == ']')
+                .take_while(|c| matches!(c, '}' | ')' | ']'))
                 .count();
             brace_depth = brace_depth.saturating_sub(leading_closes);
-            let indent = "    ".repeat(brace_depth);
-            out_lines.push(format!("{indent}{cleaned_body}"));
-            let opens = count_unquoted_char(&cleaned_body, '{');
-            let closes = count_unquoted_char(&cleaned_body, '}').saturating_sub(leading_closes);
-            brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+            out.extend(std::iter::repeat_n(' ', 4 * brace_depth));
+            let (opens, closes) = count_braces(&cleaned);
+            brace_depth = brace_depth
+                .saturating_add(opens)
+                .saturating_sub(closes.saturating_sub(leading_closes));
         } else {
-            out_lines.push(format!("{orig_indent}{cleaned_body}"));
+            out.push_str(&line[..line.len() - body.len()]);
         }
-    }
-
-    out_lines.join("\n")
-}
-
-fn clean_code_line_spacing(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = in_quote {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' || ch == '\'' || ch == '`' {
-            in_quote = Some(ch);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ' '
-            && chars.get(i + 1) == Some(&':')
-            && chars.get(i + 2) == Some(&':')
-        {
-            out.push_str("::");
-            i += 3;
-            if chars.get(i) == Some(&' ') {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == ' ' && matches!(chars.get(i + 1), Some(';' | ',' | ')' | ']')) {
-            i += 1;
-            continue;
-        }
-        if matches!(ch, '(' | '[') && chars.get(i + 1) == Some(&' ') {
-            out.push(ch);
-            i += 2;
-            continue;
-        }
-        out.push(ch);
-        i += 1;
+        out.push_str(&cleaned);
     }
     out
 }
 
-fn count_unquoted_char(line: &str, needle: char) -> usize {
-    let mut count = 0;
+fn clean_code_line_spacing(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '"' | '\'' | '`') {
+            out.push(ch);
+            let mut escaped = false;
+            for quoted in chars.by_ref() {
+                out.push(quoted);
+                if !escaped && quoted == ch {
+                    break;
+                }
+                escaped = !escaped && quoted == '\\';
+            }
+            continue;
+        }
+        let rest = chars.as_str();
+        if ch == ' '
+            && let Some(tail) = rest.strip_prefix("::")
+        {
+            out.push_str("::");
+            chars = tail.strip_prefix(' ').unwrap_or(tail).chars();
+            continue;
+        }
+        if ch == ' ' && rest.starts_with([';', ',', ')', ']']) {
+            continue;
+        }
+        if matches!(ch, '(' | '[') && rest.starts_with(' ') {
+            chars.next();
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn count_braces(line: &str) -> (usize, usize) {
+    let (mut opens, mut closes) = (0, 0);
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     for ch in line.chars() {
@@ -473,11 +362,13 @@ fn count_unquoted_char(line: &str, needle: char) -> usize {
             in_quote = Some(ch);
             continue;
         }
-        if ch == needle {
-            count += 1;
+        match ch {
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => (),
         }
     }
-    count
+    (opens, closes)
 }
 
 fn split_key_value(line: &str) -> Option<(&str, &str)> {
@@ -504,45 +395,62 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 }
 
 fn looks_like_key_value_table(lines: &[&str]) -> bool {
-    let non_empty: Vec<&str> = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.len() < 2 {
-        return false;
+    let mut count = 0usize;
+    let mut pairs = 0;
+    for line in lines.iter().filter(|line| !line.trim().is_empty()) {
+        count += 1;
+        pairs += usize::from(split_key_value(line).is_some());
     }
-    let kv_count = non_empty
-        .iter()
-        .filter(|l| split_key_value(l).is_some())
-        .count();
-    kv_count >= 2 && kv_count * 2 >= non_empty.len()
+    pairs >= 2 && pairs * 2 >= count
 }
 
 fn format_key_value_table(lines: &[&str]) -> String {
-    let mut out = Vec::new();
-    for raw in lines {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut out = String::new();
+    for line in lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+    {
+        if !out.is_empty() {
+            out.push('\n');
         }
-        if let Some((k, v)) = split_key_value(trimmed) {
-            let ck = clean_inline_spacing(k);
-            let cv = clean_punctuation_spacing(&clean_inline_spacing(v));
-            out.push(format!("{ck}: {cv}"));
+        let value = if let Some((key, value)) = split_key_value(line) {
+            out.push_str(&clean_inline_spacing(key));
+            out.push_str(": ");
+            value
         } else {
-            out.push(clean_punctuation_spacing(&clean_inline_spacing(trimmed)));
-        }
+            line
+        };
+        out.push_str(&clean_punctuation_spacing(&clean_inline_spacing(value)));
     }
-    out.join("\n")
+    out
 }
 
-fn parse_list_prefix(trimmed: &str) -> Option<(String, &str)> {
-    for bullet in ["• ", "· ", "◦ ", "▪ ", "▸ ", "- ", "* ", "•", "▪", "◦"] {
+struct ListItem<'a> {
+    number: Option<&'a str>,
+    body: &'a str,
+}
+
+impl ListItem<'_> {
+    fn append_marker(&self, out: &mut String) {
+        if let Some(number) = self.number {
+            out.push_str(number);
+            out.push_str(". ");
+        } else {
+            out.push_str("- ");
+        }
+    }
+}
+
+fn parse_list_prefix(trimmed: &str) -> Option<ListItem<'_>> {
+    for bullet in ["· ", "▸ ", "- ", "* ", "•", "▪", "◦"] {
         if let Some(rest) = trimmed.strip_prefix(bullet) {
             let rest = rest.trim_start();
             if !rest.is_empty() {
-                return Some(("- ".to_string(), rest));
+                return Some(ListItem {
+                    number: None,
+                    body: rest,
+                });
             }
         }
     }
@@ -556,114 +464,120 @@ fn parse_list_prefix(trimmed: &str) -> Option<(String, &str)> {
         && (bytes[digits] == b'.' || bytes[digits] == b')')
         && bytes[digits + 1] == b' '
     {
-        let marker = format!("{}. ", &trimmed[..digits]);
         let rest = trimmed[digits + 2..].trim_start();
         if !rest.is_empty() {
-            return Some((marker, rest));
+            return Some(ListItem {
+                number: Some(&trimmed[..digits]),
+                body: rest,
+            });
         }
     }
     None
 }
 
 fn looks_like_list(lines: &[&str]) -> bool {
-    let bullet_count = lines
+    lines
         .iter()
         .filter(|l| parse_list_prefix(l.trim()).is_some())
-        .count();
-    bullet_count >= 2
+        .nth(1)
+        .is_some()
 }
 
 fn format_list(lines: &[&str]) -> String {
-    let mut items: Vec<String> = Vec::new();
-
-    for raw in lines {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((prefix, rest)) = parse_list_prefix(trimmed) {
-            let cleaned = clean_punctuation_spacing(&clean_inline_spacing(rest));
-            items.push(format!("{prefix}{cleaned}"));
-        } else {
-            let cleaned = clean_punctuation_spacing(&clean_inline_spacing(trimmed));
-            if let Some(last) = items.last_mut() {
-                append_joined_line(last, &cleaned);
-            } else {
-                items.push(cleaned);
+    let mut out = String::new();
+    for line in lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+    {
+        if let Some(item) = parse_list_prefix(line) {
+            if !out.is_empty() {
+                out.push('\n');
             }
+            item.append_marker(&mut out);
+            out.push_str(&clean_punctuation_spacing(&clean_inline_spacing(item.body)));
+        } else {
+            append_joined_line(
+                &mut out,
+                &clean_punctuation_spacing(&clean_inline_spacing(line)),
+            );
         }
     }
-
-    items.join("\n")
+    out
 }
 
-fn ends_hard_sentence(line: &str) -> bool {
-    line.ends_with('.')
-        || line.ends_with('!')
-        || line.ends_with('?')
-        || line.ends_with(':')
-        || line.ends_with('。')
-        || line.ends_with('！')
-        || line.ends_with('？')
-        || line.ends_with('：')
+fn flush_paragraph(out: &mut String, current: &mut String) {
+    if current.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&clean_punctuation_spacing(current));
+    current.clear();
 }
 
 fn format_prose(lines: &[&str]) -> String {
-    let mut paragraphs: Vec<String> = Vec::new();
+    let mut out = String::new();
     let mut current = String::new();
-
     for raw in lines {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(clean_punctuation_spacing(&current));
-                current.clear();
-            }
+            flush_paragraph(&mut out, &mut current);
             continue;
         }
-
         let cleaned = clean_inline_spacing(trimmed);
-        if cleaned.is_empty() {
+        if let Some(item) = parse_list_prefix(&cleaned) {
+            flush_paragraph(&mut out, &mut current);
+            item.append_marker(&mut current);
+            current.push_str(item.body);
             continue;
         }
-
-        if let Some((prefix, rest)) = parse_list_prefix(&cleaned) {
-            if !current.is_empty() {
-                paragraphs.push(clean_punctuation_spacing(&current));
-                current.clear();
-            }
-            current.push_str(&prefix);
-            current.push_str(rest);
-            continue;
+        if !current.is_empty()
+            && current.chars().nth(42).is_none()
+            && !current.ends_with(['.', '!', '?', ':', '。', '！', '？', '：'])
+            && !current.contains([',', '，'])
+            && cleaned.chars().nth(45).is_some()
+        {
+            flush_paragraph(&mut out, &mut current);
         }
-
-        let prev_looks_like_heading = !current.is_empty()
-            && current.chars().count() <= 42
-            && !ends_hard_sentence(&current)
-            && !current.contains(',')
-            && !current.contains('，')
-            && cleaned.chars().count() > 45;
-
-        if prev_looks_like_heading {
-            paragraphs.push(clean_punctuation_spacing(&current));
-            current.clear();
-            current.push_str(&cleaned);
-            continue;
-        }
-
         append_joined_line(&mut current, &cleaned);
     }
-
-    if !current.is_empty() {
-        paragraphs.push(clean_punctuation_spacing(&current));
-    }
-
-    paragraphs.join("\n\n")
+    flush_paragraph(&mut out, &mut current);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_borrows_lf_and_preserves_mixed_breaks() {
+        assert!(matches!(normalize_lines("a\nb"), Cow::Borrowed(_)));
+        assert_eq!(normalize_lines("a\r\nb\rc\r\r\n"), "a\nb\nc\n\n");
+        assert_eq!(join_single_line("a\rb\r\nc"), "a b c");
+        assert_eq!(smart_format("1) one\r2. two").text, "1. one\n2. two");
+    }
+
+    #[test]
+    fn json_repair_respects_escaped_quotes_and_commas_in_strings() {
+        let raw = r#"{"text":"say \",}", "list":[1, 2, ],}"#;
+        assert_eq!(detect_kind(raw), SmartFormatKind::Json);
+        let result = smart_format(raw);
+        assert_eq!(result.kind, SmartFormatKind::Json);
+        assert_eq!(parse_ocr_json(&result.text).unwrap()["text"], "say \",}");
+        assert_ne!(detect_kind("[x,]"), SmartFormatKind::Json);
+    }
+
+    #[test]
+    fn spacing_preserves_dot_tokens_and_quoted_operators() {
+        assert_eq!(join_single_line("see .env ... !"), "see .env ...!");
+        assert_eq!(join_single_line("你 《 书 》 好 — 你"), "你《书》好 — 你");
+        assert_eq!(
+            clean_code_line_spacing(r#"a :: b( "x :: y" ) ;"#),
+            r#"a::b("x :: y");"#
+        );
+    }
 
     #[test]
     fn smart_format_unwraps_prose_and_dehyphenates() {
