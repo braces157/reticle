@@ -289,10 +289,10 @@ impl AppConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        self.save_to_unlocked(path)
+        self.save_to_unlocked(path).map(|_| ())
     }
 
-    fn save_to_unlocked(&self, path: &Path) -> Result<(), ConfigError> {
+    fn save_to_unlocked(&self, path: &Path) -> Result<Option<std::time::SystemTime>, ConfigError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
                 path: parent.to_path_buf(),
@@ -323,6 +323,17 @@ pub fn update_config_file(
     fallback: &AppConfig,
     mutate: impl FnOnce(&mut AppConfig),
 ) -> Result<AppConfig, ConfigError> {
+    update_config_file_with_mtime(path, fallback, mutate).map(|(cfg, _)| cfg)
+}
+
+/// Like [`update_config_file`], also returning the modification time of the written temp file
+/// captured before `MoveFileExW` so a concurrent external edit immediately after replace cannot
+/// be masked by a post-replace metadata stat.
+pub fn update_config_file_with_mtime(
+    path: &Path,
+    fallback: &AppConfig,
+    mutate: impl FnOnce(&mut AppConfig),
+) -> Result<(AppConfig, Option<std::time::SystemTime>), ConfigError> {
     let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = match fs::read_to_string(path) {
         Ok(raw) => AppConfig::from_json_str(&raw).map_err(|source| ConfigError::ParseFailed {
@@ -339,11 +350,14 @@ pub fn update_config_file(
     };
     mutate(&mut cfg);
     cfg.record.normalize();
-    cfg.save_to_unlocked(path)?;
-    Ok(cfg)
+    let mtime = cfg.save_to_unlocked(path)?;
+    Ok((cfg, mtime))
 }
 
-fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
+fn atomic_write_string(
+    path: &Path,
+    contents: &str,
+) -> std::io::Result<Option<std::time::SystemTime>> {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::Win32::Storage::FileSystem::{
@@ -361,6 +375,7 @@ fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    let mtime = fs::metadata(&tmp_path).ok().and_then(|m| m.modified().ok());
 
     let src_w: Vec<u16> = tmp_path
         .as_os_str()
@@ -385,7 +400,7 @@ fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(std::io::Error::other(format!("MoveFileExW failed: {err}")));
     }
-    Ok(())
+    Ok(mtime)
 }
 
 pub fn config_dir() -> Result<PathBuf, ConfigError> {

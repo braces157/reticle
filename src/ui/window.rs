@@ -6,7 +6,7 @@ use crate::ui::popup::POPUP_WIDTH;
 use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, QUICK_ASK_POPUP_WIDTH};
 use egui::Pos2;
 use std::path::Path;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -17,14 +17,14 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{HSTRING, w};
+use windows::core::BOOL;
 
 const POPUP_HEIGHT_MIN_RESULT: f32 = 136.0;
 
@@ -52,9 +52,7 @@ pub fn capture_foreground_window() -> Option<isize> {
         if hwnd.is_invalid() {
             return None;
         }
-        if let Ok(own) = FindWindowW(None, w!("Reticle"))
-            && own == hwnd
-        {
+        if find_own_window_by_title("Reticle") == Some(hwnd) {
             return None;
         }
         Some(hwnd.0 as isize)
@@ -62,15 +60,12 @@ pub fn capture_foreground_window() -> Option<isize> {
 }
 
 pub fn focus_popup_window() -> bool {
-    // SAFETY: Acquires foreground focus for our own uniquely titled root viewport HWND via
+    let Some(hwnd) = find_own_window_by_title("Reticle") else {
+        return false;
+    };
+    // SAFETY: Acquires foreground focus for our own verified root viewport HWND via
     // temporary AttachThreadInput + BringWindowToTop + SetForegroundWindow + SetFocus.
     unsafe {
-        let Ok(hwnd) = FindWindowW(None, w!("Reticle")) else {
-            return false;
-        };
-        if hwnd.is_invalid() {
-            return false;
-        }
         let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
         let fg_tid = if !fg.is_invalid() {
@@ -357,21 +352,47 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
+/// Enumerates top-level windows owned by the current process and returns the first whose title
+/// matches `title` exactly, so unrelated processes with the same window title never shadow ours.
 pub(crate) fn find_own_window_by_title(title: &str) -> Option<HWND> {
-    let title_w = HSTRING::from(title);
-    // SAFETY: Read-only Win32 window lookup + process ownership check so we only ever modify our own HWND.
-    unsafe {
-        let hwnd = FindWindowW(None, &title_w).ok()?;
-        if hwnd.is_invalid() {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != GetCurrentProcessId() {
-            return None;
-        }
-        Some(hwnd)
+    struct SearchState {
+        self_pid: u32,
+        target: Vec<u16>,
+        found: Option<HWND>,
     }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-owned `SearchState` alive for `EnumWindows`.
+        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+        let mut pid: u32 = 0;
+        // SAFETY: Read-only Win32 queries on an enumerated top-level HWND.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != state.self_pid {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 128];
+        // SAFETY: `buf` is valid writable UTF-16 storage for `GetWindowTextW`.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        if buf[..len] == state.target[..] {
+            state.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut state = SearchState {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        self_pid: unsafe { GetCurrentProcessId() },
+        target: title.encode_utf16().collect(),
+        found: None,
+    };
+    // SAFETY: Standard read-only Win32 enumeration with a stack-owned `SearchState` pointer.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize));
+    }
+    state.found
 }
 
 /// Cloaks or uncloaks any uniquely titled top-level viewport HWND owned by this process.

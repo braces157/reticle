@@ -191,6 +191,11 @@ impl HttpClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_http_proxy(&self, expected_host_port: &str) -> bool {
+        matches!(&self.inner.proxy, ProxyConfig::Http(hp) if hp == expected_host_port)
+    }
+
     fn session(&self) -> Result<Arc<WinHttpSession>, String> {
         let mut guard = self
             .inner

@@ -129,22 +129,42 @@ pub fn finalize_partial_file(partial_path: &Path, final_path: &Path) -> Result<u
 
 /// Deletes a partial recording file, treating `NotFound` as success.
 ///
-/// If deletion fails (e.g. sharing violation or permissions), attempts to rename the file
-/// outside Reticle's `.mp4.part` recovery pattern so startup orphan recovery will not resurrect
-/// a discarded recording, and returns an error naming the retained path.
+/// If deletion fails (e.g. sharing violation or permissions), first attempts to rename the file
+/// outside Reticle's `.mp4.part` recovery pattern; if rename also fails (for example while
+/// locked by Explorer or antivirus), writes a sibling `.discarded` tombstone marker so startup
+/// orphan recovery will clean it up once unlocked instead of resurrecting a discarded recording.
 pub fn discard_partial_file(partial_path: &Path) -> Result<(), String> {
+    let marker = discard_marker_path(partial_path);
     match fs::remove_file(partial_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => {
+            let _ = fs::remove_file(&marker);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(&marker);
+            Ok(())
+        }
         Err(err) => {
             let quarantined = quarantine_partial_file(partial_path);
-            let kept = quarantined.as_deref().unwrap_or(partial_path);
+            let kept = if let Some(ref dst) = quarantined {
+                let _ = fs::remove_file(&marker);
+                dst.as_path()
+            } else {
+                let _ = fs::write(&marker, b"");
+                partial_path
+            };
             Err(format!(
                 "Recording discarded, but temporary file could not be deleted ({err}). File remains at {}",
                 kept.display()
             ))
         }
     }
+}
+
+fn discard_marker_path(partial_path: &Path) -> PathBuf {
+    let mut os = partial_path.as_os_str().to_os_string();
+    os.push(".discarded");
+    PathBuf::from(os)
 }
 
 fn quarantine_partial_file(partial_path: &Path) -> Option<PathBuf> {
@@ -171,42 +191,76 @@ fn unique_discarded_path(partial_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Scans the recordings directory for orphaned Reticle `.mp4.part` files left by a crash.
-///
-/// Only touches files matching Reticle's `Reticle_YYYYMMDD_HHMMSS[_N].mp4.part` naming pattern:
-/// - Deletes 0-byte empty partials.
-/// - Validates ISO BMFF box structure (`ftyp` + `moov` + at least one complete `moof`/`mdat`
-///   fragment pair) before recovering to a unique `Recovered_<stem>.mp4`.
-/// - Leaves unrelated files and unrecoverable/non-fragmented `.part` files untouched.
-pub fn recover_orphaned_recordings(configured_dir: Option<&str>) -> Vec<PathBuf> {
+/// Lists existing orphaned Reticle `.mp4.part` candidates in the recordings directory without
+/// inspecting file contents. Call this synchronously before any recording can start in the
+/// current process, then pass the snapshot to [`recover_orphaned_candidates`] off-thread.
+pub fn collect_orphaned_partial_candidates(configured_dir: Option<&str>) -> Vec<PathBuf> {
     let Ok(dir) = resolve_recordings_dir(configured_dir) else {
         return Vec::new();
     };
-    recover_orphaned_in_dir(&dir)
+    collect_orphaned_partial_candidates_in_dir(&dir)
 }
 
-fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
+fn collect_orphaned_partial_candidates_in_dir(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
 
-    let mut recovered = Vec::new();
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if !meta.is_file() {
+        if !file_type.is_file() {
             continue;
         }
-
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if parse_reticle_partial_stem(name_str).is_some() {
+            candidates.push(entry.path());
+        }
+    }
+    candidates
+}
+
+/// Recovers or cleans up a pre-collected snapshot of orphaned `.mp4.part` files.
+///
+/// Never re-scans the recordings directory, so newly started live recordings cannot be touched.
+pub fn recover_orphaned_candidates(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut recovered = Vec::new();
+    for path in candidates {
+        let Some(dir) = path.parent() else {
+            continue;
+        };
+        let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let Some(base_stem) = parse_reticle_partial_stem(name_str) else {
             continue;
         };
+
+        // Never resurrect a recording the user explicitly discarded while the file was locked.
+        let marker = discard_marker_path(&path);
+        if marker.exists() {
+            let cleaned = match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => quarantine_partial_file(&path).is_some(),
+            };
+            if cleaned {
+                let _ = fs::remove_file(&marker);
+            }
+            continue;
+        }
+
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
 
         if meta.len() == 0 {
             let _ = fs::remove_file(&path);
@@ -241,6 +295,24 @@ fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
     }
 
     recovered
+}
+
+/// Scans the recordings directory for orphaned Reticle `.mp4.part` files left by a crash.
+///
+/// Only touches files matching Reticle's `Reticle_YYYYMMDD_HHMMSS[_N].mp4.part` naming pattern:
+/// - Deletes 0-byte empty partials.
+/// - Cleans up explicitly discarded partials marked with `.discarded` instead of recovering them.
+/// - Validates ISO BMFF box structure (`ftyp` + `moov` + at least one complete `moof`/`mdat`
+///   fragment pair) before recovering to a unique `Recovered_<stem>.mp4`.
+/// - Leaves unrelated files and unrecoverable/non-fragmented `.part` files untouched.
+#[allow(dead_code)]
+pub fn recover_orphaned_recordings(configured_dir: Option<&str>) -> Vec<PathBuf> {
+    recover_orphaned_candidates(collect_orphaned_partial_candidates(configured_dir))
+}
+
+#[cfg(test)]
+fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
+    recover_orphaned_candidates(collect_orphaned_partial_candidates_in_dir(dir))
 }
 
 /// Parses strictly Reticle-owned partial names: `Reticle_YYYYMMDD_HHMMSS[_1..999].mp4.part`.
@@ -437,14 +509,20 @@ fn salvage_file_prefix(src: &Path, dst: &Path, len: u64) -> Result<(), String> {
 fn unique_output_paths_in_dir(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf), String> {
     let first_final = dir.join(format!("{stem}.mp4"));
     let first_partial = partial_path_for(&first_final);
-    if !first_final.exists() && !first_partial.exists() {
+    if !first_final.exists()
+        && !first_partial.exists()
+        && !discard_marker_path(&first_partial).exists()
+    {
         return Ok((first_partial, first_final));
     }
 
     for idx in 1..=MAX_COLLISION_SUFFIX {
         let final_path = dir.join(format!("{stem}_{idx}.mp4"));
         let partial_path = partial_path_for(&final_path);
-        if !final_path.exists() && !partial_path.exists() {
+        if !final_path.exists()
+            && !partial_path.exists()
+            && !discard_marker_path(&partial_path).exists()
+        {
             return Ok((partial_path, final_path));
         }
     }
@@ -576,13 +654,14 @@ mod tests {
     }
 
     #[test]
-    fn discard_partial_file_reports_locked_file_and_quarantine_blocks_recovery() {
+    fn discard_partial_file_reports_locked_file_and_marker_blocks_startup_recovery() {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x1;
         const FILE_SHARE_WRITE: u32 = 0x2;
 
         let dir = make_temp_dir("discard-quarantine");
         let locked_path = dir.join("Reticle_20260412_120000.mp4.part");
+        let marker_path = discard_marker_path(&locked_path);
         fs::write(&locked_path, make_valid_fmp4_bytes()).unwrap();
 
         // Hold an open handle without FILE_SHARE_DELETE to simulate Explorer/AV locking the file.
@@ -598,18 +677,47 @@ mod tests {
             "error should report retained file path; got: {err}"
         );
         assert!(locked_path.exists());
+        assert!(
+            marker_path.exists(),
+            "failed discard must write tombstone marker so restart cannot recover the file"
+        );
         drop(lock_handle);
 
-        // Quarantining moves the file outside `.mp4.part` so startup recovery never resurrects it.
-        let quarantined = quarantine_partial_file(&locked_path)
-            .expect("quarantine should rename unlocked partial outside .mp4.part");
-        assert!(quarantined.to_string_lossy().ends_with(".mp4.discarded"));
-        assert!(!locked_path.exists());
-        assert!(quarantined.exists());
+        // Next startup recovery sees the tombstone marker, refuses to resurrect the discarded
+        // recording, and removes both the unlocked partial and its tombstone marker.
         assert!(
             recover_orphaned_in_dir(&dir).is_empty(),
-            "startup orphan recovery must never resurrect a quarantined discarded recording"
+            "startup orphan recovery must never resurrect a locked discarded recording"
         );
+        assert!(!locked_path.exists());
+        assert!(!marker_path.exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_120000.mp4").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prestartup_candidate_snapshot_ignores_newer_live_partials() {
+        let dir = make_temp_dir("prestartup-snapshot");
+        let old_orphan = dir.join("Reticle_20260412_110000.mp4.part");
+        fs::write(&old_orphan, make_valid_fmp4_bytes()).unwrap();
+
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+
+        // Simulate a new live recording created AFTER startup snapshot, before background recovery runs.
+        let live_partial = dir.join("Reticle_20260412_120000.mp4.part");
+        fs::write(&live_partial, make_valid_fmp4_bytes()).unwrap();
+
+        let recovered = recover_orphaned_candidates(candidates);
+        assert_eq!(
+            recovered,
+            vec![dir.join("Recovered_Reticle_20260412_110000.mp4")]
+        );
+        assert!(
+            live_partial.exists(),
+            "background recovery must never touch a live recording created after startup"
+        );
+        assert!(!dir.join("Recovered_Reticle_20260412_120000.mp4").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

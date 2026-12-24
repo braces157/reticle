@@ -13,7 +13,8 @@ use crate::providers::{
     SnipAction, SnipError, SnipOutput, build_http_client, try_build_http_client,
 };
 use crate::record::{
-    RecordArtifact, RecordController, RecordHudViewport, recover_orphaned_recordings,
+    RecordArtifact, RecordController, RecordHudViewport, collect_orphaned_partial_candidates,
+    recover_orphaned_candidates,
 };
 use crate::snip::save;
 use crate::snip::{
@@ -212,32 +213,36 @@ impl SnipPopupApp {
         egui_slot: EguiContextSlot,
         tray_controller: TrayController,
     ) -> Self {
-        // Run orphaned recording recovery off the UI thread ONLY in production startup (never in unit tests).
-        let rec_save_dir = config.record.save_dir.clone();
-        let rec_ui_tx = ui_tx.clone();
-        let rec_slot = Arc::clone(&egui_slot);
-        if let Err(err) = std::thread::Builder::new()
-            .name("record-orphan-recovery".to_string())
-            .spawn(move || {
-                let recovered = recover_orphaned_recordings(rec_save_dir.as_deref());
-                if !recovered.is_empty() {
-                    log::info!(
-                        "Recovered {} orphaned recording(s) at startup",
-                        recovered.len()
-                    );
-                    let _ = rec_ui_tx.send(UiEvent::ShowToast {
-                        title: "Recovered Recording".to_string(),
-                        message: format!(
-                            "Recovered {} interrupted recording(s) in your Recordings folder.",
+        // Snapshot pre-existing orphan `.mp4.part` candidates synchronously BEFORE the UI loop
+        // starts so background recovery can never race a newly started recording in this session.
+        let orphan_candidates =
+            collect_orphaned_partial_candidates(config.record.save_dir.as_deref());
+        if !orphan_candidates.is_empty() {
+            let rec_ui_tx = ui_tx.clone();
+            let rec_slot = Arc::clone(&egui_slot);
+            if let Err(err) = std::thread::Builder::new()
+                .name("record-orphan-recovery".to_string())
+                .spawn(move || {
+                    let recovered = recover_orphaned_candidates(orphan_candidates);
+                    if !recovered.is_empty() {
+                        log::info!(
+                            "Recovered {} orphaned recording(s) at startup",
                             recovered.len()
-                        ),
-                        is_warning: false,
-                    });
-                    crate::ui::wake_ui(&rec_slot);
-                }
-            })
-        {
-            log::warn!("Failed to spawn orphan recording recovery thread: {err}");
+                        );
+                        let _ = rec_ui_tx.send(UiEvent::ShowToast {
+                            title: "Recovered Recording".to_string(),
+                            message: format!(
+                                "Recovered {} interrupted recording(s) in your Recordings folder.",
+                                recovered.len()
+                            ),
+                            is_warning: false,
+                        });
+                        crate::ui::wake_ui(&rec_slot);
+                    }
+                })
+            {
+                log::warn!("Failed to spawn orphan recording recovery thread: {err}");
+            }
         }
         Self::with_context(
             &cc.egui_ctx,
@@ -458,11 +463,10 @@ impl SnipPopupApp {
         self.start_snip_overlay_now(ctx, mode);
     }
 
-    pub(super) fn apply_merged_config(&mut self, latest: AppConfig) {
+    pub(super) fn apply_merged_config(&mut self, latest: AppConfig, mtime: Option<SystemTime>) {
         let proxy_changed = latest.effective_proxy() != self.config.effective_proxy();
-        let ai_changed = latest.mode != self.config.mode
-            || latest.ai_provider != self.config.ai_provider
-            || latest.target_language != self.config.target_language;
+        let ai_changed =
+            latest.mode != self.config.mode || latest.ai_provider != self.config.ai_provider;
         if latest.ssh_tunnel != self.config.ssh_tunnel
             && let Err(err) = self.ssh_tunnel.sync(latest.ssh_tunnel.as_ref())
         {
@@ -478,24 +482,21 @@ impl SnipPopupApp {
             };
         }
         self.config = latest;
-        self.config_mtime = std::fs::metadata(&self.config_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        self.config_mtime = mtime;
         if proxy_changed || ai_changed {
             self.prefetch.cancel_all();
         }
     }
 
     fn reload_config_if_modified(&mut self) {
-        let mtime = std::fs::metadata(&self.config_path)
+        let pre_mtime = std::fs::metadata(&self.config_path)
             .ok()
             .and_then(|m| m.modified().ok());
-        if mtime != self.config_mtime {
-            self.config_mtime = mtime;
-            if let Ok(latest) = config::load_or_create_at(&self.config_path) {
-                self.apply_merged_config(latest);
-                self.prefetch.cancel_all();
-            }
+        if pre_mtime != self.config_mtime
+            && let Ok(latest) = config::load_or_create_at(&self.config_path)
+        {
+            self.apply_merged_config(latest, pre_mtime);
+            self.prefetch.cancel_all();
         }
     }
 
@@ -753,12 +754,17 @@ impl SnipPopupApp {
             return;
         }
         let next_lang = new_lang.to_string();
-        self.config.target_language = next_lang.clone();
-        match config::update_config_file(&self.config_path, &self.config, |cfg| {
-            cfg.target_language = next_lang;
+        let fallback = {
+            let mut cfg = self.config.clone();
+            cfg.target_language = next_lang.clone();
+            cfg
+        };
+        match config::update_config_file_with_mtime(&self.config_path, &fallback, |cfg| {
+            cfg.target_language = next_lang.clone();
         }) {
-            Ok(merged) => self.apply_merged_config(merged),
+            Ok((merged, mtime)) => self.apply_merged_config(merged, mtime),
             Err(err) => {
+                self.config.target_language = next_lang;
                 log::warn!("Failed to persist updated target_language: {err}");
             }
         }
@@ -849,89 +855,109 @@ impl SnipPopupApp {
     fn process_events(&mut self, ctx: &egui::Context) {
         use UiEvent::*;
         let mut saw_recording_error = false;
-        while let Ok(event) = self.ui_rx.try_recv() {
-            match event {
-                AskDelta { request_id, .. }
-                | AskFinished { request_id, .. }
-                | ProcessingDelta { request_id, .. }
-                | ProcessingFinished { request_id, .. }
-                    if request_id != self.request_id =>
-                {
-                    continue;
-                }
-                TriggerSnip(mode) => self.request_snip(ctx, mode),
-                ToggleRecord => self.handle_toggle_record(ctx),
-                TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
-                RecordingFinished(result) => match self.handle_recording_finished(ctx, result) {
-                    record::RecordingTerminalAction::Shutdown => return,
-                    record::RecordingTerminalAction::ErrorShown => saw_recording_error = true,
-                    record::RecordingTerminalAction::Continue => {}
-                },
-                RecordingDiscarded => {
-                    if self.handle_recording_discarded(ctx) {
-                        return;
+        loop {
+            // Snapshot recorder liveness BEFORE draining: the worker always enqueues its
+            // terminal UiEvent before resetting `snapshot` / exiting, so observing
+            // `!active_before_drain` guarantees every terminal event was already queued before
+            // the loop began.
+            let active_before_drain = self.recorder.is_active();
+            while let Ok(event) = self.ui_rx.try_recv() {
+                match event {
+                    AskDelta { request_id, .. }
+                    | AskFinished { request_id, .. }
+                    | ProcessingDelta { request_id, .. }
+                    | ProcessingFinished { request_id, .. }
+                        if request_id != self.request_id =>
+                    {
+                        continue;
                     }
-                }
-                AskDelta {
-                    provider_label,
-                    text,
-                    ..
-                } => self.ask_delta(ctx, provider_label, text),
-                AskFinished {
-                    provider_label,
-                    result,
-                    ..
-                } => self.ask_finished(ctx, provider_label, result),
-                OcrCopyFinished {
-                    request_id,
-                    screen_rect,
-                    result,
-                } => {
-                    if request_id == self.ocr_copy_request_id {
-                        self.present_ocr_result(ctx, screen_rect, request_id, result);
+                    TriggerSnip(mode) => self.request_snip(ctx, mode),
+                    ToggleRecord => self.handle_toggle_record(ctx),
+                    TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
+                    RecordingFinished(result) => {
+                        match self.handle_recording_finished(ctx, result) {
+                            record::RecordingTerminalAction::Shutdown => return,
+                            record::RecordingTerminalAction::ErrorShown => {
+                                saw_recording_error = true
+                            }
+                            record::RecordingTerminalAction::Continue => {}
+                        }
                     }
-                }
-                ProcessingDelta {
-                    action,
-                    provider_label,
-                    text,
-                    ..
-                } => self.processing_delta(ctx, action, provider_label, text),
-                ProcessingFinished { action, result, .. } => {
-                    self.processing_finished(ctx, action, result)
-                }
-                ConfigUpdated { config, toast } => self.update_config(ctx, *config, toast),
-                ShowReadyToast {
-                    hotkey,
-                    override_print_screen,
-                } => self.present_toast(
-                    ctx,
-                    ToastKind::Ready {
+                    RecordingDiscarded => {
+                        if self.handle_recording_discarded(ctx) {
+                            return;
+                        }
+                    }
+                    AskDelta {
+                        provider_label,
+                        text,
+                        ..
+                    } => self.ask_delta(ctx, provider_label, text),
+                    AskFinished {
+                        provider_label,
+                        result,
+                        ..
+                    } => self.ask_finished(ctx, provider_label, result),
+                    OcrCopyFinished {
+                        request_id,
+                        screen_rect,
+                        result,
+                    } => {
+                        if request_id == self.ocr_copy_request_id {
+                            self.present_ocr_result(ctx, screen_rect, request_id, result);
+                        }
+                    }
+                    ProcessingDelta {
+                        action,
+                        provider_label,
+                        text,
+                        ..
+                    } => self.processing_delta(ctx, action, provider_label, text),
+                    ProcessingFinished { action, result, .. } => {
+                        self.processing_finished(ctx, action, result)
+                    }
+                    ConfigUpdated { config, toast } => self.update_config(ctx, *config, toast),
+                    ShowReadyToast {
                         hotkey,
                         override_print_screen,
-                    },
-                    None,
-                    TOAST_HEIGHT,
-                    Duration::from_secs(4),
-                ),
-                ShowToast {
-                    title,
-                    message,
-                    is_warning,
-                } => self.show_toast(ctx, title, message, is_warning, None),
-                OpenConfigRequested(path) => window::open_path_in_shell(&path),
-                OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
-                OpenRecordingsFolder => self.open_recordings_folder(ctx),
-                CloseAllPins => self.pins.close_all(ctx),
-                Quit => {
-                    if !saw_recording_error {
-                        self.begin_quit(ctx);
+                    } => self.present_toast(
+                        ctx,
+                        ToastKind::Ready {
+                            hotkey,
+                            override_print_screen,
+                        },
+                        None,
+                        TOAST_HEIGHT,
+                        Duration::from_secs(4),
+                    ),
+                    ShowToast {
+                        title,
+                        message,
+                        is_warning,
+                    } => self.show_toast(ctx, title, message, is_warning, None),
+                    OpenConfigRequested(path) => window::open_path_in_shell(&path),
+                    OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
+                    OpenRecordingsFolder => self.open_recordings_folder(ctx),
+                    CloseAllPins => self.pins.close_all(ctx),
+                    Quit => {
+                        if !saw_recording_error {
+                            self.begin_quit(ctx);
+                        }
                     }
                 }
             }
-        }
-        if self.quit_pending && !self.recorder.is_active() && !saw_recording_error {
-            self.complete_shutdown(ctx);
+            if self.quit_pending && !saw_recording_error {
+                if !active_before_drain {
+                    self.complete_shutdown(ctx);
+                    return;
+                }
+                if !self.recorder.is_active() {
+                    // Worker transitioned active -> inactive mid-drain; re-drain once to consume
+                    // any terminal RecordingFinished(Err) before deciding to shut down.
+                    continue;
+                }
+            }
+            break;
         }
     }
 
@@ -1016,6 +1042,10 @@ impl SnipPopupApp {
     }
 
     fn update_config(&mut self, ctx: &egui::Context, config: AppConfig, toast: Option<String>) {
+        // Capture pre-read mtime before reading disk so a concurrent write is never masked.
+        let pre_mtime = std::fs::metadata(&self.config_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         // Prefer the latest valid on-disk config so a delayed tray ConfigUpdated
         // snapshot can never revert newer UI-saved recording/language preferences.
         let config = std::fs::read_to_string(&self.config_path)
@@ -1039,9 +1069,7 @@ impl SnipPopupApp {
             }
         }
         self.config = config;
-        self.config_mtime = std::fs::metadata(&self.config_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        self.config_mtime = pre_mtime;
         self.invalidate_pending_ocr();
         self.prefetch.cancel_all();
 
@@ -1460,6 +1488,10 @@ mod tests {
 
         assert_eq!(app.config.record.fps, 60);
         assert_eq!(app.config.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(
+            app.http.has_http_proxy("127.0.0.1:7890"),
+            "live HttpClient must be rebuilt when merged config contains a proxy change"
+        );
         assert!(!app.record_settings_dirty);
 
         let _ = std::fs::remove_dir_all(&dir);

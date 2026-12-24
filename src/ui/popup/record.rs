@@ -103,16 +103,21 @@ impl SnipPopupApp {
         if self.config.record == updated && !self.record_settings_dirty {
             return;
         }
-        self.config.record = updated.clone();
+        let fallback = {
+            let mut cfg = self.config.clone();
+            cfg.record = updated.clone();
+            cfg
+        };
         self.record_settings_dirty = true;
-        match config::update_config_file(&self.config_path, &self.config, |cfg| {
-            cfg.record = updated;
+        match config::update_config_file_with_mtime(&self.config_path, &fallback, |cfg| {
+            cfg.record = updated.clone();
         }) {
-            Ok(merged) => {
+            Ok((merged, mtime)) => {
                 self.record_settings_dirty = false;
-                self.apply_merged_config(merged);
+                self.apply_merged_config(merged, mtime);
             }
             Err(err) => {
+                self.config.record = updated;
                 log::warn!("Failed to persist updated record settings (will retry): {err}");
             }
         }

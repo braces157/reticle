@@ -157,7 +157,8 @@ impl RecordController {
                         "Recording worker encountered an unexpected internal error.".to_string(),
                     )
                 });
-                snapshot.reset();
+                // Send the terminal UiEvent BEFORE resetting snapshot phase so `is_active()`
+                // stays true until the event is guaranteed to be visible in `ui_rx`.
                 match outcome {
                     WorkerOutcome::Saved(artifact) => {
                         let _ = ui_tx.send(UiEvent::RecordingFinished(Ok(artifact)));
@@ -169,6 +170,7 @@ impl RecordController {
                         let _ = ui_tx.send(UiEvent::RecordingFinished(Err(err)));
                     }
                 }
+                snapshot.reset();
                 wake_ui(&egui_slot);
             });
 

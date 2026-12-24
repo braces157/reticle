@@ -480,9 +480,11 @@ impl SnipOverlaySession {
     pub(super) fn build_record_request(&mut self, bounds: ScreenRect) -> Option<RecordRequest> {
         let sel_rect = self.stage.selection_rect()?;
         let Some(target) = self.build_record_target(sel_rect, bounds) else {
-            let even_w = sel_rect.width & !1;
-            let even_h = sel_rect.height & !1;
-            self.record_hint = Some(if even_w < MIN_RECORD_SIZE || even_h < MIN_RECORD_SIZE {
+            let overlaps_any_display = self.monitor_infos.iter().any(|m| {
+                let c = sel_rect.clamp_to(m.rect);
+                c.width > 0 && c.height > 0
+            });
+            self.record_hint = Some(if overlaps_any_display {
                 format!("Selection too small (minimum {MIN_RECORD_SIZE}×{MIN_RECORD_SIZE})")
             } else {
                 "Selection must overlap a display".to_string()
