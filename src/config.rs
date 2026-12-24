@@ -166,14 +166,10 @@ impl SshTunnelConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub hotkey: String,
-    /// Fast 1-step screenshot hotkey: drag & release (or click a window/display) to immediately
-    /// copy the image to clipboard without opening the annotation/action toolbars.
-    /// Set to `null` or `""` to disable.
     #[serde(default = "default_quick_copy_hotkey")]
     pub quick_copy_hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_translate_hotkey: Option<String>,
-    /// Global hotkey to summon Quick AI Ask directly. Set to `null` or `""` to disable.
     #[serde(default = "default_quick_ask_hotkey")]
     pub quick_ask_hotkey: Option<String>,
     /// Global hotkey to start/stop screen recording. Set to `null` or `""` to disable.
@@ -190,19 +186,13 @@ pub struct AppConfig {
     pub save_dir: Option<String>,
     pub target_language: String,
     pub mode: ProviderMode,
-    /// Pre-run OCR + Translate + Explain in the background right after a snip box settles
-    /// so clicking any action displays instantly or joins an already-streaming response.
     #[serde(default = "default_speculative_prefetch")]
     pub speculative_prefetch: bool,
-    /// Launch Reticle automatically when signing in to Windows (`HKCU\...\Run`).
     #[serde(default)]
     pub auto_start: bool,
-    /// Optional explicit proxy URL (e.g. `"socks5h://127.0.0.1:1080"` or `"http://127.0.0.1:7890"`).
     /// When omitted, Reticle uses the Windows system proxy automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
-    /// Optional Reticle-managed hidden SSH SOCKS5 tunnel (`ssh -D 127.0.0.1:<local_port> -N`).
-    /// Toggleable directly from the system tray menu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelConfig>,
     pub ai_provider: AiProviderConfig,
@@ -230,12 +220,22 @@ impl Default for AppConfig {
     }
 }
 
+fn normalize_opt_string(value: &mut Option<String>, trim: bool) {
+    if let Some(s) = value {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            *value = None;
+        } else if trim && trimmed.len() != s.len() {
+            *s = trimmed.to_owned();
+        }
+    }
+}
+
 impl AppConfig {
     pub fn has_byok_key(&self) -> bool {
         self.ai_provider.has_api_key()
     }
 
-    /// Returns the active proxy URL: managed SSH SOCKS5 tunnel when enabled, otherwise `proxy`.
     pub fn effective_proxy(&self) -> Option<String> {
         if let Some(ref tunnel) = self.ssh_tunnel
             && tunnel.enabled
@@ -260,45 +260,13 @@ impl AppConfig {
         if cfg.hotkey.trim().is_empty() {
             cfg.hotkey = DEFAULT_HOTKEY.to_string();
         }
-        if cfg
-            .quick_copy_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.quick_copy_hotkey = None;
-        }
-        if cfg
-            .quick_translate_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.quick_translate_hotkey = None;
-        }
-        if cfg
-            .quick_ask_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.quick_ask_hotkey = None;
-        }
-        if cfg
-            .record_hotkey
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.record_hotkey = None;
-        }
+        normalize_opt_string(&mut cfg.quick_copy_hotkey, false);
+        normalize_opt_string(&mut cfg.quick_translate_hotkey, false);
+        normalize_opt_string(&mut cfg.quick_ask_hotkey, false);
+        normalize_opt_string(&mut cfg.record_hotkey, false);
         cfg.record.normalize();
-        if cfg.save_dir.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            cfg.save_dir = None;
-        }
-        if let Some(proxy) = cfg.proxy.as_deref().map(str::trim) {
-            if proxy.is_empty() {
-                cfg.proxy = None;
-            } else {
-                cfg.proxy = Some(proxy.to_string());
-            }
-        }
+        normalize_opt_string(&mut cfg.save_dir, false);
+        normalize_opt_string(&mut cfg.proxy, true);
         if cfg.target_language.trim().is_empty() {
             cfg.target_language = DEFAULT_TARGET_LANGUAGE.to_string();
         }
@@ -310,13 +278,7 @@ impl AppConfig {
             if tunnel.local_port == 0 {
                 tunnel.local_port = default_ssh_local_port();
             }
-            if let Some(id) = tunnel.identity_file.as_deref().map(str::trim) {
-                tunnel.identity_file = if id.is_empty() {
-                    None
-                } else {
-                    Some(id.to_string())
-                };
-            }
+            normalize_opt_string(&mut tunnel.identity_file, true);
         }
         Ok(cfg)
     }
@@ -327,20 +289,22 @@ impl AppConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        self.save_to_unlocked(path)
+        self.save_to_unlocked(path).map(|_| ())
     }
 
-    fn save_to_unlocked(&self, path: &Path) -> Result<(), ConfigError> {
+    fn save_to_unlocked(&self, path: &Path) -> Result<Option<std::time::SystemTime>, ConfigError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        let json = self.to_pretty_json().map_err(|source| ConfigError::ParseFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let json = self
+            .to_pretty_json()
+            .map_err(|source| ConfigError::ParseFailed {
+                path: path.to_path_buf(),
+                source,
+            })?;
         atomic_write_string(path, &json).map_err(|source| ConfigError::WriteFailed {
             path: path.to_path_buf(),
             source,
@@ -359,6 +323,17 @@ pub fn update_config_file(
     fallback: &AppConfig,
     mutate: impl FnOnce(&mut AppConfig),
 ) -> Result<AppConfig, ConfigError> {
+    update_config_file_with_mtime(path, fallback, mutate).map(|(cfg, _)| cfg)
+}
+
+/// Like [`update_config_file`], also returning the modification time of the written temp file
+/// captured before `MoveFileExW` so a concurrent external edit immediately after replace cannot
+/// be masked by a post-replace metadata stat.
+pub fn update_config_file_with_mtime(
+    path: &Path,
+    fallback: &AppConfig,
+    mutate: impl FnOnce(&mut AppConfig),
+) -> Result<(AppConfig, Option<std::time::SystemTime>), ConfigError> {
     let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = match fs::read_to_string(path) {
         Ok(raw) => AppConfig::from_json_str(&raw).map_err(|source| ConfigError::ParseFailed {
@@ -375,17 +350,20 @@ pub fn update_config_file(
     };
     mutate(&mut cfg);
     cfg.record.normalize();
-    cfg.save_to_unlocked(path)?;
-    Ok(cfg)
+    let mtime = cfg.save_to_unlocked(path)?;
+    Ok((cfg, mtime))
 }
 
-fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn atomic_write_string(
+    path: &Path,
+    contents: &str,
+) -> std::io::Result<Option<std::time::SystemTime>> {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
+    use windows::core::PCWSTR;
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -397,6 +375,7 @@ fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    let mtime = fs::metadata(&tmp_path).ok().and_then(|m| m.modified().ok());
 
     let src_w: Vec<u16> = tmp_path
         .as_os_str()
@@ -421,14 +400,26 @@ fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(std::io::Error::other(format!("MoveFileExW failed: {err}")));
     }
-    Ok(())
+    Ok(mtime)
+}
+
+/// Always resolves to Reticle's primary `%APPDATA%\reticle` directory (independent of whether a
+/// legacy `snip-translate\config.json` exists), so state like the discard ledger never moves when
+/// a user migrates config locations.
+pub fn primary_config_dir() -> Result<PathBuf, ConfigError> {
+    let appdata = std::env::var_os("APPDATA").ok_or(ConfigError::MissingAppDataDir)?;
+    Ok(PathBuf::from(appdata).join("reticle"))
 }
 
 pub fn config_dir() -> Result<PathBuf, ConfigError> {
-    let appdata = std::env::var_os("APPDATA").ok_or(ConfigError::MissingAppDataDir)?;
-    let primary = PathBuf::from(&appdata).join("reticle");
-    let legacy = PathBuf::from(appdata).join("snip-translate");
-    if !primary.join("config.json").exists() && legacy.join("config.json").exists() {
+    let primary = primary_config_dir()?;
+    let legacy = primary
+        .parent()
+        .map(|appdata| appdata.join("snip-translate"));
+    if let Some(legacy) = legacy
+        && !primary.join("config.json").exists()
+        && legacy.join("config.json").exists()
+    {
         return Ok(legacy);
     }
     Ok(primary)
@@ -566,10 +557,8 @@ mod tests {
 
     #[test]
     fn load_or_create_at_writes_and_reloads_file() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "snip-translate-cfg-test-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("snip-translate-cfg-test-{}", std::process::id()));
         let path = temp_dir.join("config.json");
         let _ = fs::remove_dir_all(&temp_dir);
 
@@ -581,6 +570,27 @@ mod tests {
         assert_eq!(reloaded, AppConfig::default());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn optional_fields_preserve_nonblank_paths_and_trim_network_settings() {
+        let cfg = AppConfig::from_json_str(
+            r#"{
+            "quick_copy_hotkey": " ", "quick_translate_hotkey": " ", "quick_ask_hotkey": " ",
+            "save_dir": " folder ", "proxy": " socks5h://localhost ",
+            "ssh_tunnel": {"identity_file": " key "}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.quick_copy_hotkey, None);
+        assert_eq!(cfg.quick_translate_hotkey, None);
+        assert_eq!(cfg.quick_ask_hotkey, None);
+        assert_eq!(cfg.save_dir.as_deref(), Some(" folder "));
+        assert_eq!(cfg.proxy.as_deref(), Some("socks5h://localhost"));
+        assert_eq!(
+            cfg.ssh_tunnel.unwrap().identity_file.as_deref(),
+            Some("key")
+        );
     }
 
     #[test]
@@ -664,10 +674,8 @@ mod tests {
 
     #[test]
     fn update_config_file_preserves_malformed_existing_json() {
-        let dir = std::env::temp_dir().join(format!(
-            "reticle_cfg_malformed_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("reticle_cfg_malformed_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("config.json");

@@ -26,27 +26,31 @@ struct SseDelta {
     reasoning_chars: usize,
 }
 
-/// Incremental SSE line decoder safe across arbitrary chunk boundaries (including split UTF-8).
 #[derive(Default)]
 pub struct SseLineDecoder {
     buf: Vec<u8>,
 }
 
 impl SseLineDecoder {
-    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
+    fn push_bytes(
+        &mut self,
+        chunk: &[u8],
+        mut emit: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let start = self.buf.len();
         self.buf.extend_from_slice(chunk);
-        let mut lines = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut raw: Vec<u8> = self.buf.drain(..=pos).collect();
-            if raw.last() == Some(&b'\n') {
-                raw.pop();
+        let mut consumed = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
+            if byte == b'\n' {
+                let end = start + i;
+                let line = &self.buf[consumed..end];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                emit(&String::from_utf8_lossy(line))?;
+                consumed = end + 1;
             }
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
-            }
-            lines.push(String::from_utf8_lossy(&raw).into_owned());
         }
-        lines
+        self.buf.drain(..consumed);
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Option<String> {
@@ -75,30 +79,22 @@ fn extract_value_text_len(val: &Value) -> usize {
     0
 }
 
-/// Parses one `data:` payload line from an OpenAI / OpenRouter SSE stream.
-/// Returns `Ok(Some(text))` for token deltas, `Ok(None)` for metadata / `[DONE]`,
-/// or `Err(msg)` if the stream carries an inline JSON error object.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn parse_openai_sse_data(data: &str) -> Result<Option<String>, String> {
-    parse_openai_sse_chunk(data).map(|d| d.content)
-}
-
 fn parse_openai_sse_chunk(data: &str) -> Result<SseDelta, String> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return Ok(SseDelta::default());
     }
-    let root: Value =
+    let mut root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("invalid OpenAI SSE chunk: {e}"))?;
     if let Some(err) = extract_api_error_from_value(&root) {
         return Err(err);
     }
 
     let Some(delta) = root
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("delta"))
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|arr| arr.first_mut())
+        .and_then(|choice| choice.get_mut("delta"))
     else {
         return Ok(SseDelta::default());
     };
@@ -109,8 +105,8 @@ fn parse_openai_sse_chunk(data: &str) -> Result<SseDelta, String> {
         .map(extract_value_text_len)
         .unwrap_or(0);
 
-    let content = match delta.get("content") {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+    let content = match delta.get_mut("content") {
+        Some(Value::String(s)) if !s.is_empty() => Some(std::mem::take(s)),
         Some(Value::Array(parts)) => {
             let mut out = String::new();
             for part in parts {
@@ -127,13 +123,6 @@ fn parse_openai_sse_chunk(data: &str) -> Result<SseDelta, String> {
         content,
         reasoning_chars,
     })
-}
-
-/// Parses one `data:` payload line from a Gemini `:streamGenerateContent?alt=sse` stream.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn parse_gemini_sse_data(data: &str) -> Result<Option<String>, String> {
-    parse_gemini_sse_chunk(data).map(|d| d.content)
 }
 
 fn parse_gemini_sse_chunk(data: &str) -> Result<SseDelta, String> {
@@ -174,7 +163,6 @@ fn parse_gemini_sse_chunk(data: &str) -> Result<SseDelta, String> {
     })
 }
 
-/// Incremental SSE/JSON stream consumer for blocking WinHTTP chunk callbacks.
 pub struct SseStreamConsumer<'a> {
     kind: SseProviderKind,
     started: Instant,
@@ -184,7 +172,6 @@ pub struct SseStreamConsumer<'a> {
     decoder: SseLineDecoder,
     accumulated: String,
     raw_fallback: String,
-    saw_sse_data: bool,
     stats: StreamStats,
 }
 
@@ -206,7 +193,6 @@ impl<'a> SseStreamConsumer<'a> {
             decoder: SseLineDecoder::default(),
             accumulated: String::new(),
             raw_fallback: String::new(),
-            saw_sse_data: false,
             stats: StreamStats::default(),
         }
     }
@@ -216,117 +202,77 @@ impl<'a> SseStreamConsumer<'a> {
             self.json_buf.extend_from_slice(chunk);
             return Ok(());
         }
-        let mut emit = |piece: &str| (self.on_delta)(piece);
-        for line in self.decoder.push_bytes(chunk) {
-            process_sse_line(
-                &line,
-                self.kind,
-                self.started,
-                &mut emit,
-                &mut self.accumulated,
-                &mut self.raw_fallback,
-                &mut self.saw_sse_data,
-                &mut self.stats,
-            )?;
-        }
-        Ok(())
+        let mut decoder = std::mem::take(&mut self.decoder);
+        let result = decoder.push_bytes(chunk, |line| self.process_line(line));
+        self.decoder = decoder;
+        result
     }
 
-    pub fn finish(mut self) -> Result<(String, StreamStats), String> {
-        if self.is_json {
-            let text = String::from_utf8_lossy(&self.json_buf);
-            let parsed = match self.kind {
-                SseProviderKind::OpenAi => parse_openai_response(&text)?,
-                SseProviderKind::Gemini => parse_gemini_response(&text)?,
-            };
-            if !parsed.is_empty() {
-                self.stats.ttft_ms = Some(self.started.elapsed().as_millis());
-                self.stats.content_chunks = 1;
-                self.stats.content_chars = parsed.chars().count();
-                (self.on_delta)(&parsed);
+    fn process_line(&mut self, line: &str) -> Result<(), String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return Ok(());
+        }
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            if !self.stats.is_sse {
+                self.raw_fallback.push_str(line);
+                self.raw_fallback.push('\n');
             }
-            return Ok((parsed, self.stats));
-        }
-
-        if let Some(tail) = self.decoder.finish() {
-            let mut emit = |piece: &str| (self.on_delta)(piece);
-            process_sse_line(
-                &tail,
-                self.kind,
-                self.started,
-                &mut emit,
-                &mut self.accumulated,
-                &mut self.raw_fallback,
-                &mut self.saw_sse_data,
-                &mut self.stats,
-            )?;
-        }
-
-        self.stats.is_sse = self.saw_sse_data;
-        if !self.accumulated.is_empty() {
-            return Ok((self.accumulated, self.stats));
-        }
-
-        if !self.saw_sse_data && !self.raw_fallback.trim().is_empty() {
-            let parsed = match self.kind {
-                SseProviderKind::OpenAi => parse_openai_response(&self.raw_fallback)?,
-                SseProviderKind::Gemini => parse_gemini_response(&self.raw_fallback)?,
-            };
-            if !parsed.is_empty() {
-                self.stats.ttft_ms = Some(self.started.elapsed().as_millis());
-                self.stats.content_chunks = 1;
-                self.stats.content_chars = parsed.chars().count();
-                (self.on_delta)(&parsed);
-            }
-            return Ok((parsed, self.stats));
-        }
-
-        Err("AI stream ended without text content".to_string())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_sse_line(
-    line: &str,
-    kind: SseProviderKind,
-    started: Instant,
-    on_delta: &mut dyn FnMut(&str),
-    accumulated: &mut String,
-    raw_fallback: &mut String,
-    saw_sse_data: &mut bool,
-    stats: &mut StreamStats,
-) -> Result<(), String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(':') {
-        // Blank separator or SSE keepalive comment (e.g. `: OPENROUTER PROCESSING`)
-        return Ok(());
-    }
-
-    if let Some(data) = trimmed.strip_prefix("data:") {
-        *saw_sse_data = true;
-        let delta = match kind {
+            return Ok(());
+        };
+        self.stats.is_sse = true;
+        let delta = match self.kind {
             SseProviderKind::OpenAi => parse_openai_sse_chunk(data)?,
             SseProviderKind::Gemini => parse_gemini_sse_chunk(data)?,
         };
         if delta.reasoning_chars > 0 {
-            stats.reasoning_chunks += 1;
-            stats.reasoning_chars += delta.reasoning_chars;
+            self.stats.reasoning_chunks += 1;
+            self.stats.reasoning_chars += delta.reasoning_chars;
         }
         if let Some(piece) = delta.content {
-            if stats.ttft_ms.is_none() {
-                stats.ttft_ms = Some(started.elapsed().as_millis());
-            }
-            stats.content_chunks += 1;
-            stats.content_chars += piece.chars().count();
-            accumulated.push_str(&piece);
-            on_delta(&piece);
+            self.accumulated.push_str(&piece);
+            self.emit(&piece);
         }
-    } else if !*saw_sse_data {
-        raw_fallback.push_str(line);
-        raw_fallback.push('\n');
+        Ok(())
     }
 
-    Ok(())
+    fn emit(&mut self, piece: &str) {
+        self.stats
+            .ttft_ms
+            .get_or_insert_with(|| self.started.elapsed().as_millis());
+        self.stats.content_chunks += 1;
+        self.stats.content_chars += piece.chars().count();
+        (self.on_delta)(piece);
+    }
+
+    pub fn finish(mut self) -> Result<(String, StreamStats), String> {
+        if let Some(tail) = self.decoder.finish() {
+            self.process_line(&tail)?;
+        }
+        if !self.accumulated.is_empty() {
+            return Ok((self.accumulated, self.stats));
+        }
+        let text = if self.is_json {
+            String::from_utf8_lossy(&self.json_buf)
+        } else if !self.stats.is_sse && !self.raw_fallback.trim().is_empty() {
+            self.raw_fallback.as_str().into()
+        } else if self.stats.reasoning_chunks > 0 {
+            return Err(format!(
+                "AI model spent all output tokens on hidden reasoning ({} chars) without producing visible text",
+                self.stats.reasoning_chars
+            ));
+        } else {
+            return Err("AI stream ended without text content".to_string());
+        };
+        let parsed = match self.kind {
+            SseProviderKind::OpenAi => parse_openai_response(&text)?,
+            SseProviderKind::Gemini => parse_gemini_response(&text)?,
+        };
+        if !parsed.is_empty() {
+            self.emit(&parsed);
+        }
+        Ok((parsed, self.stats))
+    }
 }
 
 #[cfg(test)]
@@ -338,50 +284,79 @@ mod tests {
         let mut dec = SseLineDecoder::default();
         let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Xin chào\"}}]}\r\n\r\n";
         let bytes = payload.as_bytes();
-        let mid = bytes.len() / 2;
+        let mid = payload.find('à').unwrap() + 1;
 
-        let l1 = dec.push_bytes(&bytes[..mid]);
-        let l2 = dec.push_bytes(&bytes[mid..]);
-        let all: Vec<String> = l1.into_iter().chain(l2).collect();
+        let mut all = Vec::new();
+        for chunk in [&bytes[..mid], &bytes[mid..]] {
+            dec.push_bytes(chunk, |line| {
+                all.push(line.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
         assert_eq!(all.len(), 2);
-        let delta = parse_openai_sse_data(all[0].strip_prefix("data:").unwrap())
+        let delta = parse_openai_sse_chunk(all[0].strip_prefix("data:").unwrap())
             .expect("valid sse")
+            .content
             .expect("has delta");
         assert_eq!(delta, "Xin chào");
     }
 
     #[test]
+    fn decoder_handles_large_batches_and_split_codepoints() {
+        let mut decoder = SseLineDecoder::default();
+        let mut count = 0;
+        let batch = format!("\n{}tail\r", "data: ok\r\n\n".repeat(8192));
+        for chunk in [
+            b"a\r\nb\n\xe2".as_slice(),
+            b"\x82",
+            b"\xac\r",
+            batch.as_bytes(),
+        ] {
+            decoder
+                .push_bytes(chunk, |line| {
+                    let expected = match count {
+                        0 => "a",
+                        1 => "b",
+                        2 => "€",
+                        n if n % 2 == 1 => "data: ok",
+                        _ => "",
+                    };
+                    assert_eq!(line, expected);
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(count, 16387);
+        assert_eq!(decoder.finish().as_deref(), Some("tail"));
+        assert!(decoder.finish().is_none());
+    }
+
+    #[test]
     fn openai_sse_ignores_keepalive_comments_and_done_marker() {
-        let mut acc = String::new();
-        let mut fallback = String::new();
-        let mut saw_sse = false;
-        let mut stats = StreamStats::default();
-        let mut chunks = Vec::new();
-        let started = Instant::now();
-        let mut push_line = |line: &str| {
-            let mut collect = |d: &str| chunks.push(d.to_string());
-            process_sse_line(
-                line,
-                SseProviderKind::OpenAi,
-                started,
-                &mut collect,
-                &mut acc,
-                &mut fallback,
-                &mut saw_sse,
-                &mut stats,
-            )
-        };
+        let chunks = std::sync::Mutex::new(Vec::new());
+        let collect = |d: &str| chunks.lock().unwrap().push(d.to_string());
+        let mut stream = SseStreamConsumer::new(
+            "text/event-stream",
+            SseProviderKind::OpenAi,
+            Instant::now(),
+            &collect,
+        );
+        let mut push_line = |line: &str| stream.process_line(line);
 
         push_line(": OPENROUTER PROCESSING").unwrap();
         push_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#).unwrap();
-        push_line(r#"data: {"choices":[{"delta":{"reasoning_content":"hidden thought"}}]}"#).unwrap();
+        push_line(r#"data: {"choices":[{"delta":{"reasoning_content":"hidden thought"}}]}"#)
+            .unwrap();
         push_line(r#"data: {"choices":[{"delta":{"content":"Hello "}}]}"#).unwrap();
         push_line(r#"data: {"choices":[{"delta":{"content":"world"}}]}"#).unwrap();
         push_line("data: [DONE]").unwrap();
 
-        assert!(saw_sse);
+        let (acc, stats) = stream.finish().unwrap();
+        assert!(stats.is_sse);
         assert_eq!(acc, "Hello world");
-        assert_eq!(chunks, vec!["Hello ", "world"]);
+        assert_eq!(chunks.into_inner().unwrap(), vec!["Hello ", "world"]);
         assert_eq!(stats.reasoning_chunks, 1);
         assert_eq!(stats.reasoning_chars, "hidden thought".chars().count());
         assert_eq!(stats.content_chunks, 2);
@@ -389,8 +364,31 @@ mod tests {
     }
 
     #[test]
+    fn json_and_unlabelled_fallback_emit_one_complete_delta() {
+        for content_type in ["application/json; charset=utf-8", ""] {
+            let pieces = std::sync::Mutex::new(Vec::new());
+            let collect = |s: &str| pieces.lock().unwrap().push(s.to_owned());
+            let mut stream = SseStreamConsumer::new(
+                content_type,
+                SseProviderKind::OpenAi,
+                Instant::now(),
+                &collect,
+            );
+            let body = r#"{"choices":[{"message":{"content":"Xin chào"}}]}"#;
+            for byte in body.as_bytes().chunks(1) {
+                stream.push_chunk(byte).unwrap();
+            }
+            let (text, stats) = stream.finish().unwrap();
+            assert_eq!(text, "Xin chào");
+            assert_eq!(pieces.into_inner().unwrap(), [text]);
+            assert_eq!(stats.content_chunks, 1);
+            assert!(!stats.is_sse);
+        }
+    }
+
+    #[test]
     fn openai_sse_surfaces_inline_error_object() {
-        let err = parse_openai_sse_data(r#"{"error":{"message":"Rate limit exceeded"}}"#)
+        let err = parse_openai_sse_chunk(r#"{"error":{"message":"Rate limit exceeded"}}"#)
             .expect_err("must surface inline SSE error");
         assert!(err.contains("Rate limit exceeded"));
     }
@@ -401,5 +399,23 @@ mod tests {
         let chunk = parse_gemini_sse_chunk(payload).expect("valid gemini sse");
         assert_eq!(chunk.content.as_deref(), Some("Step 1: parse input"));
         assert_eq!(chunk.reasoning_chars, "internal plan".chars().count());
+    }
+
+    #[test]
+    fn reasoning_only_sse_stream_reports_token_exhaustion() {
+        let collect = |_: &str| {};
+        let mut stream = SseStreamConsumer::new(
+            "text/event-stream",
+            SseProviderKind::OpenAi,
+            Instant::now(),
+            &collect,
+        );
+        stream
+            .process_line(r#"data: {"choices":[{"delta":{"reasoning_content":"long thought"}}]}"#)
+            .unwrap();
+        stream.process_line("data: [DONE]").unwrap();
+        let err = stream.finish().unwrap_err();
+        assert!(err.contains("hidden reasoning"));
+        assert!(err.contains("12 chars"));
     }
 }

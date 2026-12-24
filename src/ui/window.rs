@@ -1,25 +1,30 @@
-use crate::capture::{monitor_rects, ScreenRect};
+use crate::capture::{ScreenRect, monitor_rects};
 use crate::providers::SnipOutput;
 use crate::snip::state::active_monitor_for;
-use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, POPUP_WIDTH, QUICK_ASK_POPUP_WIDTH};
+#[cfg(test)]
+use crate::ui::popup::POPUP_WIDTH;
+use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, QUICK_ASK_POPUP_WIDTH};
 use egui::Pos2;
 use std::path::Path;
-use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+use windows::core::BOOL;
 
 const POPUP_HEIGHT_MIN_RESULT: f32 = 136.0;
 
@@ -30,7 +35,6 @@ pub(crate) fn compute_popup_window_ex_style(cur_ex_style: u32) -> u32 {
     (cur_ex_style & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0
 }
 
-/// Applies Windows 11 native DWM rounded corners, dark shadow, and clean neutral border.
 pub fn apply_popup_dwm_styling() -> bool {
     apply_tool_window_dwm_styling("Reticle")
 }
@@ -48,9 +52,7 @@ pub fn capture_foreground_window() -> Option<isize> {
         if hwnd.is_invalid() {
             return None;
         }
-        if let Ok(own) = FindWindowW(None, w!("Reticle"))
-            && own == hwnd
-        {
+        if find_own_window_by_title("Reticle") == Some(hwnd) {
             return None;
         }
         Some(hwnd.0 as isize)
@@ -58,15 +60,12 @@ pub fn capture_foreground_window() -> Option<isize> {
 }
 
 pub fn focus_popup_window() -> bool {
-    // SAFETY: Acquires foreground focus for our own uniquely titled root viewport HWND via
+    let Some(hwnd) = find_own_window_by_title("Reticle") else {
+        return false;
+    };
+    // SAFETY: Acquires foreground focus for our own verified root viewport HWND via
     // temporary AttachThreadInput + BringWindowToTop + SetForegroundWindow + SetFocus.
     unsafe {
-        let Ok(hwnd) = FindWindowW(None, w!("Reticle")) else {
-            return false;
-        };
-        if hwnd.is_invalid() {
-            return false;
-        }
         let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
         let fg_tid = if !fg.is_invalid() {
@@ -74,9 +73,8 @@ pub fn focus_popup_window() -> bool {
         } else {
             0
         };
-        let attached = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let ok = SetForegroundWindow(hwnd).as_bool();
         let _ = SetFocus(Some(hwnd));
@@ -139,10 +137,7 @@ pub fn estimate_result_height(output: &SnipOutput, ocr_expanded: bool) -> f32 {
 
     if let Some(ref raw) = output.original_text {
         if is_short_ocr(raw) {
-            let ocr_lines: usize = raw
-                .lines()
-                .map(|l| (l.chars().count() / 48) + 1)
-                .sum();
+            let ocr_lines: usize = raw.lines().map(|l| (l.chars().count() / 48) + 1).sum();
             h += 18.0 + (ocr_lines.max(1) as f32) * 18.0;
         } else if ocr_expanded {
             let ocr_lines: usize = raw
@@ -160,19 +155,11 @@ pub fn estimate_result_height(output: &SnipOutput, ocr_expanded: bool) -> f32 {
 }
 
 pub fn estimate_ocr_height(text: &str) -> f32 {
-    let wrapped: usize = text
-        .lines()
-        .map(|l| (l.chars().count() / 44) + 1)
-        .sum();
+    let wrapped: usize = text.lines().map(|l| (l.chars().count() / 44) + 1).sum();
     let h = 152.0 + (wrapped.max(2) as f32) * 21.0;
     h.clamp(POPUP_HEIGHT_MIN_RESULT + 24.0, POPUP_HEIGHT_MAX_RESULT)
 }
 
-/// Computes the popup top-left in logical points relative to `anchor` and the active monitor:
-/// 1) Directly to the RIGHT of the snipped image (top-aligned),
-/// 2) To the LEFT of the snipped image (top-aligned) if near the right monitor edge,
-/// 3) Docked along the right edge of the active monitor at the snip's vertical position
-///    if the snip spans nearly the full width (never dumped at the bottom of the screen).
 #[cfg(test)]
 pub fn compute_popup_pos_in_monitor(
     anchor: Option<ScreenRect>,
@@ -217,20 +204,13 @@ pub fn compute_popup_pos_in_monitor_with_width(
         } else if left_x >= mon_l + margin {
             (left_x, ry)
         } else {
-            // Very wide snip: keep beside the right edge at the snip's vertical level.
             (max_x, ry)
         }
     } else {
-        // Standalone system toast (no snip anchor): top-right/bottom-right primary corner.
         (mon_r - width - 20.0, mon_b - height - 62.0)
     };
 
     Pos2::new(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
-}
-
-#[allow(dead_code)]
-pub fn compute_popup_pos(ctx: &egui::Context, anchor: Option<ScreenRect>, height: f32) -> Pos2 {
-    compute_popup_pos_with_width(ctx, anchor, POPUP_WIDTH, height)
 }
 
 pub fn compute_popup_pos_with_width(
@@ -301,8 +281,7 @@ pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
         mon_l + 12.0,
         (mon_r - QUICK_ASK_POPUP_WIDTH - 12.0).max(mon_l + 12.0),
     );
-    let y = (mon_t + mon_h * 0.22)
-        .clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
+    let y = (mon_t + mon_h * 0.22).clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
     Pos2::new(x, y)
 }
 
@@ -373,21 +352,47 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
-fn find_own_window_by_title(title: &str) -> Option<HWND> {
-    let title_w = HSTRING::from(title);
-    // SAFETY: Read-only Win32 window lookup + process ownership check so we only ever modify our own HWND.
-    unsafe {
-        let hwnd = FindWindowW(None, &title_w).ok()?;
-        if hwnd.is_invalid() {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != GetCurrentProcessId() {
-            return None;
-        }
-        Some(hwnd)
+/// Enumerates top-level windows owned by the current process and returns the first whose title
+/// matches `title` exactly, so unrelated processes with the same window title never shadow ours.
+pub(crate) fn find_own_window_by_title(title: &str) -> Option<HWND> {
+    struct SearchState {
+        self_pid: u32,
+        target: Vec<u16>,
+        found: Option<HWND>,
     }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-owned `SearchState` alive for `EnumWindows`.
+        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+        let mut pid: u32 = 0;
+        // SAFETY: Read-only Win32 queries on an enumerated top-level HWND.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != state.self_pid {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 128];
+        // SAFETY: `buf` is valid writable UTF-16 storage for `GetWindowTextW`.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        if buf[..len] == state.target[..] {
+            state.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut state = SearchState {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        self_pid: unsafe { GetCurrentProcessId() },
+        target: title.encode_utf16().collect(),
+        found: None,
+    };
+    // SAFETY: Standard read-only Win32 enumeration with a stack-owned `SearchState` pointer.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&raw mut state) as isize));
+    }
+    state.found
 }
 
 /// Cloaks or uncloaks any uniquely titled top-level viewport HWND owned by this process.
@@ -500,7 +505,7 @@ mod tests {
             width: 1646,
             height: 1029,
         };
-        // Matches user's screenshot: center-right snip (x=560..1350) leaving only ~296px on right
+
         let snip = ScreenRect {
             x: 560,
             y: 280,

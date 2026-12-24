@@ -6,17 +6,16 @@ use crate::config::AppConfig;
 use crate::http::{CancelToken, HttpClient};
 use crate::ocr;
 use crate::providers::{
-    resolve_provider_kind, select_provider, ProviderKind, SnipAction, SnipError, SnipInput,
-    SnipOutput,
+    DeltaCallback, ProviderKind, SnipAction, SnipError, SnipInput, SnipOutput,
+    resolve_provider_kind, select_provider,
 };
-use crate::ui::{wake_ui, EguiContextSlot, UiEvent};
+use crate::ui::{EguiContextSlot, UiEvent, UiSender, wake_ui};
 use base64::Engine;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Pure-std single-assignment broadcast slot replacing `tokio::sync::watch`.
 #[derive(Clone)]
 struct WatchSlot<T> {
     inner: Arc<(Mutex<Option<T>>, Condvar)>,
@@ -57,23 +56,19 @@ impl<T: Clone> WatchSlot<T> {
     }
 }
 
-/// Delay after mouse-up before speculative local prep starts so micro-adjustments don't waste work.
 const SETTLE_DEBOUNCE: Duration = Duration::from_millis(120);
-/// Minimum interval between streaming UI repaint events after the first token (always 0ms).
 const STREAM_DELTA_UI_THROTTLE: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Clone)]
 pub struct EncodedVisionAsset {
-    pub jpeg: Arc<Vec<u8>>,
+    pub jpeg_len: usize,
     pub b64: Arc<String>,
     pub dims: (u32, u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum VisionTier {
-    /// 1024px Q80 — fast prefill for Translate & ExplainCode.
     Default,
-    /// 1280px Q82 — extra detail for dense verbatim AI OCR.
     Ocr,
 }
 
@@ -102,24 +97,18 @@ pub struct PrefetchKey {
 
 #[derive(Debug)]
 pub enum ActionAttach {
-    /// Cached successful result ready immediately (0ms).
     Ready(SnipOutput),
-    /// Already in flight; subscriber attached so future deltas + completion flow to `ui_tx`.
     AttachedStreaming {
         provider_label: String,
         text_so_far: String,
     },
-    /// Not started yet or speculative run failed; caller should start a fresh live request.
     Miss,
 }
 
 #[derive(Debug)]
 pub enum OcrAttach {
-    /// Precomputed local OCR ready immediately (0ms).
     Ready(Result<String, String>),
-    /// Already running; waiter attached so completion fires `UiEvent::OcrCopyFinished`.
     AttachedRunning,
-    /// Not started yet; caller should start a fresh OCR run.
     Miss,
 }
 
@@ -130,30 +119,29 @@ struct OcrWaiter {
     egui_slot: EguiContextSlot,
 }
 
-enum OcrSlot {
-    Running { waiters: Vec<OcrWaiter> },
-    Ready(Result<String, String>),
-}
+type OcrResult = Result<String, String>;
+type ActionResult = Result<SnipOutput, SnipError>;
+type SharedState = Arc<Mutex<SessionState>>;
 
-struct ActionSubscriber {
-    request_id: u64,
-    action: SnipAction,
-    ui_tx: Sender<UiEvent>,
-    egui_slot: EguiContextSlot,
+#[derive(Clone)]
+pub(crate) struct ActionSubscriber {
+    pub(crate) request_id: u64,
+    pub(crate) ui: UiSender,
 }
 
 enum ActionSlot {
     Running {
-        provider_label: String,
+        provider_label: &'static str,
         accumulated: String,
+        last_emit: Option<Instant>,
         subscriber: Option<ActionSubscriber>,
     },
-    Ready(Result<SnipOutput, SnipError>),
+    Ready(ActionResult),
 }
 
 struct SessionState {
-    ocr: Option<OcrSlot>,
-    ocr_watch: WatchSlot<Result<String, String>>,
+    ocr_waiters: Vec<OcrWaiter>,
+    ocr_watch: WatchSlot<OcrResult>,
     vision_assets: HashMap<VisionTier, EncodedVisionAsset>,
     vision_default_watch: Option<WatchSlot<Result<EncodedVisionAsset, String>>>,
     actions: HashMap<SnipAction, ActionSlot>,
@@ -161,61 +149,122 @@ struct SessionState {
 
 struct ActiveSession {
     key: PrefetchKey,
-    state: Arc<Mutex<SessionState>>,
+    state: SharedState,
     ocr_task: Option<CancelToken>,
     vision_prep_task: Option<CancelToken>,
     action_tasks: HashMap<SnipAction, CancelToken>,
 }
 
 impl ActiveSession {
-    fn abort_all(&mut self) {
-        if let Some(handle) = self.ocr_task.take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.vision_prep_task.take() {
-            handle.abort();
-        }
-        for (_, handle) in self.action_tasks.drain() {
-            handle.abort();
+    fn new(
+        key: PrefetchKey,
+        crop: &Arc<CroppedImage>,
+        cached_ocr: Option<OcrResult>,
+        vision_assets: HashMap<VisionTier, EncodedVisionAsset>,
+        prepare_vision: bool,
+    ) -> Self {
+        let needs_ocr = cached_ocr.is_none();
+        let ocr_watch = WatchSlot::new(cached_ocr);
+        let vision_watch = prepare_vision.then(|| WatchSlot::new(None));
+        let state = Arc::new(Mutex::new(SessionState {
+            ocr_waiters: Vec::new(),
+            ocr_watch: ocr_watch.clone(),
+            vision_assets,
+            vision_default_watch: vision_watch.clone(),
+            actions: HashMap::new(),
+        }));
+        let ocr_task =
+            needs_ocr.then(|| spawn_ocr_task(Arc::clone(crop), Arc::clone(&state), ocr_watch));
+        let vision_prep_task = vision_watch.map(|watch| {
+            spawn_vision_prep_task(
+                Arc::clone(crop),
+                VisionTier::Default,
+                Arc::clone(&state),
+                watch,
+            )
+        });
+        Self {
+            key,
+            state,
+            ocr_task,
+            vision_prep_task,
+            action_tasks: HashMap::new(),
         }
     }
 
-    /// Aborts any other in-flight action tasks so the user's clicked action never competes
-    /// with unused speculative or previously-selected requests on the same AI gateway.
     fn abort_other_actions(&mut self, keep: SnipAction) {
-        let to_abort: Vec<SnipAction> = self
-            .action_tasks
-            .keys()
-            .copied()
-            .filter(|&act| act != keep)
-            .collect();
-        if to_abort.is_empty() {
-            return;
-        }
-        for act in &to_abort {
-            if let Some(handle) = self.action_tasks.remove(act) {
-                handle.abort();
+        self.action_tasks.retain(|action, handle| {
+            if *action == keep {
+                return true;
             }
+            handle.abort();
+            false
+        });
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .actions
+                .retain(|action, slot| *action == keep || matches!(slot, ActionSlot::Ready(_)));
         }
-        if let Ok(mut guard) = self.state.lock() {
-            for act in to_abort {
-                // Keep completed Ok results cached in case the user switches back; clear aborted Running slots.
-                if matches!(guard.actions.get(&act), Some(ActionSlot::Running { .. })) {
-                    guard.actions.remove(&act);
-                }
-            }
+    }
+
+    fn spawn_action_task(
+        &mut self,
+        crop: Arc<CroppedImage>,
+        action: SnipAction,
+        config: &AppConfig,
+        http: &HttpClient,
+        subscriber: Option<ActionSubscriber>,
+    ) {
+        let provider = select_provider(config, action, http.clone());
+        let state = Arc::clone(&self.state);
+        let task = ActionTask {
+            action,
+            crop,
+            kind: resolve_provider_kind(config, action),
+            target_language: self.key.target_language.clone(),
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.actions.insert(
+                action,
+                ActionSlot::Running {
+                    provider_label: provider.name(),
+                    accumulated: String::new(),
+                    last_emit: None,
+                    subscriber,
+                },
+            );
         }
+        let cancel = CancelToken::new();
+        self.action_tasks.insert(action, cancel.clone());
+        std::thread::spawn(move || {
+            let result = task
+                .prepare_action_input(&state, &cancel)
+                .and_then(|input| {
+                    if cancel.is_cancelled() {
+                        return Err(SnipError::ProviderFailed("request cancelled".into()));
+                    }
+                    let on_delta =
+                        build_action_delta_callback(Arc::clone(&state), action, cancel.clone());
+                    provider.process_streaming(input, on_delta, Some(&cancel))
+                });
+            complete_action_slot(&state, action, &cancel, result);
+        });
     }
 }
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
-        self.abort_all();
+        for handle in self
+            .ocr_task
+            .iter()
+            .chain(self.vision_prep_task.iter())
+            .chain(self.action_tasks.values())
+        {
+            handle.abort();
+        }
     }
 }
 
-/// Manages debounced background prefetching during selection settle + live-stream joining +
-/// instant per-region caching for `OCR`, `Translate`, and `Explain Code`.
 pub struct PrefetchManager {
     pending_selection: Option<(PrefetchKey, Instant)>,
     active: Option<ActiveSession>,
@@ -235,9 +284,6 @@ impl PrefetchManager {
         }
     }
 
-    /// Observes the overlay's current settled selection `(rect, doc_revision)`.
-    /// Returns `true` when the selection has been steady long enough (`SETTLE_DEBOUNCE`)
-    /// and needs `start_speculative(...)` called with a fresh crop.
     pub fn observe_overlay_selection(
         &mut self,
         settled: Option<(ScreenRect, u64)>,
@@ -285,13 +331,9 @@ impl PrefetchManager {
 
     pub fn cancel_all(&mut self) {
         self.pending_selection = None;
-        if let Some(mut session) = self.active.take() {
-            session.abort_all();
-        }
+        self.active = None;
     }
 
-    /// Returns the cached pre-encoded `(jpeg, base64, dims)` for the active crop if available,
-    /// allowing follow-up Explain queries to skip JPEG + base64 re-encoding (0ms prep).
     pub fn cached_vision_asset(
         &self,
         rect: ScreenRect,
@@ -309,12 +351,6 @@ impl PrefetchManager {
             .cloned()
     }
 
-    /// Starts speculative background prep for a settled crop:
-    /// 1) Always starts local direct-RGBA Windows OCR (100% offline).
-    /// 2) In BYOK mode, pre-encodes the vision JPEG + base64 locally on CPU (0 network calls,
-    ///    eliminating 2-3x gateway contention from firing speculative LLM requests before click).
-    /// 3) In Free mode with `config.speculative_prefetch`, prefetches lightweight text-only
-    ///    Google Translate once local OCR completes.
     pub fn start_speculative(
         &mut self,
         crop: CroppedImage,
@@ -322,11 +358,10 @@ impl PrefetchManager {
         config: &AppConfig,
         http: &HttpClient,
     ) {
-        let target_language = config.normalized_target_language();
         let key = PrefetchKey {
             rect: crop.screen_rect,
             doc_revision,
-            target_language: target_language.clone(),
+            target_language: config.normalized_target_language(),
         };
         self.pending_selection = None;
 
@@ -335,61 +370,17 @@ impl PrefetchManager {
         }
         self.cancel_all();
 
-        let ocr_watch = WatchSlot::new(None);
-        let preencode_vision = config.has_byok_key();
-        let vision_watch = preencode_vision.then(|| WatchSlot::new(None));
-
-        let state = Arc::new(Mutex::new(SessionState {
-            ocr: Some(OcrSlot::Running {
-                waiters: Vec::new(),
-            }),
-            ocr_watch: ocr_watch.clone(),
-            vision_assets: HashMap::new(),
-            vision_default_watch: vision_watch.clone(),
-            actions: HashMap::new(),
-        }));
-
-        let crop_arc = Arc::new(crop);
-        let ocr_task = Some(spawn_ocr_task(
-            Arc::clone(&crop_arc),
-            Arc::clone(&state),
-            ocr_watch,
-        ));
-        let vision_prep_task = vision_watch.map(|slot| {
-            spawn_vision_prep_task(
-                Arc::clone(&crop_arc),
-                VisionTier::Default,
-                Arc::clone(&state),
-                slot,
-            )
-        });
-
-        let mut action_tasks = HashMap::new();
+        let crop = Arc::new(crop);
+        let mut session =
+            ActiveSession::new(key, &crop, None, HashMap::new(), config.has_byok_key());
         if config.speculative_prefetch
             && resolve_provider_kind(config, SnipAction::Translate) == ProviderKind::Free
         {
-            let translate_handle = spawn_action_task(
-                Arc::clone(&crop_arc),
-                SnipAction::Translate,
-                config.clone(),
-                http.clone(),
-                Arc::clone(&state),
-                None,
-            );
-            action_tasks.insert(SnipAction::Translate, translate_handle);
+            session.spawn_action_task(crop, SnipAction::Translate, config, http, None);
         }
-
-        self.active = Some(ActiveSession {
-            key,
-            state,
-            ocr_task,
-            vision_prep_task,
-            action_tasks,
-        });
+        self.active = Some(session);
     }
 
-    /// Tries to satisfy an `OCR` click from the active prefetched session (0ms if ready,
-    /// or attaches to the already-running OCR task without starting a second one).
     pub fn attach_or_take_ocr(
         &mut self,
         rect: ScreenRect,
@@ -407,188 +398,94 @@ impl PrefetchManager {
         let Ok(mut guard) = session.state.lock() else {
             return OcrAttach::Miss;
         };
-        match guard.ocr.as_mut() {
-            Some(OcrSlot::Ready(res)) => OcrAttach::Ready(res.clone()),
-            Some(OcrSlot::Running { waiters }) => {
-                waiters.push(OcrWaiter {
-                    request_id,
-                    screen_rect: rect,
-                    ui_tx,
-                    egui_slot,
-                });
-                OcrAttach::AttachedRunning
-            }
-            None => OcrAttach::Miss,
+        if let Some(result) = guard.ocr_watch.get() {
+            return OcrAttach::Ready(result);
         }
+        guard.ocr_waiters.push(OcrWaiter {
+            request_id,
+            screen_rect: rect,
+            ui_tx,
+            egui_slot,
+        });
+        OcrAttach::AttachedRunning
     }
 
-    /// Starts or attaches to an action (`Translate` / `ExplainCode`) for the given crop.
-    /// - If cached `Ok(output)` exists for `(rect, doc_revision, target_language)` -> `Ready` (0ms).
-    /// - If already streaming in flight -> `AttachedStreaming` (live takeover with accumulated text).
-    /// - Otherwise -> launches a fresh streaming task (reusing cached OCR + vision JPEG if same crop).
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_or_attach_action(
+    pub(crate) fn dispatch_or_attach_action(
         &mut self,
-        crop: CroppedImage,
+        crop: Arc<CroppedImage>,
         doc_revision: u64,
         action: SnipAction,
         config: &AppConfig,
         http: &HttpClient,
-        request_id: u64,
-        ui_tx: Sender<UiEvent>,
-        egui_slot: EguiContextSlot,
+        subscriber: ActionSubscriber,
     ) -> ActionAttach {
-        let target_language = config.normalized_target_language();
         let key = PrefetchKey {
             rect: crop.screen_rect,
             doc_revision,
-            target_language: target_language.clone(),
+            target_language: config.normalized_target_language(),
         };
 
-        let matches_active = self.active.as_ref().is_some_and(|s| s.key == key);
-        if matches_active {
-            let session = self.active.as_mut().expect("checked");
+        if let Some(session) = self.active.as_mut().filter(|s| s.key == key) {
             session.abort_other_actions(action);
-            if let Ok(mut guard) = session.state.lock() {
-                match guard.actions.get_mut(&action) {
+            if let Ok(mut state) = session.state.lock() {
+                match state.actions.get_mut(&action) {
                     Some(ActionSlot::Ready(Ok(output))) => {
                         let mut out = output.clone();
-                        if out.original_text.is_none()
-                            && let Some(OcrSlot::Ready(Ok(ref ocr_text))) = guard.ocr
-                        {
-                            let trimmed = ocr_text.trim();
-                            if !trimmed.is_empty() {
-                                out.original_text = Some(trimmed.to_string());
-                            }
+                        if out.original_text.is_none() {
+                            out.original_text = state.ocr_watch.ready_text();
                         }
                         return ActionAttach::Ready(out);
                     }
                     Some(ActionSlot::Running {
                         provider_label,
                         accumulated,
-                        subscriber,
+                        subscriber: current,
+                        ..
                     }) => {
-                        *subscriber = Some(ActionSubscriber {
-                            request_id,
-                            action,
-                            ui_tx,
-                            egui_slot,
-                        });
+                        *current = Some(subscriber);
                         return ActionAttach::AttachedStreaming {
-                            provider_label: provider_label.clone(),
+                            provider_label: (*provider_label).to_owned(),
                             text_so_far: accumulated.clone(),
                         };
                     }
                     Some(ActionSlot::Ready(Err(_))) | None => {}
                 }
             }
-
-            let state = Arc::clone(&session.state);
-            let subscriber = ActionSubscriber {
-                request_id,
-                action,
-                ui_tx,
-                egui_slot,
-            };
-            let handle = spawn_action_task(
-                Arc::new(crop),
-                action,
-                config.clone(),
-                http.clone(),
-                state,
-                Some(subscriber),
-            );
-            session.action_tasks.insert(action, handle);
-            return ActionAttach::Miss;
-        }
-
-        let preserved = self.active.as_ref().and_then(|s| {
-            if s.key.rect == rect_of(&crop) && s.key.doc_revision == doc_revision {
-                s.state.lock().ok().map(|g| {
-                    let ocr_ready = match &g.ocr {
-                        Some(OcrSlot::Ready(res)) => Some(res.clone()),
-                        _ => None,
-                    };
-                    (ocr_ready, g.vision_assets.clone())
-                })
-            } else {
-                None
-            }
-        });
-
-        self.cancel_all();
-
-        let ocr_watch = WatchSlot::new(
-            preserved
-                .as_ref()
-                .and_then(|(ocr_ready, _)| ocr_ready.clone()),
-        );
-        let initial_ocr_slot = preserved
-            .as_ref()
-            .and_then(|(ocr_ready, _)| ocr_ready.clone())
-            .map(OcrSlot::Ready);
-        let initial_assets = preserved.map(|(_, assets)| assets).unwrap_or_default();
-
-        let needs_ocr_spawn = initial_ocr_slot.is_none();
-        let state = Arc::new(Mutex::new(SessionState {
-            ocr: Some(initial_ocr_slot.unwrap_or(OcrSlot::Running {
-                waiters: Vec::new(),
-            })),
-            ocr_watch: ocr_watch.clone(),
-            vision_assets: initial_assets,
-            vision_default_watch: None,
-            actions: HashMap::new(),
-        }));
-
-        let crop_arc = Arc::new(crop);
-        let ocr_task = if needs_ocr_spawn {
-            Some(spawn_ocr_task(
-                Arc::clone(&crop_arc),
-                Arc::clone(&state),
-                ocr_watch,
-            ))
+            session.spawn_action_task(crop, action, config, http, Some(subscriber));
         } else {
-            None
-        };
-
-        let subscriber = ActionSubscriber {
-            request_id,
-            action,
-            ui_tx,
-            egui_slot,
-        };
-        let mut action_tasks = HashMap::new();
-        action_tasks.insert(
-            action,
-            spawn_action_task(
-                Arc::clone(&crop_arc),
-                action,
-                config.clone(),
-                http.clone(),
-                Arc::clone(&state),
-                Some(subscriber),
-            ),
-        );
-
-        self.active = Some(ActiveSession {
-            key,
-            state,
-            ocr_task,
-            vision_prep_task: None,
-            action_tasks,
-        });
+            let (ocr, assets) = self
+                .active
+                .as_ref()
+                .filter(|s| s.key.rect == crop.screen_rect && s.key.doc_revision == doc_revision)
+                .and_then(|s| s.state.lock().ok())
+                .map(|mut state| {
+                    (
+                        state.ocr_watch.get(),
+                        std::mem::take(&mut state.vision_assets),
+                    )
+                })
+                .unwrap_or_default();
+            self.cancel_all();
+            let mut session = ActiveSession::new(key, &crop, ocr, assets, false);
+            session.spawn_action_task(crop, action, config, http, Some(subscriber));
+            self.active = Some(session);
+        }
         ActionAttach::Miss
     }
 }
 
-fn rect_of(crop: &CroppedImage) -> ScreenRect {
-    crop.screen_rect
+impl WatchSlot<OcrResult> {
+    fn ready_text(&self) -> Option<String> {
+        let guard = self.inner.0.lock().ok()?;
+        let text = guard.as_ref()?.as_ref().ok()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
 }
 
 fn spawn_ocr_task(
     crop: Arc<CroppedImage>,
-    state: Arc<Mutex<SessionState>>,
-    ocr_watch: WatchSlot<Result<String, String>>,
+    state: SharedState,
+    ocr_watch: WatchSlot<OcrResult>,
 ) -> CancelToken {
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
@@ -602,25 +499,17 @@ fn spawn_ocr_task(
             return;
         }
 
-        ocr_watch.set(res.clone());
-
         let waiters = {
-            if let Ok(mut guard) = state.lock() {
-                let prev = guard.ocr.replace(OcrSlot::Ready(res.clone()));
-                match prev {
-                    Some(OcrSlot::Running { waiters }) => waiters,
-                    _ => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            }
+            let Ok(mut guard) = state.lock() else { return };
+            ocr_watch.set(res);
+            std::mem::take(&mut guard.ocr_waiters)
         };
 
         for waiter in waiters {
             let _ = waiter.ui_tx.send(UiEvent::OcrCopyFinished {
                 request_id: waiter.request_id,
                 screen_rect: waiter.screen_rect,
-                result: res.clone(),
+                result: ocr_watch.get().expect("OCR result was just published"),
             });
             wake_ui(&waiter.egui_slot);
         }
@@ -638,7 +527,7 @@ fn encode_vision_asset_blocking(
         .map_err(|e| e.to_string())?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     Ok(EncodedVisionAsset {
-        jpeg: Arc::new(jpeg),
+        jpeg_len: jpeg.len(),
         b64: Arc::new(b64),
         dims: (w, h),
     })
@@ -647,7 +536,7 @@ fn encode_vision_asset_blocking(
 fn spawn_vision_prep_task(
     crop: Arc<CroppedImage>,
     tier: VisionTier,
-    state: Arc<Mutex<SessionState>>,
+    state: SharedState,
     watch: WatchSlot<Result<EncodedVisionAsset, String>>,
 ) -> CancelToken {
     let cancel = CancelToken::new();
@@ -670,228 +559,160 @@ fn spawn_vision_prep_task(
     cancel
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_action_task(
+struct ActionTask {
     crop: Arc<CroppedImage>,
     action: SnipAction,
-    config: AppConfig,
-    http: HttpClient,
-    state: Arc<Mutex<SessionState>>,
-    initial_subscriber: Option<ActionSubscriber>,
-) -> CancelToken {
-    let provider = select_provider(&config, action, http);
-    let provider_kind = resolve_provider_kind(&config, action);
-    let provider_label = provider.name().to_string();
-    let target_language = config.normalized_target_language();
+    kind: ProviderKind,
+    target_language: String,
+}
 
-    if let Ok(mut guard) = state.lock() {
-        guard.actions.insert(
-            action,
-            ActionSlot::Running {
-                provider_label: provider_label.clone(),
-                accumulated: String::new(),
-                subscriber: initial_subscriber,
-            },
-        );
-    }
-
-    let cancel = CancelToken::new();
-    let cancel_bg = cancel.clone();
-    std::thread::spawn(move || {
-        let (input_res, ocr_watch_opt) = match provider_kind {
+impl ActionTask {
+    fn prepare_action_input(
+        self,
+        state: &SharedState,
+        cancel: &CancelToken,
+    ) -> Result<SnipInput, SnipError> {
+        let watch = state
+            .lock()
+            .map_err(|_| SnipError::OcrFailed("OCR cancelled".into()))?
+            .ocr_watch
+            .clone();
+        match self.kind {
             ProviderKind::Free => {
-                let watch = {
-                    let Ok(guard) = state.lock() else {
-                        return;
-                    };
-                    guard.ocr_watch.clone()
-                };
-                let ocr_result = watch
-                    .wait(&cancel_bg)
-                    .unwrap_or_else(|| Err("OCR cancelled".to_string()));
-                let inp = match ocr_result {
-                    Ok(text) => Ok(SnipInput::from_jpeg(
-                        Vec::new(),
-                        Some(text),
-                        action,
-                        target_language,
-                    )),
-                    Err(err) => Err(SnipError::OcrFailed(err)),
-                };
-                (inp, None)
+                let text = watch
+                    .wait(cancel)
+                    .unwrap_or_else(|| Err("OCR cancelled".into()))
+                    .map_err(SnipError::OcrFailed)?;
+                Ok(SnipInput::from_jpeg(
+                    Vec::new(),
+                    Some(text),
+                    self.action,
+                    self.target_language,
+                ))
             }
             ProviderKind::Byok(_) => {
-                let tier = VisionTier::for_action(action);
-                let (cached_asset, prep_watch) = state
-                    .lock()
-                    .ok()
-                    .map(|g| {
-                        let cached = g.vision_assets.get(&tier).cloned();
-                        let w = if tier == VisionTier::Default && cached.is_none() {
-                            g.vision_default_watch.clone()
-                        } else {
-                            None
-                        };
-                        (cached, w)
-                    })
-                    .unwrap_or((None, None));
+                let asset = self.vision_asset(state, cancel)?;
+                Ok(SnipInput::from_preencoded_jpeg(
+                    asset.b64,
+                    asset.dims,
+                    asset.jpeg_len,
+                    watch.ready_text(),
+                    self.action,
+                    self.target_language,
+                ))
+            }
+        }
+    }
 
-                let asset_res = if let Some(existing) = cached_asset {
-                    Ok(existing)
-                } else if let Some(watch) = prep_watch {
-                    match watch.wait(&cancel_bg) {
-                        Some(Ok(asset)) => Ok(asset),
-                        _ if cancel_bg.is_cancelled() => {
-                            Err(SnipError::ProviderFailed("request cancelled".to_string()))
-                        }
-                        _ => encode_vision_asset_blocking(&crop, tier)
-                            .map_err(SnipError::ProviderFailed),
-                    }
-                } else {
-                    let encoded =
-                        encode_vision_asset_blocking(&crop, tier).map_err(SnipError::ProviderFailed);
-                    if let Ok(ref asset) = encoded
-                        && let Ok(mut guard) = state.lock()
-                    {
-                        guard.vision_assets.insert(tier, asset.clone());
-                    }
-                    encoded
-                };
-
-                let precomputed_ocr = state.lock().ok().and_then(|g| match &g.ocr {
-                    Some(OcrSlot::Ready(Ok(text))) if !text.trim().is_empty() => {
-                        Some(text.trim().to_string())
-                    }
-                    _ => None,
-                });
-                let ow = state.lock().ok().map(|g| g.ocr_watch.clone());
-
-                let inp = asset_res.map(|asset| {
-                    SnipInput::from_jpeg(
-                        asset.jpeg.as_ref().clone(),
-                        precomputed_ocr,
-                        action,
-                        target_language,
-                    )
-                    .with_preencoded_b64(asset.b64, asset.dims)
-                });
-                (inp, ow)
+    fn vision_asset(
+        &self,
+        state: &SharedState,
+        cancel: &CancelToken,
+    ) -> Result<EncodedVisionAsset, SnipError> {
+        let tier = VisionTier::for_action(self.action);
+        let watch = {
+            let state = state
+                .lock()
+                .map_err(|_| SnipError::ProviderFailed("request cancelled".into()))?;
+            if let Some(asset) = state.vision_assets.get(&tier) {
+                return Ok(asset.clone());
+            }
+            if tier == VisionTier::Default {
+                state.vision_default_watch.clone()
+            } else {
+                None
             }
         };
+        if let Some(watch) = watch
+            && let Some(Ok(asset)) = watch.wait(cancel)
+        {
+            return Ok(asset);
+        }
+        if cancel.is_cancelled() {
+            return Err(SnipError::ProviderFailed("request cancelled".into()));
+        }
+        let asset =
+            encode_vision_asset_blocking(&self.crop, tier).map_err(SnipError::ProviderFailed)?;
+        if let Ok(mut state) = state.lock() {
+            state.vision_assets.insert(tier, asset.clone());
+        }
+        Ok(asset)
+    }
+}
 
-        if cancel_bg.is_cancelled() {
+fn build_action_delta_callback(
+    state: SharedState,
+    action: SnipAction,
+    cancel: CancelToken,
+) -> DeltaCallback {
+    Arc::new(move |chunk| {
+        if chunk.is_empty() {
             return;
         }
-
-        let result = match input_res {
-            Ok(input) => {
-                let state_delta = Arc::clone(&state);
-                let label_delta = provider_label.clone();
-                let last_emit = Arc::new(Mutex::new(None::<Instant>));
-                let on_delta = Arc::new(move |chunk: &str| {
-                    if chunk.is_empty() {
-                        return;
-                    }
-                    let should_emit = if let Ok(mut gate) = last_emit.lock() {
-                        let now = Instant::now();
-                        match *gate {
-                            None => {
-                                *gate = Some(now);
-                                true
-                            }
-                            Some(prev)
-                                if now.saturating_duration_since(prev)
-                                    >= STREAM_DELTA_UI_THROTTLE =>
-                            {
-                                *gate = Some(now);
-                                true
-                            }
-                            Some(_) => false,
-                        }
-                    } else {
-                        true
-                    };
-
-                    let notify = if let Ok(mut guard) = state_delta.lock() {
-                        if let Some(ActionSlot::Running {
-                            accumulated,
-                            subscriber,
-                            ..
-                        }) = guard.actions.get_mut(&action)
-                        {
-                            accumulated.push_str(chunk);
-                            if should_emit {
-                                subscriber.as_ref().map(|sub| {
-                                    (
-                                        sub.request_id,
-                                        sub.action,
-                                        sub.ui_tx.clone(),
-                                        Arc::clone(&sub.egui_slot),
-                                        accumulated.clone(),
-                                    )
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    if let Some((request_id, act, tx, slot, full_so_far)) = notify {
-                        let _ = tx.send(UiEvent::ProcessingDelta {
-                            request_id,
-                            action: act,
-                            provider_label: label_delta.clone(),
-                            text: full_so_far,
-                        });
-                        wake_ui(&slot);
-                    }
-                });
-
-                let mut res = provider.process_streaming(input, on_delta, Some(&cancel_bg));
-
-                if let Ok(ref mut out) = res
-                    && out.original_text.is_none()
-                    && let Some(ow) = ocr_watch_opt
-                    && let Some(Ok(text)) = ow.get()
-                {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        out.original_text = Some(trimmed.to_string());
-                    }
-                }
-                res
+        let (sub, event) = {
+            let Ok(mut guard) = state.lock() else { return };
+            if cancel.is_cancelled() {
+                return;
             }
-            Err(err) => Err(err),
-        };
-
-        if cancel_bg.is_cancelled() {
-            return;
-        }
-
-        let subscriber = if let Ok(mut guard) = state.lock() {
-            let prev = guard.actions.insert(action, ActionSlot::Ready(result.clone()));
-            match prev {
-                Some(ActionSlot::Running { subscriber, .. }) => subscriber,
-                _ => None,
+            let Some(ActionSlot::Running {
+                accumulated,
+                subscriber,
+                provider_label,
+                last_emit,
+            }) = guard.actions.get_mut(&action)
+            else {
+                return;
+            };
+            accumulated.push_str(chunk);
+            let now = Instant::now();
+            if last_emit
+                .is_some_and(|prev| now.saturating_duration_since(prev) < STREAM_DELTA_UI_THROTTLE)
+            {
+                return;
             }
-        } else {
-            None
-        };
-
-        if let Some(sub) = subscriber {
-            let _ = sub.ui_tx.send(UiEvent::ProcessingFinished {
+            *last_emit = Some(now);
+            let Some(sub) = subscriber else { return };
+            let event = UiEvent::ProcessingDelta {
                 request_id: sub.request_id,
-                action: sub.action,
-                result,
-            });
-            wake_ui(&sub.egui_slot);
+                action,
+                provider_label: (*provider_label).to_owned(),
+                text: accumulated.clone(),
+            };
+            (sub.clone(), event)
+        };
+        sub.ui.send(event);
+    })
+}
+
+fn complete_action_slot(
+    state: &SharedState,
+    action: SnipAction,
+    cancel: &CancelToken,
+    mut result: ActionResult,
+) {
+    let (sub, result) = {
+        let Ok(mut guard) = state.lock() else { return };
+        if cancel.is_cancelled() {
+            return;
         }
+        if let Ok(out) = &mut result
+            && out.original_text.is_none()
+        {
+            out.original_text = guard.ocr_watch.ready_text();
+        }
+        let Some(ActionSlot::Running { subscriber, .. }) = guard.actions.get_mut(&action) else {
+            return;
+        };
+        let delivery = subscriber.take().map(|sub| (sub, result.clone()));
+        guard.actions.insert(action, ActionSlot::Ready(result));
+        let Some(delivery) = delivery else { return };
+        delivery
+    };
+    sub.ui.send(UiEvent::ProcessingFinished {
+        request_id: sub.request_id,
+        action,
+        result,
     });
-    cancel
 }
 
 #[cfg(test)]
@@ -912,18 +733,11 @@ mod tests {
         let wait1 = mgr.observe_overlay_selection(Some((r1, 0)), "en", t0);
         assert_eq!(wait1, Some(SETTLE_DEBOUNCE));
 
-        let wait2 = mgr.observe_overlay_selection(
-            Some((r1, 0)),
-            "en",
-            t0 + Duration::from_millis(50),
-        );
+        let wait2 =
+            mgr.observe_overlay_selection(Some((r1, 0)), "en", t0 + Duration::from_millis(50));
         assert_eq!(wait2, Some(Duration::from_millis(70)));
 
-        let wait3 = mgr.observe_overlay_selection(
-            Some((r1, 0)),
-            "en",
-            t0 + SETTLE_DEBOUNCE,
-        );
+        let wait3 = mgr.observe_overlay_selection(Some((r1, 0)), "en", t0 + SETTLE_DEBOUNCE);
         assert_eq!(wait3, Some(Duration::ZERO));
 
         let wait4 = mgr.observe_overlay_selection(
@@ -957,7 +771,7 @@ mod tests {
         };
 
         let cfg = AppConfig {
-            speculative_prefetch: false, // test offline local OCR prefetch only
+            speculative_prefetch: false,
             ..Default::default()
         };
         let http = HttpClient::new(None).expect("http");
@@ -1030,7 +844,6 @@ mod tests {
         );
         assert!(session.vision_prep_task.is_some());
 
-        // Wait briefly for local JPEG+base64 prep to populate cache
         let deadline = Instant::now() + Duration::from_secs(3);
         while mgr.cached_vision_asset(rect, 0).is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -1038,7 +851,136 @@ mod tests {
         let asset = mgr
             .cached_vision_asset(rect, 0)
             .expect("cached vision asset ready");
-        assert!(asset.jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(!asset.b64.is_empty());
+        let decoded_jpeg = base64::engine::general_purpose::STANDARD
+            .decode(asset.b64.as_bytes())
+            .expect("valid base64");
+        assert!(decoded_jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_eq!(decoded_jpeg.len(), asset.jpeg_len);
+        let task = ActionTask {
+            crop: Arc::new(CroppedImage {
+                width: 0,
+                height: 0,
+                rgba: vec![],
+                screen_rect: rect,
+            }),
+            action: SnipAction::Translate,
+            kind: resolve_provider_kind(&cfg, SnipAction::Translate),
+            target_language: "en".into(),
+        };
+        let input = task
+            .prepare_action_input(&session.state, &CancelToken::new())
+            .unwrap();
+        assert!(input.image_bytes.is_empty());
+        assert_eq!(input.image_bytes_len, Some(asset.jpeg_len));
+        assert!(Arc::ptr_eq(input.image_b64.as_ref().unwrap(), &asset.b64));
+    }
+
+    #[test]
+    fn streaming_takeover_ignores_cancelled_callbacks_and_caches_completion() {
+        let cfg = AppConfig::default();
+        let http = HttpClient::new(None).unwrap();
+        let rect = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let crop = || CroppedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+            screen_rect: rect,
+        };
+        let key = PrefetchKey {
+            rect,
+            doc_revision: 1,
+            target_language: cfg.normalized_target_language(),
+        };
+        let session = ActiveSession::new(
+            key,
+            &Arc::new(crop()),
+            Some(Ok(" local ".into())),
+            HashMap::new(),
+            false,
+        );
+        let state = Arc::clone(&session.state);
+        let action = SnipAction::Translate;
+        state.lock().unwrap().actions.insert(
+            action,
+            ActionSlot::Running {
+                provider_label: "Test",
+                accumulated: "first".into(),
+                last_emit: None,
+                subscriber: None,
+            },
+        );
+        let mut mgr = PrefetchManager {
+            active: Some(session),
+            pending_selection: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let attach = mgr.dispatch_or_attach_action(
+            Arc::new(crop()),
+            1,
+            action,
+            &cfg,
+            &http,
+            ActionSubscriber {
+                request_id: 7,
+                ui: UiSender::new(tx.clone(), slot.clone()),
+            },
+        );
+        assert!(
+            matches!(attach, ActionAttach::AttachedStreaming { text_so_far, .. } if text_so_far == "first")
+        );
+
+        let old = CancelToken::new();
+        let stale = build_action_delta_callback(Arc::clone(&state), action, old.clone());
+        old.abort();
+        stale("stale");
+        complete_action_slot(&state, action, &old, Err(SnipError::NoTextDetected));
+        assert!(rx.try_recv().is_err());
+        let live = CancelToken::new();
+        let emit = build_action_delta_callback(Arc::clone(&state), action, live.clone());
+        emit(" second");
+        assert!(
+            matches!(rx.try_recv().unwrap(), UiEvent::ProcessingDelta { request_id: 7, text, .. } if text == "first second")
+        );
+        complete_action_slot(
+            &state,
+            action,
+            &live,
+            Ok(SnipOutput {
+                primary_text: "first second".into(),
+                original_text: None,
+                detected_language: None,
+                provider_label: "Test".into(),
+                warning: None,
+                is_markdown: false,
+            }),
+        );
+        let UiEvent::ProcessingFinished {
+            request_id: 7,
+            result: Ok(out),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected completed action")
+        };
+        assert_eq!(out.original_text.as_deref(), Some("local"));
+        let cached = mgr.dispatch_or_attach_action(
+            Arc::new(crop()),
+            1,
+            action,
+            &cfg,
+            &http,
+            ActionSubscriber {
+                request_id: 8,
+                ui: UiSender::new(tx, slot),
+            },
+        );
+        assert!(matches!(cached, ActionAttach::Ready(hit) if hit == out));
     }
 }

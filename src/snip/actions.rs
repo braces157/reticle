@@ -11,22 +11,22 @@ use std::sync::Arc;
 
 pub enum ActionOutcome {
     None,
-    CopiedImage(CroppedImage),
+    CopiedImage(Arc<CroppedImage>),
     Toast {
         title: String,
         message: String,
         is_warning: bool,
     },
-    PinImage(CroppedImage),
-    OpenQuickAsk(CroppedImage),
+    PinImage(Arc<CroppedImage>),
+    OpenQuickAsk(Arc<CroppedImage>),
     ProcessCrop {
-        crop: CroppedImage,
+        crop: Arc<CroppedImage>,
         action: SnipAction,
     },
 }
 
 pub fn execute_snip_command(
-    cropped: CroppedImage,
+    cropped: Arc<CroppedImage>,
     command: SnipCommand,
     config: &AppConfig,
     ocr_request_id: u64,

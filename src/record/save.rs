@@ -1,10 +1,17 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::core::PCWSTR;
+use std::sync::Mutex;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::core::PCWSTR;
+
+/// Serializes read/append/prune access to the fallback discard ledger across background
+/// startup recovery and active recording discard operations.
+static DISCARD_LEDGER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Minimum free disk space required before starting a new recording (100 MiB).
 pub const MIN_FREE_DISK_BYTES: u64 = 100 * 1024 * 1024;
@@ -55,15 +62,8 @@ pub fn check_free_disk_space(dir: &Path) -> Result<u64, String> {
 
     // SAFETY: `wide` is null-terminated and lives for the duration of the call;
     // `free_available` is a valid aligned stack `u64`.
-    unsafe {
-        GetDiskFreeSpaceExW(
-            PCWSTR(wide.as_ptr()),
-            Some(&mut free_available),
-            None,
-            None,
-        )
-    }
-    .map_err(|e| format!("failed to check free disk space for {}: {e}", dir.display()))?;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_available), None, None) }
+        .map_err(|e| format!("failed to check free disk space for {}: {e}", dir.display()))?;
 
     Ok(free_available)
 }
@@ -134,47 +134,287 @@ pub fn finalize_partial_file(partial_path: &Path, final_path: &Path) -> Result<u
     Ok(size)
 }
 
-/// Best-effort deletion of a partial recording file.
-pub fn discard_partial_file(partial_path: &Path) {
-    let _ = fs::remove_file(partial_path);
+/// Deletes a partial recording file, treating `NotFound` as success.
+///
+/// If deletion fails (e.g. sharing violation or permissions), attempts to rename the file outside
+/// Reticle's `.mp4.part` recovery pattern; if rename also fails, writes a sibling `.discarded`
+/// tombstone marker (falling back to a config-dir discard ledger if the recordings directory is
+/// not writable) so startup orphan recovery cleans it up instead of resurrecting it. If marker
+/// persistence also fails, the returned error warns the user explicitly.
+pub fn discard_partial_file(partial_path: &Path) -> Result<(), String> {
+    let ledger = default_discard_ledger_path();
+    discard_partial_file_with_ledger(partial_path, ledger.as_deref().map_err(String::as_str))
 }
 
-/// Scans the recordings directory for orphaned Reticle `.mp4.part` files left by a crash.
-///
-/// Only touches files matching Reticle's `Reticle_YYYYMMDD_HHMMSS[_N].mp4.part` naming pattern:
-/// - Deletes 0-byte empty partials.
-/// - Validates ISO BMFF box structure (`ftyp` + `moov` + at least one complete `moof`/`mdat`
-///   fragment pair) before recovering to a unique `Recovered_<stem>.mp4`.
-/// - Leaves unrelated files and unrecoverable/non-fragmented `.part` files untouched.
-pub fn recover_orphaned_recordings(configured_dir: Option<&str>) -> Vec<PathBuf> {
+fn discard_partial_file_with_ledger(
+    partial_path: &Path,
+    ledger_path: Result<&Path, &str>,
+) -> Result<(), String> {
+    let marker = discard_marker_path(partial_path);
+    match fs::remove_file(partial_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&marker);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(&marker);
+            Ok(())
+        }
+        Err(err) => {
+            let quarantined = quarantine_partial_file(partial_path);
+            if let Some(dst) = quarantined {
+                let _ = fs::remove_file(&marker);
+                return Err(format!(
+                    "Recording discarded, but temporary file could not be deleted ({err}). File remains at {}",
+                    dst.display()
+                ));
+            }
+            let marker_err = fs::write(&marker, b"").err();
+            let ledger_err = match (&marker_err, ledger_path) {
+                (None, _) => None,
+                (Some(_), Ok(ledger)) => append_discard_ledger_entry(ledger, partial_path).err(),
+                (Some(e), Err(path_err)) => Some(format!(
+                    "marker: {e}; fallback ledger unavailable ({path_err})"
+                )),
+            };
+            if let Some(persist_err) = ledger_err {
+                return Err(format!(
+                    "Recording discarded, but temporary file could not be deleted ({err}) or marked discarded ({persist_err}). Delete {} manually so startup recovery does not restore it.",
+                    partial_path.display()
+                ));
+            }
+            Err(format!(
+                "Recording discarded, but temporary file could not be deleted ({err}). File remains at {}",
+                partial_path.display()
+            ))
+        }
+    }
+}
+
+fn discard_marker_path(partial_path: &Path) -> PathBuf {
+    let mut os = partial_path.as_os_str().to_os_string();
+    os.push(".discarded");
+    PathBuf::from(os)
+}
+
+fn default_discard_ledger_path() -> Result<PathBuf, String> {
+    crate::config::primary_config_dir()
+        .map(|dir| dir.join("discarded_partials.txt"))
+        .map_err(|err| format!("resolve discard ledger directory: {err}"))
+}
+
+fn normalize_ledger_key(path: &Path) -> String {
+    crate::clipboard::strip_verbatim_prefix(path).to_ascii_lowercase()
+}
+
+fn append_discard_ledger_entry(ledger_path: &Path, partial_path: &Path) -> Result<(), String> {
+    let _guard = DISCARD_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = ledger_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create ledger dir {}: {e}", parent.display()))?;
+    }
+    let key = normalize_ledger_key(partial_path);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger_path)
+        .map_err(|e| format!("open ledger {}: {e}", ledger_path.display()))?;
+    writeln!(file, "{key}").map_err(|e| format!("write ledger {}: {e}", ledger_path.display()))
+}
+
+fn load_discard_ledger_unlocked(path: &Path) -> Result<HashSet<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(err) => Err(format!("read discard ledger {}: {err}", path.display())),
+    }
+}
+
+fn load_discard_ledger(path: &Path) -> Result<HashSet<String>, String> {
+    let _guard = DISCARD_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    load_discard_ledger_unlocked(path)
+}
+
+fn prune_discard_ledger_entries(ledger_path: &Path, cleaned_keys: &HashSet<String>) {
+    if cleaned_keys.is_empty() {
+        return;
+    }
+    let _guard = DISCARD_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut current = match load_discard_ledger_unlocked(ledger_path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("Skipping discard ledger prune because ledger could not be read: {err}");
+            return;
+        }
+    };
+    let mut changed = false;
+    for key in cleaned_keys {
+        changed |= current.remove(key);
+    }
+    if !changed {
+        return;
+    }
+    if current.is_empty() {
+        let _ = fs::remove_file(ledger_path);
+        return;
+    }
+    let mut sorted: Vec<&str> = current.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut body = sorted.join("\n");
+    body.push('\n');
+    if let Err(err) = crate::config::atomic_write_string(ledger_path, &body) {
+        log::warn!(
+            "Failed to rewrite discard ledger {}: {err}",
+            ledger_path.display()
+        );
+    }
+}
+
+fn quarantine_partial_file(partial_path: &Path) -> Option<PathBuf> {
+    let dst = unique_discarded_path(partial_path)?;
+    fs::rename(partial_path, &dst).ok().map(|()| dst)
+}
+
+fn unique_discarded_path(partial_path: &Path) -> Option<PathBuf> {
+    let base = partial_path
+        .to_str()
+        .and_then(|s| s.strip_suffix(".part"))
+        .map(|prefix| format!("{prefix}.discarded"))
+        .unwrap_or_else(|| format!("{}.discarded", partial_path.display()));
+    let first = PathBuf::from(&base);
+    if !first.exists() {
+        return Some(first);
+    }
+    for n in 1..=999u32 {
+        let candidate = PathBuf::from(format!("{base}.{n}"));
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Lists existing orphaned Reticle `.mp4.part` candidates in the recordings directory without
+/// inspecting file contents. Call this synchronously before any recording can start in the
+/// current process, then pass the snapshot to [`recover_orphaned_candidates`] off-thread.
+pub fn collect_orphaned_partial_candidates(configured_dir: Option<&str>) -> Vec<PathBuf> {
     let Ok(dir) = resolve_recordings_dir(configured_dir) else {
         return Vec::new();
     };
-    recover_orphaned_in_dir(&dir)
+    collect_orphaned_partial_candidates_in_dir(&dir)
 }
 
-fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
+fn collect_orphaned_partial_candidates_in_dir(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
 
-    let mut recovered = Vec::new();
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if !meta.is_file() {
+        if !file_type.is_file() {
             continue;
         }
-
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if parse_reticle_partial_stem(name_str).is_some() {
+            candidates.push(entry.path());
+        }
+    }
+    candidates
+}
+
+/// Recovers or cleans up a pre-collected snapshot of orphaned `.mp4.part` files.
+///
+/// Never re-scans the recordings directory, so newly started live recordings cannot be touched.
+pub fn recover_orphaned_candidates(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let ledger = default_discard_ledger_path();
+    recover_orphaned_candidates_with_ledger(candidates, ledger.as_deref().map_err(String::as_str))
+}
+
+fn recover_orphaned_candidates_with_ledger(
+    candidates: Vec<PathBuf>,
+    ledger_path: Result<&Path, &str>,
+) -> Vec<PathBuf> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let ledger_path = match ledger_path {
+        Ok(path) => path,
+        Err(err) => {
+            // Never recover orphans if the discard ledger location cannot be resolved.
+            log::warn!("Deferring orphan recording recovery: {err}");
+            return Vec::new();
+        }
+    };
+    let ledger = match load_discard_ledger(ledger_path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            // Never recover orphans if discard status cannot be determined.
+            log::warn!("Deferring orphan recording recovery: {err}");
+            return Vec::new();
+        }
+    };
+    let mut cleaned_ledger_keys = HashSet::new();
+    let mut recovered = Vec::new();
+    for path in candidates {
+        let Some(dir) = path.parent() else {
+            continue;
+        };
+        let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let Some(base_stem) = parse_reticle_partial_stem(name_str) else {
             continue;
         };
+
+        // Never resurrect a recording the user explicitly discarded while the file was locked.
+        let marker = discard_marker_path(&path);
+        let key = normalize_ledger_key(&path);
+        let in_ledger = ledger.contains(&key);
+        if marker.is_file() || in_ledger {
+            let cleaned = match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => quarantine_partial_file(&path).is_some(),
+            };
+            if cleaned {
+                if marker.is_file() {
+                    let _ = fs::remove_file(&marker);
+                }
+                if in_ledger {
+                    cleaned_ledger_keys.insert(key);
+                }
+            }
+            continue;
+        }
+
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
 
         if meta.len() == 0 {
             let _ = fs::remove_file(&path);
@@ -208,7 +448,27 @@ fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
         }
     }
 
+    prune_discard_ledger_entries(ledger_path, &cleaned_ledger_keys);
+
     recovered
+}
+
+/// Scans the recordings directory for orphaned Reticle `.mp4.part` files left by a crash.
+///
+/// Only touches files matching Reticle's `Reticle_YYYYMMDD_HHMMSS[_N].mp4.part` naming pattern:
+/// - Deletes 0-byte empty partials.
+/// - Cleans up explicitly discarded partials marked with `.discarded` instead of recovering them.
+/// - Validates ISO BMFF box structure (`ftyp` + `moov` + at least one complete `moof`/`mdat`
+///   fragment pair) before recovering to a unique `Recovered_<stem>.mp4`.
+/// - Leaves unrelated files and unrecoverable/non-fragmented `.part` files untouched.
+#[allow(dead_code)]
+pub fn recover_orphaned_recordings(configured_dir: Option<&str>) -> Vec<PathBuf> {
+    recover_orphaned_candidates(collect_orphaned_partial_candidates(configured_dir))
+}
+
+#[cfg(test)]
+fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
+    recover_orphaned_candidates(collect_orphaned_partial_candidates_in_dir(dir))
 }
 
 /// Parses strictly Reticle-owned partial names: `Reticle_YYYYMMDD_HHMMSS[_1..999].mp4.part`.
@@ -405,14 +665,20 @@ fn salvage_file_prefix(src: &Path, dst: &Path, len: u64) -> Result<(), String> {
 fn unique_output_paths_in_dir(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf), String> {
     let first_final = dir.join(format!("{stem}.mp4"));
     let first_partial = partial_path_for(&first_final);
-    if !first_final.exists() && !first_partial.exists() {
+    if !first_final.exists()
+        && !first_partial.exists()
+        && !discard_marker_path(&first_partial).exists()
+    {
         return Ok((first_partial, first_final));
     }
 
     for idx in 1..=MAX_COLLISION_SUFFIX {
         let final_path = dir.join(format!("{stem}_{idx}.mp4"));
         let partial_path = partial_path_for(&final_path);
-        if !final_path.exists() && !partial_path.exists() {
+        if !final_path.exists()
+            && !partial_path.exists()
+            && !discard_marker_path(&partial_path).exists()
+        {
             return Ok((partial_path, final_path));
         }
     }
@@ -498,7 +764,10 @@ mod tests {
         fs::write(&f0, b"video").unwrap();
         let (p1, f1) = unique_output_paths_in_dir(&dir, stem).expect("second");
         assert_eq!(f1.file_name().unwrap(), "Reticle_20261224_061800_1.mp4");
-        assert_eq!(p1.file_name().unwrap(), "Reticle_20261224_061800_1.mp4.part");
+        assert_eq!(
+            p1.file_name().unwrap(),
+            "Reticle_20261224_061800_1.mp4.part"
+        );
 
         // Block _1 via leftover .mp4.part
         fs::write(&p1, b"partial").unwrap();
@@ -533,8 +802,190 @@ mod tests {
         assert!(finalize_partial_file(&partial_path, &final_path).is_err());
         assert!(!final_path.exists());
 
-        discard_partial_file(&partial_path);
+        discard_partial_file(&partial_path).expect("discard empty partial");
         assert!(!partial_path.exists());
+        discard_partial_file(&partial_path).expect("discard missing partial is ok");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_partial_file_reports_locked_file_and_marker_blocks_startup_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir = make_temp_dir("discard-quarantine");
+        let locked_path = dir.join("Reticle_20260412_120000.mp4.part");
+        let marker_path = discard_marker_path(&locked_path);
+        fs::write(&locked_path, make_valid_fmp4_bytes()).unwrap();
+
+        // Hold an open handle without FILE_SHARE_DELETE to simulate Explorer/AV locking the file.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked_path)
+            .unwrap();
+        let err = discard_partial_file(&locked_path)
+            .expect_err("locked partial file must propagate deletion failure");
+        assert!(
+            err.contains("Reticle_20260412_120000.mp4.part"),
+            "error should report retained file path; got: {err}"
+        );
+        assert!(locked_path.exists());
+        assert!(
+            marker_path.exists(),
+            "failed discard must write tombstone marker so restart cannot recover the file"
+        );
+        drop(lock_handle);
+
+        // Next startup recovery sees the tombstone marker, refuses to resurrect the discarded
+        // recording, and removes both the unlocked partial and its tombstone marker.
+        assert!(
+            recover_orphaned_in_dir(&dir).is_empty(),
+            "startup orphan recovery must never resurrect a locked discarded recording"
+        );
+        assert!(!locked_path.exists());
+        assert!(!marker_path.exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_120000.mp4").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prestartup_candidate_snapshot_ignores_newer_live_partials() {
+        let dir = make_temp_dir("prestartup-snapshot");
+        let old_orphan = dir.join("Reticle_20260412_110000.mp4.part");
+        fs::write(&old_orphan, make_valid_fmp4_bytes()).unwrap();
+
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+
+        // Simulate a new live recording created AFTER startup snapshot, before background recovery runs.
+        let live_partial = dir.join("Reticle_20260412_120000.mp4.part");
+        fs::write(&live_partial, make_valid_fmp4_bytes()).unwrap();
+
+        let recovered = recover_orphaned_candidates(candidates);
+        assert_eq!(
+            recovered,
+            vec![dir.join("Recovered_Reticle_20260412_110000.mp4")]
+        );
+        assert!(
+            live_partial.exists(),
+            "background recovery must never touch a live recording created after startup"
+        );
+        assert!(!dir.join("Recovered_Reticle_20260412_120000.mp4").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_falls_back_to_ledger_when_sibling_marker_fails_and_warns_if_both_fail() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir = make_temp_dir("discard-ledger-fallback");
+        let ledger_path = dir.join("discarded_partials.txt");
+        let locked_path = dir.join("Reticle_20260412_130000.mp4.part");
+        let blocked_marker = discard_marker_path(&locked_path);
+        fs::write(&locked_path, make_valid_fmp4_bytes()).unwrap();
+        // Pre-create a directory at the sibling marker path so `fs::write(&marker, b"")` fails.
+        fs::create_dir_all(&blocked_marker).unwrap();
+
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked_path)
+            .unwrap();
+
+        // Case 1: both sibling marker and fallback ledger fail -> explicit manual-delete warning.
+        let both_failed =
+            discard_partial_file_with_ledger(&locked_path, Err("APPDATA unavailable"))
+                .expect_err("must report marker persistence failure when no ledger available");
+        assert!(
+            both_failed.contains("marked discarded") && both_failed.contains("manually"),
+            "expected explicit marker-failure warning; got: {both_failed}"
+        );
+
+        // Case 2: sibling marker fails, fallback ledger succeeds -> startup recovery honors ledger
+        // and cleans up both the unlocked partial and the ledger file.
+        let ledger_err = discard_partial_file_with_ledger(&locked_path, Ok(&ledger_path))
+            .expect_err("locked discard still reports deletion error");
+        assert!(
+            !ledger_err.contains("marked discarded"),
+            "ledger fallback succeeded so marker-failure warning should not fire; got: {ledger_err}"
+        );
+        assert!(ledger_path.is_file());
+        drop(lock_handle);
+
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+        let recovered = recover_orphaned_candidates_with_ledger(candidates, Ok(&ledger_path));
+        assert!(
+            recovered.is_empty(),
+            "fallback ledger must block startup recovery of discarded recording"
+        );
+        assert!(!locked_path.exists());
+        assert!(
+            !ledger_path.exists(),
+            "ledger file should be removed once all entries are cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_or_unresolved_ledger_defers_recovery_and_prune_preserves_concurrent_entries() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = make_temp_dir("discard-ledger-concurrency");
+        let ledger_path = dir.join("discarded_partials.txt");
+        let old_discard = dir.join("Reticle_20260412_140000.mp4.part");
+        let new_discard = dir.join("Reticle_20260412_150000.mp4.part");
+        fs::write(&old_discard, make_valid_fmp4_bytes()).unwrap();
+        fs::write(&new_discard, make_valid_fmp4_bytes()).unwrap();
+        append_discard_ledger_entry(&ledger_path, &old_discard).unwrap();
+
+        // Case 1: unresolved ledger path (e.g. APPDATA unavailable) -> must defer recovery.
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+        let deferred_unresolved =
+            recover_orphaned_candidates_with_ledger(candidates, Err("APPDATA unavailable"));
+        assert!(
+            deferred_unresolved.is_empty(),
+            "unresolved discard ledger path must defer recovery instead of treating ledger as empty"
+        );
+        assert!(old_discard.exists());
+        assert!(new_discard.exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_140000.mp4").exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_150000.mp4").exists());
+
+        // Case 2: exclusive handle lock (share_mode = 0) prevents reading the ledger -> must defer recovery.
+        let excl = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&ledger_path)
+            .unwrap();
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+        let deferred = recover_orphaned_candidates_with_ledger(candidates, Ok(&ledger_path));
+        assert!(
+            deferred.is_empty(),
+            "unreadable discard ledger must defer recovery instead of treating ledger as empty"
+        );
+        assert!(old_discard.exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_140000.mp4").exists());
+        drop(excl);
+
+        // Case 3: append a concurrent entry and prune ONLY `old_discard`: `new_discard` must survive.
+        append_discard_ledger_entry(&ledger_path, &new_discard).unwrap();
+        let mut cleaned = HashSet::new();
+        cleaned.insert(normalize_ledger_key(&old_discard));
+        prune_discard_ledger_entries(&ledger_path, &cleaned);
+        let remaining = load_discard_ledger(&ledger_path).unwrap();
+        assert!(!remaining.contains(&normalize_ledger_key(&old_discard)));
+        assert!(
+            remaining.contains(&normalize_ledger_key(&new_discard)),
+            "pruning cleaned entries must preserve concurrently appended ledger entries"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

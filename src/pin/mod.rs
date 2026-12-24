@@ -1,3 +1,5 @@
+mod win32;
+
 use crate::capture::CroppedImage;
 use crate::snip::SnipCommand;
 use crate::ui::theme;
@@ -8,16 +10,6 @@ use egui::{
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::HSTRING;
-use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE,
-    LWA_ALPHA, WS_EX_LAYERED,
-};
 
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 4.0;
@@ -26,14 +18,14 @@ const MAX_OPACITY: f32 = 1.0;
 const HUD_DURATION: Duration = Duration::from_millis(1100);
 
 pub struct PinCommandEvent {
-    pub cropped: CroppedImage,
+    pub pin_id: u64,
+    pub cropped: Arc<CroppedImage>,
     pub command: SnipCommand,
 }
 
 struct PinRuntimeState {
-    id: u64,
     title: String,
-    cropped: CroppedImage,
+    cropped: Arc<CroppedImage>,
     texture: TextureHandle,
     base_size: Vec2,
     zoom: f32,
@@ -60,60 +52,7 @@ impl PinRuntimeState {
         )
     }
 
-    fn sync_win32_style(&mut self) {
-        let needs_dwm = !self.dwm_styled;
-        let needs_alpha = (self.opacity - self.applied_opacity).abs() > 0.005;
-        if !needs_dwm && !needs_alpha {
-            return;
-        }
-        let wide_title = HSTRING::from(&self.title);
-        // SAFETY: Finds our own uniquely titled pin viewport window and sets standard DWM / layered alpha attributes.
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(None, &wide_title)
-                && !hwnd.is_invalid()
-            {
-                if needs_dwm {
-                    let corner = DWMWCP_ROUNDSMALL;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        (&raw const corner).cast(),
-                        std::mem::size_of_val(&corner) as u32,
-                    );
-                    let dark_mode: i32 = 1;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE,
-                        (&raw const dark_mode).cast(),
-                        std::mem::size_of_val(&dark_mode) as u32,
-                    );
-                    // Subtle sky/slate border COLORREF (0x00BBGGRR)
-                    let border_color: u32 = 0x00524838;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_BORDER_COLOR,
-                        (&raw const border_color).cast(),
-                        std::mem::size_of_val(&border_color) as u32,
-                    );
-                    self.dwm_styled = true;
-                }
-                if needs_alpha {
-                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                    if (ex_style & WS_EX_LAYERED.0 as i32) == 0 {
-                        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as i32);
-                    }
-                    let alpha = (self.opacity.clamp(MIN_OPACITY, MAX_OPACITY) * 255.0).round() as u8;
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                    self.applied_opacity = self.opacity;
-                }
-            }
-        }
-    }
-
     fn apply_scroll(&mut self, ctx: &egui::Context, scroll_y: f32, shift: bool) {
-        if scroll_y.abs() < 0.1 {
-            return;
-        }
         let steps = if scroll_y > 0.0 { 1.0 } else { -1.0 };
         if shift {
             self.opacity = clamp_opacity(self.opacity + steps * 0.1);
@@ -136,10 +75,225 @@ impl PinRuntimeState {
         self.hud_notice = Some(("100%".to_string(), Instant::now() + HUD_DURATION));
         ctx.request_repaint();
     }
+
+    fn request_close(&mut self, ctx: &egui::Context) {
+        self.close_requested = true;
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        total_pins: usize,
+        push_event: impl Fn(&Arc<CroppedImage>, SnipCommand),
+    ) {
+        self.sync_win32_style();
+        let ctx = ui.ctx();
+        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+            self.request_close(ctx);
+            return;
+        }
+        self.handle_shortcuts(ctx, &push_event);
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+
+                painter.image(
+                    self.texture.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+
+                self.paint_overlay_controls(&painter, rect, &response);
+                self.paint_hud_notice(&painter, rect);
+                response.context_menu(|ui| self.render_context_menu(ui, total_pins, &push_event));
+            });
+    }
+
+    fn handle_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        push_event: impl FnOnce(&Arc<CroppedImage>, SnipCommand),
+    ) {
+        let (command, reset, scroll_y, shift) = ctx.input(|i| {
+            let ctrl = i.modifiers.matches_logically(Modifiers::CTRL);
+            let plain = !ctrl && !i.modifiers.alt;
+            let command = if ctrl && i.key_pressed(Key::C) {
+                Some(SnipCommand::CopyImage)
+            } else if ctrl && i.key_pressed(Key::S) {
+                Some(SnipCommand::SavePng)
+            } else if plain && i.key_pressed(Key::O) {
+                Some(SnipCommand::OcrCopy)
+            } else if plain && i.key_pressed(Key::T) {
+                Some(SnipCommand::Translate)
+            } else {
+                None
+            };
+            (
+                command,
+                i.key_pressed(Key::Num0),
+                i.smooth_scroll_delta.y,
+                i.modifiers.shift,
+            )
+        });
+        if let Some(command) = command {
+            push_event(&self.cropped, command);
+        } else if reset {
+            self.reset_view(ctx);
+        }
+        if scroll_y.abs() > 0.1 {
+            self.apply_scroll(ctx, scroll_y, shift);
+        }
+    }
+
+    fn paint_overlay_controls(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        response: &egui::Response,
+    ) {
+        let ctx = painter.ctx();
+        let hovered = ctx.input(|i| i.pointer.has_pointer());
+        let border_col = if hovered {
+            theme::ACCENT_PICK
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+        };
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(if hovered { 1.5 } else { 1.0 }, border_col),
+            StrokeKind::Inside,
+        );
+
+        let close_btn_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 26.0, rect.top() + 6.0),
+            Vec2::splat(20.0),
+        );
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let over_close = hovered && pointer_pos.is_some_and(|p| close_btn_rect.contains(p));
+
+        if hovered && rect.width() >= 56.0 && rect.height() >= 36.0 {
+            paint_close_button(painter, close_btn_rect.center(), over_close);
+        }
+
+        if over_close {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+            if ctx.input(|i| i.pointer.primary_clicked()) {
+                self.request_close(ctx);
+            }
+        } else {
+            if response.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Grab);
+            }
+            if response.double_clicked() {
+                self.request_close(ctx);
+            } else if response.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+        }
+    }
+
+    fn paint_hud_notice(&mut self, painter: &egui::Painter, rect: Rect) {
+        let Some((ref label, expires)) = self.hud_notice else {
+            return;
+        };
+        if Instant::now() >= expires {
+            self.hud_notice = None;
+            return;
+        }
+        let font = FontId::monospace(11.5);
+        let galley = painter.layout_no_wrap(label.clone(), font, theme::TEXT_PRIMARY);
+        let pad = Vec2::new(7.0, 3.0);
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+            galley.size() + pad * 2.0,
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(15, 15, 15, 236),
+        );
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(10),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill.min + pad, galley, theme::TEXT_PRIMARY);
+        painter
+            .ctx()
+            .request_repaint_after(Duration::from_millis(80));
+    }
+
+    fn render_context_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        total_pins: usize,
+        push_event: impl Fn(&Arc<CroppedImage>, SnipCommand),
+    ) {
+        let action = |ui: &mut egui::Ui, label: &str, command| {
+            if ui.button(label).clicked() {
+                push_event(&self.cropped, command);
+                ui.close();
+            }
+        };
+        action(ui, "Copy Image  (Ctrl+C)", SnipCommand::CopyImage);
+        action(ui, "Save PNG  (Ctrl+S)", SnipCommand::SavePng);
+        ui.separator();
+        action(ui, "OCR Copy Text  (O)", SnipCommand::OcrCopy);
+        action(ui, "Translate  (T)", SnipCommand::Translate);
+        action(ui, "Explain Code", SnipCommand::ExplainCode);
+        ui.separator();
+        if ui.button("Reset Zoom & Opacity  (0)").clicked() {
+            self.reset_view(ui.ctx());
+            ui.close();
+        }
+        if ui.button("Close Pin  (Esc)").clicked() {
+            self.request_close(ui.ctx());
+            ui.close();
+        }
+        if total_pins > 1 && ui.button("Close All Pins").clicked() {
+            self.close_all_requested = true;
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+            ui.close();
+        }
+    }
+}
+
+fn paint_close_button(painter: &egui::Painter, c: Pos2, over_close: bool) {
+    let bg = if over_close {
+        theme::CLOSE_HOVER_BG
+    } else {
+        Color32::from_rgba_unmultiplied(15, 15, 15, 224)
+    };
+    painter.circle_filled(c, 10.0, bg);
+    if !over_close {
+        painter.circle_stroke(
+            c,
+            10.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        );
+    }
+    let r = 3.2;
+    let s = Stroke::new(1.35, theme::TEXT_PRIMARY);
+    painter.line_segment(
+        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+        s,
+    );
 }
 
 impl PinnedSnip {
-    fn new(id: u64, ctx: &egui::Context, cropped: CroppedImage) -> Self {
+    fn new(id: u64, ctx: &egui::Context, cropped: Arc<CroppedImage>) -> Self {
         let ppp = ctx.pixels_per_point().max(1.0);
         let color_image = ColorImage::from_rgba_unmultiplied(
             [cropped.width as usize, cropped.height as usize],
@@ -172,7 +326,6 @@ impl PinnedSnip {
             .with_inner_size(Vec2::new(base_size.x.max(40.0), base_size.y.max(40.0)));
 
         let state = PinRuntimeState {
-            id,
             title,
             cropped,
             texture,
@@ -203,7 +356,7 @@ pub struct PinManager {
 }
 
 impl PinManager {
-    pub fn add_pin(&mut self, ctx: &egui::Context, cropped: CroppedImage) {
+    pub fn add_pin(&mut self, ctx: &egui::Context, cropped: Arc<CroppedImage>) {
         self.next_id = self.next_id.wrapping_add(1);
         let w = cropped.width;
         let h = cropped.height;
@@ -254,14 +407,13 @@ impl PinManager {
         std::mem::take(&mut *queued)
     }
 
-    /// Registers all active pinned screenshots as deferred viewports and returns any user commands.
-    /// Deferred viewports create their native windows via `handle_viewport_output(event_loop, ...)`
-    /// rather than `render_immediate_viewport`, avoiding the eframe 0.37 hidden-root panic.
+    // Immediate viewports panic in eframe 0.37 while the root window is hidden.
     pub fn render_all(&mut self, ctx: &egui::Context) -> Vec<PinCommandEvent> {
         let events = self.drain_pending_events(ctx);
         let total_pins = self.pins.len();
 
         for pin in &self.pins {
+            let pin_id = pin.id;
             let vp_id = pin.viewport_id;
             let builder = pin.builder.clone();
             let state = Arc::clone(&pin.state);
@@ -269,218 +421,19 @@ impl PinManager {
 
             ctx.show_viewport_deferred(vp_id, builder, move |ui, _| {
                 let mut pin = state.lock().unwrap_or_else(|e| e.into_inner());
-                let _pin_id = pin.id;
-                pin.sync_win32_style();
                 let vp_ctx = ui.ctx().clone();
 
-                let push_event = |cropped: &CroppedImage, command: SnipCommand| {
+                pin.render(ui, total_pins, |cropped, command| {
                     pending_events
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(PinCommandEvent {
-                            cropped: cropped.clone(),
+                            pin_id,
+                            cropped: Arc::clone(cropped),
                             command,
                         });
                     vp_ctx.request_repaint_of(ViewportId::ROOT);
-                };
-
-                if vp_ctx.input(|i| i.viewport().close_requested()) {
-                    pin.close_requested = true;
-                    vp_ctx.request_repaint_of(ViewportId::ROOT);
-                    return;
-                }
-
-                let (esc, ctrl_c, ctrl_s, key_o, key_t, key_zero, scroll_y, shift) =
-                    vp_ctx.input(|i| {
-                        let ctrl = i.modifiers.matches_logically(Modifiers::CTRL);
-                        let plain = !ctrl && !i.modifiers.alt;
-                        (
-                            i.key_pressed(Key::Escape),
-                            ctrl && i.key_pressed(Key::C),
-                            ctrl && i.key_pressed(Key::S),
-                            plain && i.key_pressed(Key::O),
-                            plain && i.key_pressed(Key::T),
-                            i.key_pressed(Key::Num0),
-                            i.smooth_scroll_delta.y,
-                            i.modifiers.shift,
-                        )
-                    });
-
-                if esc {
-                    pin.close_requested = true;
-                    vp_ctx.request_repaint_of(ViewportId::ROOT);
-                    return;
-                }
-                if ctrl_c {
-                    push_event(&pin.cropped, SnipCommand::CopyImage);
-                } else if ctrl_s {
-                    push_event(&pin.cropped, SnipCommand::SavePng);
-                } else if key_o {
-                    push_event(&pin.cropped, SnipCommand::OcrCopy);
-                } else if key_t {
-                    push_event(&pin.cropped, SnipCommand::Translate);
-                } else if key_zero {
-                    pin.reset_view(&vp_ctx);
-                }
-
-                if scroll_y.abs() > 0.1 {
-                    pin.apply_scroll(&vp_ctx, scroll_y, shift);
-                }
-
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |ui| {
-                        let rect = ui.max_rect();
-                        let response = ui.allocate_rect(rect, Sense::click_and_drag());
-                        let painter = ui.painter_at(rect);
-
-                        painter.image(
-                            pin.texture.id(),
-                            rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-
-                        // Subtle 1px frame border so pinned shots stay legible over matching backgrounds
-                        let hovered = vp_ctx.input(|i| i.pointer.has_pointer());
-                        let border_col = if hovered {
-                            theme::ACCENT_PICK
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-                        };
-                        painter.rect_stroke(
-                            rect,
-                            0.0,
-                            Stroke::new(if hovered { 1.5 } else { 1.0 }, border_col),
-                            StrokeKind::Inside,
-                        );
-
-                        let close_btn_rect = Rect::from_min_size(
-                            Pos2::new(rect.right() - 26.0, rect.top() + 6.0),
-                            Vec2::splat(20.0),
-                        );
-                        let pointer_pos = vp_ctx.input(|i| i.pointer.hover_pos());
-                        let over_close =
-                            hovered && pointer_pos.is_some_and(|p| close_btn_rect.contains(p));
-
-                        if hovered && rect.width() >= 56.0 && rect.height() >= 36.0 {
-                            let bg = if over_close {
-                                theme::CLOSE_HOVER_BG
-                            } else {
-                                Color32::from_rgba_unmultiplied(15, 15, 15, 224)
-                            };
-                            let c = close_btn_rect.center();
-                            painter.circle_filled(c, 10.0, bg);
-                            if !over_close {
-                                painter.circle_stroke(
-                                    c,
-                                    10.0,
-                                    Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                                    ),
-                                );
-                            }
-                            let r = 3.2;
-                            let s = Stroke::new(1.35, theme::TEXT_PRIMARY);
-                            painter.line_segment(
-                                [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
-                                s,
-                            );
-                            painter.line_segment(
-                                [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
-                                s,
-                            );
-                        }
-
-                        if over_close {
-                            vp_ctx.set_cursor_icon(CursorIcon::PointingHand);
-                            if vp_ctx.input(|i| i.pointer.primary_clicked()) {
-                                pin.close_requested = true;
-                                vp_ctx.request_repaint_of(ViewportId::ROOT);
-                            }
-                        } else {
-                            if response.hovered() {
-                                vp_ctx.set_cursor_icon(CursorIcon::Grab);
-                            }
-                            if response.double_clicked() {
-                                pin.close_requested = true;
-                                vp_ctx.request_repaint_of(ViewportId::ROOT);
-                            } else if response.drag_started_by(egui::PointerButton::Primary) {
-                                vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                            }
-                        }
-
-                        if let Some((ref label, expires)) = pin.hud_notice {
-                            if Instant::now() < expires {
-                                let font = FontId::monospace(11.5);
-                                let galley =
-                                    painter.layout_no_wrap(label.clone(), font, theme::TEXT_PRIMARY);
-                                let pad = Vec2::new(7.0, 3.0);
-                                let pill = Rect::from_min_size(
-                                    Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
-                                    galley.size() + pad * 2.0,
-                                );
-                                painter.rect_filled(
-                                    pill,
-                                    CornerRadius::same(10),
-                                    Color32::from_rgba_unmultiplied(15, 15, 15, 236),
-                                );
-                                painter.rect_stroke(
-                                    pill,
-                                    CornerRadius::same(10),
-                                    Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-                                    ),
-                                    StrokeKind::Inside,
-                                );
-                                painter.galley(pill.min + pad, galley, theme::TEXT_PRIMARY);
-                                vp_ctx.request_repaint_after(Duration::from_millis(80));
-                            } else {
-                                pin.hud_notice = None;
-                            }
-                        }
-
-                        response.context_menu(|ui| {
-                            if ui.button("Copy Image  (Ctrl+C)").clicked() {
-                                push_event(&pin.cropped, SnipCommand::CopyImage);
-                                ui.close();
-                            }
-                            if ui.button("Save PNG  (Ctrl+S)").clicked() {
-                                push_event(&pin.cropped, SnipCommand::SavePng);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("OCR Copy Text  (O)").clicked() {
-                                push_event(&pin.cropped, SnipCommand::OcrCopy);
-                                ui.close();
-                            }
-                            if ui.button("Translate  (T)").clicked() {
-                                push_event(&pin.cropped, SnipCommand::Translate);
-                                ui.close();
-                            }
-                            if ui.button("Explain Code").clicked() {
-                                push_event(&pin.cropped, SnipCommand::ExplainCode);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Reset Zoom & Opacity  (0)").clicked() {
-                                pin.reset_view(&vp_ctx);
-                                ui.close();
-                            }
-                            if ui.button("Close Pin  (Esc)").clicked() {
-                                pin.close_requested = true;
-                                vp_ctx.request_repaint_of(ViewportId::ROOT);
-                                ui.close();
-                            }
-                            if total_pins > 1 && ui.button("Close All Pins").clicked() {
-                                pin.close_all_requested = true;
-                                vp_ctx.request_repaint_of(ViewportId::ROOT);
-                                ui.close();
-                            }
-                        });
-                    });
+                });
             });
         }
 
@@ -499,6 +452,63 @@ pub fn clamp_opacity(o: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_shortcuts_dispatch_the_original_crop_and_reset_the_view() {
+        let ctx = egui::Context::default();
+        let crop = CroppedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![17, 83, 21, 255],
+            screen_rect: crate::capture::ScreenRect {
+                x: -100,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        };
+        let pin = PinnedSnip::new(1, &ctx, Arc::new(crop));
+        let mut state = pin.state.lock().unwrap();
+        state.apply_scroll(&ctx, 1.0, false);
+        state.apply_scroll(&ctx, -1.0, true);
+        for (key, modifiers, expected) in [
+            (Key::C, Modifiers::CTRL, Some(SnipCommand::CopyImage)),
+            (Key::S, Modifiers::CTRL, Some(SnipCommand::SavePng)),
+            (Key::O, Modifiers::NONE, Some(SnipCommand::OcrCopy)),
+            (Key::T, Modifiers::NONE, Some(SnipCommand::Translate)),
+            (Key::T, Modifiers::ALT, None),
+            (Key::Num0, Modifiers::NONE, None),
+        ] {
+            let raw = egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut command = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                state.handle_shortcuts(ui.ctx(), |crop, action| {
+                    assert_eq!(crop.rgba, [17, 83, 21, 255]);
+                    command = Some(action);
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(command, expected);
+            let view = if key == Key::Num0 {
+                (1.0, 1.0)
+            } else {
+                (1.1, 0.9)
+            };
+            assert_eq!((state.zoom, state.opacity), view);
+        }
+    }
 
     #[test]
     fn clamps_zoom_and_opacity_to_safe_bounds() {

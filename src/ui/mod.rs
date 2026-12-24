@@ -12,13 +12,39 @@ use crate::providers::{SnipAction, SnipError, SnipOutput};
 use crate::record::RecordArtifact;
 use crate::snip::SnipMode;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc::Sender};
 
 pub type EguiContextSlot = Arc<OnceLock<egui::Context>>;
 
 pub fn wake_ui(slot: &EguiContextSlot) {
     if let Some(ctx) = slot.get() {
         ctx.request_repaint();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UiSender {
+    pub(crate) tx: Sender<UiEvent>,
+    pub(crate) slot: EguiContextSlot,
+}
+
+impl UiSender {
+    #[cfg(test)]
+    pub(crate) fn new(tx: Sender<UiEvent>, slot: EguiContextSlot) -> Self {
+        Self { tx, slot }
+    }
+
+    pub(crate) fn send(&self, event: UiEvent) {
+        let _ = self.tx.send(event);
+        wake_ui(&self.slot);
+    }
+
+    pub(crate) fn toast(&self, title: &str, message: impl Into<String>, is_warning: bool) {
+        self.send(UiEvent::ShowToast {
+            title: title.into(),
+            message: message.into(),
+            is_warning,
+        });
     }
 }
 
@@ -64,6 +90,11 @@ pub enum UiEvent {
         override_print_screen: bool,
     },
     ShowToast {
+        title: String,
+        message: String,
+        is_warning: bool,
+    },
+    ShowBackgroundToast {
         title: String,
         message: String,
         is_warning: bool,
