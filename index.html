@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reticle: select anything on your Windows screen</title>
+  <meta name="description" content="Freeze your screen, then copy text, translate, mark up, or pin anything on it. Free and open source for Windows." />
+  <meta property="og:title" content="Reticle: select anything on your Windows screen" />
+  <meta property="og:description" content="Freeze your screen, then copy text, translate, mark up, or pin anything on it. Free and open source for Windows." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" href="./favicon.ico" sizes="48x48" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="manifest" href="./site.webmanifest" />
+  <meta name="theme-color" content="#060B10" />
+  <noscript><style>.hero { background: #060b10 url(./scene/station.webp) center bottom / cover; } .hero .sel, .hero .bar, .control, .stage > :not(.talking), .jumps, .try { display: none; } .scenes, .stage { height: auto !important; } .talking { position: static !important; width: auto !important; padding: 80px var(--edge); } .talking ol { gap: 48px; } .caption { grid-area: auto !important; transform: none !important; opacity: 1 !important; visibility: visible !important; }</style></noscript>
+  <script type="module" crossorigin src="./assets/index--H9NF_4V.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-_9JTAhTc.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <a href="./" class="brand" aria-label="Reticle home">
+      <svg viewBox="16 40 872 176" aria-hidden="true">
+        <g transform="translate(16 40) scale(.6875)">
+          <path d="M118 45H42A17 17 0 0 0 25 62V214A17 17 0 0 0 42 231H194A17 17 0 0 0 211 214V138H175A57 57 0 1 1 118 81V45Z" />
+          <path class="snip" d="M138 25H214A17 17 0 0 1 231 42V118H195A57 57 0 0 0 138 61V25Z" />
+        </g>
+        <g transform="translate(-60)">
+          <path fill-rule="evenodd" d="M296 74H340A32 32 0 0 1 351.6 135.8L378.3 182H355L329.6 138H314V182H296V74ZM314 90V122H338A16 16 0 0 0 338 90H314Z" />
+          <path d="M404 74H468V90H422V119H460V135H422V166H468V182H404V74Z" />
+          <path d="M486 74H558V90H531V182H513V90H486V74Z" />
+          <path d="M578 74H596V182H578V74Z" />
+          <path d="M720.1 102H699.8A34 40 0 1 0 699.8 154H720.1A52 56 0 1 1 720.1 102Z" />
+          <path d="M742 74H760V166H800V182H742V74Z" />
+          <path d="M820 74H884V90H838V119H876V135H838V166H884V182H820V74Z" />
+        </g>
+      </svg>
+    </a>
+    <nav aria-label="Main">
+      <a href="#scenes">Features</a>
+      <a href="#privacy">Privacy</a>
+      <a href="https://github.com/braces157/reticle">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section id="hero" class="hero" data-state="loading">
+      <canvas id="scene" class="scene" role="img" aria-label="A commuter train at a rainy station at night, with Japanese signs on its side"></canvas>
+
+      <div class="pitch">
+        <h1 id="headline"><span>Select the</span> <span>unselectable.</span></h1>
+        <div class="pitch-row">
+          <p class="lede">Copy, translate, or pin anything on screen.</p>
+          <div class="cta">
+            <a class="btn btn-white" href="https://github.com/braces157/reticle/releases/latest/download/reticle.exe">Download for Windows</a>
+            <span>Free, 11.4&nbsp;MB</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="sel" class="sel" tabindex="0" role="group" aria-label="Screen selection. Arrow keys move it, W picks the next sign, O reads the text, T translates, P pins, Enter copies.">
+        <span id="sel-size" class="sel-size"></span>
+        <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i>
+        <i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
+      </div>
+
+      <div id="bar" class="bar" role="toolbar" aria-label="Selection actions">
+        <button type="button" data-action="pin" aria-label="Pin" title="Pin to screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></button>
+        <i></i>
+        <button type="button" data-action="text"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</button>
+        <button type="button" data-action="translate"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</button>
+        <i></i>
+        <button type="button" data-action="copy" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button>
+      </div>
+
+      <div id="pop" class="pop" role="region" aria-labelledby="pop-title" aria-live="polite" hidden>
+        <div class="pop-head">
+          <svg class="mark" viewBox="0 0 256 256" aria-hidden="true"><path d="M118 45H42a17 17 0 0 0-17 17v152a17 17 0 0 0 17 17h152a17 17 0 0 0 17-17v-76h-36a57 57 0 1 1-57-57z" /><path class="snip" d="M138 25h76a17 17 0 0 1 17 17v76h-36a57 57 0 0 0-57-57z" /></svg>
+          <strong id="pop-title">Text</strong><span id="pop-note"></span>
+          <button id="pop-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg></button>
+        </div>
+        <div class="pop-body">
+          <div id="pop-body" class="pop-result"></div>
+          <p id="pop-source" class="pop-source" hidden></p>
+        </div>
+        <div class="pop-foot"><button id="pop-copy" type="button" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button></div>
+      </div>
+
+      <div class="control">
+        <button id="toggle" type="button"><kbd>Alt</kbd><kbd>O</kbd><span id="toggle-label">Freeze it</span></button>
+        <p id="hint" role="status">Too fast to read.</p>
+      </div>
+    </section>
+
+    <section id="scenes" class="scenes" data-step="0" aria-labelledby="scenes-title">
+      <h2 id="scenes-title" class="sr">What you can do with Reticle</h2>
+      <div class="stage">
+        <img class="paper" src="./scene/wallpaper.webp" alt="" loading="lazy" />
+        <div class="world" aria-hidden="true">
+          <div class="w video">
+            <div class="wbar"><span>Weeknight ramen, step 3</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <div class="screen"><img src="./scene/cooking.webp" alt="" loading="lazy" />
+              <div class="recipe"><b>Shoyu broth</b><span>Soy sauce, 30 ml</span><span>Chicken stock, 350 ml</span><span>Noodles, 90 seconds</span><span>Egg, 6 min 30 s</span></div>
+              <div class="controls"><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z" /></svg><i></i><small>4:18 / 11:02</small></div>
+            </div>
+          </div>
+          <div class="w game">
+            <div class="wbar"><span>霧の港</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <div class="screen"><img src="./scene/game.webp" alt="" loading="lazy" />
+              <div class="talk"><b>駅員</b><span>最終列車はもう出たよ。</span><span>朝まで待つしかないね。</span></div>
+            </div>
+          </div>
+          <div class="w viewer">
+            <div class="wbar"><span>receipt.pdf</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <div class="receipt">
+              <h4>Harbor Noodle House</h4>
+              <p>12 Pier Road<br />Oct 4, 7:42 PM</p>
+              <dl><dt>Shoyu ramen</dt><dd>$14.50</dd><dt>Miso ramen</dt><dd>$15.00</dd><dt>Gyoza</dt><dd>$6.00</dd><dt>Tax</dt><dd>$2.90</dd></dl>
+              <dl class="total"><dt>Total</dt><dd>$38.40</dd></dl>
+              <p class="card">Visa <span>4000 1234 5678 9010<em class="mosaic"><i style="--c:#8d8d8b;--n:0"></i><i style="--c:#5b5b5a;--n:1"></i><i style="--c:#a9a8a5;--n:2"></i><i style="--c:#6f6e6d;--n:3"></i><i style="--c:#c9c7c3;--n:4"></i><i style="--c:#7d7c7a;--n:5"></i><i style="--c:#4c4c4b;--n:6"></i><i style="--c:#b5b3af;--n:7"></i><i style="--c:#94928f;--n:8"></i><i style="--c:#63625f;--n:9"></i><i style="--c:#a19f9b;--n:10"></i><i style="--c:#d2d0cb;--n:11"></i><i style="--c:#75736f;--n:12"></i><i style="--c:#b0aea9;--n:13"></i><i style="--c:#57564f;--n:14"></i><i style="--c:#8b8986;--n:15"></i><i style="--c:#c0beb9;--n:16"></i><i style="--c:#6a6865;--n:17"></i><i style="--c:#9d9b97;--n:18"></i><i style="--c:#51504e;--n:19"></i><i style="--c:#b9b7b2;--n:20"></i><i style="--c:#807e7b;--n:21"></i><i style="--c:#a5a39f;--n:22"></i><i style="--c:#686663;--n:23"></i><i style="--c:#cbc9c4;--n:24"></i><i style="--c:#74726f;--n:25"></i><i style="--c:#979591;--n:26"></i><i style="--c:#5e5d5b;--n:27"></i><i style="--c:#afada8;--n:28"></i><i style="--c:#898784;--n:29"></i></em></span></p>
+              <p>Thank you!</p>
+              <svg class="marks" viewBox="0 0 384 546"><rect pathLength="1" x="24" y="318" width="336" height="54" rx="3" /><path pathLength="1" d="M176 232C200 246 208 272 200 304m-13-15 13 15 16-12" /></svg>
+            </div>
+          </div>
+          <div class="w sheet">
+            <div class="wbar"><span>October expenses</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <table><thead><tr><th>Date</th><th>Where</th><th>Type</th><th>Amount</th></tr></thead><tbody><tr class=""><td>Oct 3</td><td>Flight to Sendai</td><td>Travel</td><td>$412.00</td></tr><tr class=""><td>Oct 4</td><td>Harbor Inn</td><td>Lodging</td><td>$96.20</td></tr><tr class="typing"><td>Oct 4</td><td>Harbor Noodle House</td><td>Meals</td><td><b>$38.40</b></td></tr><tr class=""><td>Oct 5</td><td>Airport bus</td><td>Travel</td><td>$18.75</td></tr></tbody>
+            <tfoot><tr><td></td><td>Total</td><td></td><td><b class="before">$526.95</b><b class="after">$565.35</b></td></tr></tfoot></table>
+          </div>
+        </div>
+
+        <div class="shot" aria-hidden="true"><span class="sel-size"></span>
+          <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i><i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
+        </div>
+        <div class="held" aria-hidden="true"></div>
+        <div class="scrim"></div>
+
+        <button type="button" class="bar actions" data-ui="bar" data-for="0" data-try aria-label="Try these tools yourself">
+          <span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></svg></span><i></i><span class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>Ask</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></svg>Explain</span><i></i><span class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</span>
+        </button>
+        <div class="pop" data-ui="panel" data-for="0">
+          <div class="pop-head"><svg class="mark" viewBox="0 0 256 256" aria-hidden="true"><path d="M118 45H42a17 17 0 0 0-17 17v152a17 17 0 0 0 17 17h152a17 17 0 0 0 17-17v-76h-36a57 57 0 1 1-57-57z" /><path class="snip" d="M138 25h76a17 17 0 0 1 17 17v76h-36a57 57 0 0 0-57-57z" /></svg><strong>Extracted text</strong><span>5 lines</span></div>
+          <div class="pop-body"><div class="out-text"><p>Shoyu broth</p><p>Soy sauce, 30 ml</p><p>Chicken stock, 350 ml</p><p>Noodles, 90 seconds</p><p>Egg, 6 min 30 s</p></div></div>
+          <div class="pop-foot"><button type="button" class="primary" data-copy-from=".out-text"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button></div>
+        </div>
+        <button type="button" class="bar actions" data-ui="bar" data-for="1" data-try aria-label="Try these tools yourself">
+          <span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></svg></span><i></i><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</span><span class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>Ask</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></svg>Explain</span><i></i><span class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</span>
+        </button>
+        <div class="pop" data-ui="panel" data-for="1">
+          <div class="pop-head"><svg class="mark" viewBox="0 0 256 256" aria-hidden="true"><path d="M118 45H42a17 17 0 0 0-17 17v152a17 17 0 0 0 17 17h152a17 17 0 0 0 17-17v-76h-36a57 57 0 1 1-57-57z" /><path class="snip" d="M138 25h76a17 17 0 0 1 17 17v76h-36a57 57 0 0 0-57-57z" /></svg><strong>Translate</strong><span>Japanese to English</span></div>
+          <div class="pop-body"><div class="pop-result out-game"><p>The last train already left.</p><p>You’ll have to wait until morning.</p></div><p class="pop-source">最終列車はもう出たよ。朝まで待つしかないね。</p></div>
+          <div class="pop-foot"><button type="button" class="primary" data-copy-from=".out-game"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button></div>
+        </div>
+        <button type="button" class="bar rail" data-ui="rail" data-for="2" data-try aria-label="Try the markup tools yourself"><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.2 6.8a2.8 2.8 0 0 0-4-4L3.8 16.2a2 2 0 0 0-.5.8L2 21.4a.5.5 0 0 0 .6.6l4.4-1.3a2 2 0 0 0 .8-.5zM15 5l4 4" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" /></svg></span><span class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18M9 3v18M15 3v18" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16" /></svg></span><i></i><span class="ink"></span></button>
+        <button type="button" class="bar actions" data-ui="bar" data-for="2" data-try aria-label="Try these tools yourself">
+          <span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></svg></span><i></i><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>Ask</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></svg>Explain</span><i></i><span class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</span>
+        </button>
+        <div class="bar recbar" data-ui="top" data-for="4">
+          <span class="live"></span><span class="rec-time" role="timer">00:00</span><i></i>
+          <button type="button" data-rec="pause" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M7 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM14 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z" /></svg><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z" /></svg></button>
+          <button type="button" data-rec="stop" class="stop"><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z" /></svg>Stop</button>
+          <span class="rec-done"><strong>Recording saved</strong><small class="rec-saved"></small></span>
+        </div>
+
+        <div class="talking">
+          <ol>
+          <li class="caption"><h3>Copy text from a paused video.</h3><p>Reads it right on your PC.</p></li>
+          <li class="caption"><h3>Translate the game you’re playing.</h3><p>Free, with no account.</p></li>
+          <li class="caption"><h3>Blur what others shouldn’t see.</h3><p>The blur is saved into the image.</p></li>
+          <li class="caption"><h3>Pin it while you&nbsp;type.</h3><p>It stays above every window.</p></li>
+          <li class="caption"><h3>Record just this&nbsp;part.</h3><p>Coming next, with system sound and your mic.</p></li>
+          </ol>
+          <div class="jumps" role="group" aria-label="Jump to a feature">
+          <button type="button" data-jump>Copy</button>
+          <button type="button" data-jump>Translate</button>
+          <button type="button" data-jump>Mark up</button>
+          <button type="button" data-jump>Pin</button>
+          <button type="button" data-jump>Record</button>
+          </div>
+          <div class="try"><button type="button" class="btn btn-white" data-try>Try it yourself</button><p>This is the next version. It isn’t in the download yet.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <dialog id="try" class="trybox" aria-label="Interactive Reticle demo">
+      <div class="trybox-head"><strong>Reticle, running in your browser</strong><button id="try-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg></button></div>
+      <div class="trybox-stage"><iframe id="try-frame" title="Interactive Reticle demo" allow="clipboard-write"></iframe></div>
+    </dialog>
+
+    <section id="privacy" class="wrap privacy">
+      <h2>What leaves your PC</h2>
+      <div class="ledger">
+        <table>
+          <thead><tr><th scope="col">When you</th><th scope="col">What happens</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Mark up, save, or pin</th><td>These actions run locally.</td></tr>
+            <tr><th scope="row">Read text with Windows OCR</th><td>Text recognition runs locally.</td></tr>
+            <tr><th scope="row">Use free translation</th><td>Google Translate or MyMemory receives the recognized text.</td></tr>
+            <tr><th scope="row">Use your own AI key</th><td>Your chosen AI provider receives the snip.</td></tr>
+          </tbody>
+        </table>
+        <div class="heads-up">
+          <p><strong>Requests start early.</strong> By default, v0.2.0 can request a translation as soon as you select an area, even if you only plan to copy it. With an AI key, it can also send the snip for explanation. To wait until you choose an action, set this in <code>config.json</code>.</p>
+          <div class="cmd"><code>"speculative_prefetch": false</code><button type="button" data-copy="&quot;speculative_prefetch&quot;: false">Copy</button></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="get">
+      <div class="wrap">
+        <div id="last-snip" class="snip-frame">
+          <span class="sel-size" aria-hidden="true"></span>
+          <h2>Your next screenshot is one hotkey away.</h2>
+          <p class="combo"><kbd>Alt</kbd><kbd>O</kbd></p>
+          <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i>
+          <i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
+        </div>
+        <div class="get-bar">
+          <span>Free, 11.4&nbsp;MB, Windows 10 and 11</span>
+          <a class="btn btn-white" href="https://github.com/braces157/reticle/releases/latest/download/reticle.exe">Download</a>
+        </div>
+        <footer>
+          <span>Open source, MIT license</span>
+          <nav aria-label="Footer">
+            <a href="https://github.com/braces157/reticle">Source</a>
+            <a href="https://github.com/braces157/reticle/releases/latest">Release and checksum</a>
+            <a href="https://github.com/braces157/reticle/issues">Report a problem</a>
+          </nav>
+        </footer>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

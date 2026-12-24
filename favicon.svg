@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Reticle</title>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#060607"/>
+  <rect x="10" y="10" width="236" height="236" rx="50" fill="none" stroke="#26262C" stroke-width="4"/>
+  <g id="symbol" transform="translate(38.4, 38.4) scale(0.7)">
+    <path fill="#F5F5F7" d="M115 42 H36 A20 20 0 0 0 16 62 V220 A20 20 0 0 0 36 240 H194 A20 20 0 0 0 214 220 V141 H167 A52 52 0 1 1 115 89 V42 Z"/>
+    <path fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z"/>
+  </g>
+</svg>
