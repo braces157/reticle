@@ -30,7 +30,7 @@
 
 Reticle runs in the Windows system tray. Press **Alt+O** to freeze the desktop and select an area. Press **Enter** to copy it, or use the toolbar below the selection to save, pin, extract text, translate, ask a question, or explain code.
 
-**New in [v0.3.0](https://github.com/braces157/reticle/releases/tag/v0.3.0)** — Record your screen with system and microphone audio, open Quick Ask with `Alt+A`, and manage shortcuts and AI providers in Settings.
+**New in [v0.3.1](https://github.com/braces157/reticle/releases/tag/v0.3.1)** — Reticle now uses the display’s SDR white level and tone maps HDR highlights in screenshots and recordings. This update also fixes shortcut editing, keeps Settings controls accessible on smaller screens, and lets you retry failed Explain follow-ups without losing the conversation.
 
 To upgrade, quit Reticle from the tray, replace `reticle.exe`, and launch the new copy. Your settings stay in your Windows profile. To check the download, run `Get-FileHash .\reticle.exe -Algorithm SHA256` in PowerShell and compare it with `SHA256SUMS.txt` on the release page.
 
