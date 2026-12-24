@@ -403,11 +403,23 @@ pub(crate) fn atomic_write_string(
     Ok(mtime)
 }
 
-pub fn config_dir() -> Result<PathBuf, ConfigError> {
+/// Always resolves to Reticle's primary `%APPDATA%\reticle` directory (independent of whether a
+/// legacy `snip-translate\config.json` exists), so state like the discard ledger never moves when
+/// a user migrates config locations.
+pub fn primary_config_dir() -> Result<PathBuf, ConfigError> {
     let appdata = std::env::var_os("APPDATA").ok_or(ConfigError::MissingAppDataDir)?;
-    let primary = PathBuf::from(&appdata).join("reticle");
-    let legacy = PathBuf::from(appdata).join("snip-translate");
-    if !primary.join("config.json").exists() && legacy.join("config.json").exists() {
+    Ok(PathBuf::from(appdata).join("reticle"))
+}
+
+pub fn config_dir() -> Result<PathBuf, ConfigError> {
+    let primary = primary_config_dir()?;
+    let legacy = primary
+        .parent()
+        .map(|appdata| appdata.join("snip-translate"));
+    if let Some(legacy) = legacy
+        && !primary.join("config.json").exists()
+        && legacy.join("config.json").exists()
+    {
         return Ok(legacy);
     }
     Ok(primary)

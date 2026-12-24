@@ -94,6 +94,11 @@ pub enum UiEvent {
         message: String,
         is_warning: bool,
     },
+    ShowBackgroundToast {
+        title: String,
+        message: String,
+        is_warning: bool,
+    },
     OpenConfigRequested(PathBuf),
     OpenScreenshotsFolder,
     OpenRecordingsFolder,

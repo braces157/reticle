@@ -198,7 +198,7 @@ fn discard_marker_path(partial_path: &Path) -> PathBuf {
 }
 
 fn default_discard_ledger_path() -> Result<PathBuf, String> {
-    crate::config::config_dir()
+    crate::config::primary_config_dir()
         .map(|dir| dir.join("discarded_partials.txt"))
         .map_err(|err| format!("resolve discard ledger directory: {err}"))
 }

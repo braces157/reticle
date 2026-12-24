@@ -182,6 +182,7 @@ pub struct SnipPopupApp {
     quit_pending: bool,
     overlay_vp_registered: bool,
     pending_capture: Option<(SnipMode, Instant)>,
+    pending_background_toast: Option<(String, String, bool)>,
     visible: bool,
     needs_initial_hide: bool,
     dwm_styled: bool,
@@ -229,7 +230,7 @@ impl SnipPopupApp {
                             "Recovered {} orphaned recording(s) at startup",
                             recovered.len()
                         );
-                        let _ = rec_ui_tx.send(UiEvent::ShowToast {
+                        let _ = rec_ui_tx.send(UiEvent::ShowBackgroundToast {
                             title: "Recovered Recording".to_string(),
                             message: format!(
                                 "Recovered {} interrupted recording(s) in your Recordings folder.",
@@ -307,6 +308,7 @@ impl SnipPopupApp {
             quit_pending: false,
             overlay_vp_registered: false,
             pending_capture: None,
+            pending_background_toast: None,
             visible: false,
             needs_initial_hide: true,
             dwm_styled: false,
@@ -350,6 +352,9 @@ impl SnipPopupApp {
         window::set_popup_cloaked(true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         window::restore_foreground_window(self.prev_foreground_hwnd.take());
+        if self.pending_background_toast.is_some() && !self.quit_pending {
+            ctx.request_repaint();
+        }
     }
 
     fn show_popup_at(&mut self, ctx: &egui::Context, pos_logical: Pos2, size_logical: Vec2) {
@@ -511,7 +516,8 @@ impl SnipPopupApp {
                 // never flashes white and mixed-DPI winit logical commands never shift Monitor 2
                 // onto Monitor 1.
                 prepare_overlay_window_cloaked(b);
-                let session = SnipOverlaySession::new(ctx, capture, mode, self.config.record.clone());
+                let session =
+                    SnipOverlaySession::new(ctx, capture, mode, self.config.record.clone());
                 self.snip_overlay = Some(session);
                 let vp = overlay_viewport_id();
                 ctx.send_viewport_cmd_to(vp, ViewportCommand::Visible(true));
@@ -552,6 +558,36 @@ impl SnipPopupApp {
             h,
             total,
         );
+    }
+
+    fn can_show_background_toast_now(&self) -> bool {
+        !self.quit_pending
+            && !self.visible
+            && self.snip_overlay.is_none()
+            && self.pending_capture.is_none()
+            && !self.recorder.is_active()
+    }
+
+    fn show_or_defer_background_toast(
+        &mut self,
+        ctx: &egui::Context,
+        title: String,
+        message: String,
+        is_warning: bool,
+    ) {
+        if self.can_show_background_toast_now() {
+            self.show_toast(ctx, title, message, is_warning, None);
+        } else if !self.quit_pending {
+            self.pending_background_toast = Some((title, message, is_warning));
+        }
+    }
+
+    fn flush_pending_background_toast(&mut self, ctx: &egui::Context) {
+        if self.can_show_background_toast_now()
+            && let Some((title, message, is_warning)) = self.pending_background_toast.take()
+        {
+            self.show_toast(ctx, title, message, is_warning, None);
+        }
     }
 
     fn present_toast(
@@ -710,9 +746,10 @@ impl SnipPopupApp {
             let (outcome, updated_rec) = {
                 let overlay = self.snip_overlay.as_mut().unwrap();
                 let builder = overlay.viewport_builder();
-                let outcome = ctx.show_viewport_immediate(overlay_viewport_id(), builder, |ui, _| {
-                    overlay.ui(ui)
-                });
+                let outcome =
+                    ctx.show_viewport_immediate(overlay_viewport_id(), builder, |ui, _| {
+                        overlay.ui(ui)
+                    });
                 let updated_rec = overlay.take_updated_record_settings();
                 (outcome, updated_rec)
             };
@@ -935,6 +972,11 @@ impl SnipPopupApp {
                         message,
                         is_warning,
                     } => self.show_toast(ctx, title, message, is_warning, None),
+                    ShowBackgroundToast {
+                        title,
+                        message,
+                        is_warning,
+                    } => self.show_or_defer_background_toast(ctx, title, message, is_warning),
                     OpenConfigRequested(path) => window::open_path_in_shell(&path),
                     OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
                     OpenRecordingsFolder => self.open_recordings_folder(ctx),
@@ -1170,8 +1212,15 @@ impl SnipPopupApp {
 
         let pin_events = self.pins.render_all(&ctx);
         for ev in pin_events {
-            self.execute_cropped_command(&ctx, ev.cropped, ev.command, PIN_REVISION_BIT | ev.pin_id);
+            self.execute_cropped_command(
+                &ctx,
+                ev.cropped,
+                ev.command,
+                PIN_REVISION_BIT | ev.pin_id,
+            );
         }
+
+        self.flush_pending_background_toast(&ctx);
 
         if !self.visible {
             if self.needs_initial_hide {
@@ -1456,10 +1505,8 @@ mod tests {
 
     #[test]
     fn persist_record_settings_syncs_external_proxy_changes() {
-        let dir = std::env::temp_dir().join(format!(
-            "reticle-record-merge-proxy-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("reticle-record-merge-proxy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
@@ -1499,10 +1546,8 @@ mod tests {
 
     #[test]
     fn startup_does_not_mask_external_edit_made_before_with_context() {
-        let dir = std::env::temp_dir().join(format!(
-            "reticle-startup-mtime-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("reticle-startup-mtime-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
@@ -1637,7 +1682,10 @@ mod tests {
             user_edited: false,
             is_formatted_view: false,
         };
-        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("502 Bad Gateway".into())));
+        app.apply_ai_ocr_final(
+            &ctx,
+            Err(SnipError::ProviderFailed("502 Bad Gateway".into())),
+        );
         assert!(matches!(
             &app.content,
             PopupContent::Toast {
@@ -1726,7 +1774,10 @@ mod tests {
             user_edited: false,
             is_formatted_view: false,
         };
-        app.apply_ai_ocr_final(&ctx, Err(SnipError::ProviderFailed("503 Unavailable".into())));
+        app.apply_ai_ocr_final(
+            &ctx,
+            Err(SnipError::ProviderFailed("503 Unavailable".into())),
+        );
         app.present_ocr_result(&ctx, rect, 11, Ok(String::new()));
         assert!(matches!(
             &app.content,
@@ -1847,5 +1898,65 @@ mod tests {
             !root_cmds.contains(&ViewportCommand::Visible(false)),
             "expected ready toast startup not to emit Visible(false); got {root_cmds:?}"
         );
+    }
+
+    #[test]
+    fn background_recovery_toast_defers_while_quick_ask_is_open_and_flushes_on_close() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<UiEvent>();
+        let slot = Arc::new(OnceLock::new());
+        let _ = slot.set(ctx.clone());
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            AppConfig::default(),
+            std::env::temp_dir().join("reticle-bg-toast-test-config.json"),
+            tx.clone(),
+            rx,
+            slot,
+            TrayController::noop(),
+        );
+
+        app.open_quick_ask_standalone(&ctx);
+        if let PopupContent::QuickAsk(state) = &mut app.content {
+            state.draft = "unsent prompt draft".to_string();
+            state.is_streaming = true;
+        }
+        let abort_token = crate::http::CancelToken::new();
+        app.active_ask_abort = Some(abort_token.clone());
+
+        tx.send(UiEvent::ShowBackgroundToast {
+            title: "Recovered Recording".to_string(),
+            message: "Recovered 1 interrupted recording(s) in your Recordings folder.".to_string(),
+            is_warning: false,
+        })
+        .unwrap();
+        app.process_events(&ctx);
+
+        assert!(
+            !abort_token.is_cancelled(),
+            "background recovery toast must not cancel an active Quick Ask request"
+        );
+        assert!(
+            matches!(
+                &app.content,
+                PopupContent::QuickAsk(state) if state.draft == "unsent prompt draft" && state.is_streaming
+            ),
+            "background recovery toast must preserve active Quick Ask state"
+        );
+        assert!(app.pending_background_toast.is_some());
+
+        // Closing Quick Ask and running the next frame flushes the deferred recovery toast.
+        app.hide_popup(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+        frame.textures_delta.clear();
+        assert!(app.pending_background_toast.is_none());
+        assert!(app.visible);
+        assert!(matches!(
+            &app.content,
+            PopupContent::Toast {
+                kind: ToastKind::Notice { title, is_warning: false, .. },
+                ..
+            } if title == "Recovered Recording"
+        ));
     }
 }
