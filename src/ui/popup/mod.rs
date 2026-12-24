@@ -280,16 +280,16 @@ impl SnipPopupApp {
         }
         let http = build_http_client(config.effective_proxy().as_deref());
 
-        let config_mtime = std::fs::metadata(&config_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        // Leave `config_mtime` unset until `SnipPopupApp` reads or writes `config.json` itself,
+        // so any external edit made between `main.rs` startup load and UI initialization is
+        // reconciled on the next `reload_config_if_modified()` rather than masked.
         let recorder = RecordController::new();
         let record_hud = RecordHudViewport::new(recorder.snapshot());
 
         Self {
             config,
             config_path,
-            config_mtime,
+            config_mtime: None,
             ui: UiSender {
                 tx: ui_tx,
                 slot: egui_slot,
@@ -1493,6 +1493,45 @@ mod tests {
             "live HttpClient must be rebuilt when merged config contains a proxy change"
         );
         assert!(!app.record_settings_dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_does_not_mask_external_edit_made_before_with_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "reticle-startup-mtime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let loaded_at_boot = AppConfig::default();
+        loaded_at_boot.save_to(&cfg_path).unwrap();
+
+        // External edit lands on disk after `main.rs` loaded `loaded_at_boot`, BEFORE `with_context`.
+        let mut edited = loaded_at_boot.clone();
+        edited.proxy = Some("http://127.0.0.1:8899".into());
+        edited.save_to(&cfg_path).unwrap();
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            loaded_at_boot,
+            cfg_path,
+            tx,
+            rx,
+            Arc::default(),
+            TrayController::noop(),
+        );
+        app.reload_config_if_modified();
+
+        assert_eq!(app.config.proxy.as_deref(), Some("http://127.0.0.1:8899"));
+        assert!(
+            app.http.has_http_proxy("127.0.0.1:8899"),
+            "startup reload must reconcile edits made before UI initialization"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
