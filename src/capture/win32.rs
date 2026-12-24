@@ -371,7 +371,15 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
         let _ = GdiFlush();
         let _ = SelectObject(mem_dc_guard.0, prev_obj);
         let byte_len = (width as usize) * (height as usize) * 4;
-        let bgra = std::slice::from_raw_parts(bits, byte_len).to_vec();
+        let mut bgra = std::slice::from_raw_parts(bits, byte_len).to_vec();
+
+        super::hdr::replace_hdr_monitors_in_virtual_bgra(
+            origin_x,
+            origin_y,
+            width,
+            height,
+            &mut bgra,
+        );
 
         Ok(VirtualScreenCapture {
             origin_x,
