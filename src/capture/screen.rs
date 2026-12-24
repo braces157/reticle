@@ -459,13 +459,22 @@ mod tests {
         );
 
         let big_rgba: Vec<u8> = (0..16)
-            .flat_map(|i| [(i * 15) as u8, (i * 9) as u8, (255 - i * 10) as u8, (i * 16) as u8])
+            .flat_map(|i| {
+                [
+                    (i * 15) as u8,
+                    (i * 9) as u8,
+                    (255 - i * 10) as u8,
+                    (i * 16) as u8,
+                ]
+            })
             .collect();
         let src = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(4, 4, &big_rgba).unwrap();
         let resized = resize(&src, 2, 2, FilterType::Triangle);
         let resized_rgb: Vec<u8> = resized
             .as_raw()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| &px[..3])
             .copied()
             .collect();

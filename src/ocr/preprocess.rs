@@ -236,7 +236,7 @@ fn exact_bgra_pixels_and_quiet_zone_for_every_pass() {
         expected[41 * 82 + 40..41 * 82 + 42].copy_from_slice(&interior[2..]);
         let actual = build_preprocessed_bgra(&rgba, 2, 2, mode);
         assert_eq!(actual.len(), expected.len() * 4);
-        for (i, (pixel, want)) in actual.chunks_exact(4).zip(expected).enumerate() {
+        for (i, (&pixel, want)) in actual.as_chunks::<4>().0.iter().zip(expected).enumerate() {
             assert_eq!(pixel, want, "pixel {i}");
         }
     }

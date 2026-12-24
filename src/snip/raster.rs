@@ -600,7 +600,12 @@ mod tests {
     fn text_mask_clips_at_crop_edges_and_skips_faint_samples() {
         let mut crop = solid_crop(3, 1, BLACK);
         let mut mask = vec![0; 5 * 3 * 4];
-        for (pixel, value) in mask[20..40].chunks_exact_mut(4).zip([255, 5, 6, 128, 255]) {
+        for (pixel, value) in mask[20..40]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([255, 5, 6, 128, 255])
+        {
             pixel[2] = value;
         }
         blend_text_mask(&mut crop, &mask, 5, -1, -1, [255, 255, 255, 150]);
