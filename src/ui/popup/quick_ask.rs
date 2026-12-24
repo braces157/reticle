@@ -188,6 +188,33 @@ impl QuickAskState {
     }
 }
 
+fn archive_followup(turns: &mut Vec<AskTurn>, answer: &str, question: &str) -> String {
+    if answer.is_empty() && turns.last().is_some_and(|turn| turn.role == AskRole::User) {
+        // A retry replaces the unanswered question instead of duplicating it.
+        turns.pop();
+    } else {
+        turns.push(AskTurn {
+            role: AskRole::Assistant,
+            text: answer.into(),
+            attachment: None,
+        });
+    }
+    let previous = turns
+        .iter()
+        .map(|turn| match turn.role {
+            AskRole::User => format!("Question: {}", turn.text),
+            AskRole::Assistant => format!("Answer: {}", turn.text),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    turns.push(AskTurn {
+        role: AskRole::User,
+        text: question.into(),
+        attachment: None,
+    });
+    previous
+}
+
 impl SnipPopupApp {
     pub(crate) fn abort_active_ask(&mut self) {
         if let Some(handle) = self.active_ask_abort.take() {
@@ -269,29 +296,22 @@ impl SnipPopupApp {
 
     pub(crate) fn submit_explain_followup(&mut self, ctx: &egui::Context) {
         let question = self.followup_input.trim().to_string();
-        if question.is_empty() {
+        if question.is_empty() || self.content.is_streaming() {
             return;
         }
         let Some((crop, doc_revision)) = self.last_crop.clone() else {
             return;
         };
-        self.followup_input.clear();
-
         if !self.config.has_byok_key() {
-            self.show_toast(
-                ctx,
-                "BYOK API Key Required",
-                "Configure a Gemini or OpenAI-compatible API key in config.json to ask follow-up questions.",
-                true,
-                Some(crop.screen_rect),
-            );
+            self.open_ai_settings(ctx);
             return;
         }
-
-        let previous = match &self.content {
-            PopupContent::Result { output, .. } => output.primary_text.as_str(),
-            _ => "",
+        let PopupContent::Result { output, .. } = &self.content else {
+            return;
         };
+        let label = output.provider_label.clone();
+        self.followup_input.clear();
+        let previous = archive_followup(&mut self.explain_history, &output.primary_text, &question);
         let target_lang = self.config.normalized_target_language();
         let prompt = format!(
             "You are a sharp senior software engineer answering a follow-up question in `{target_lang}` using concise GitHub-flavored Markdown about this code screenshot.\n\n\
@@ -302,9 +322,7 @@ impl SnipPopupApp {
         self.abort_active_ask();
         let req_id = self.request_id;
         self.active_action = SnipAction::ExplainCode;
-        self.content = PopupContent::Loading {
-            action: SnipAction::ExplainCode,
-        };
+        self.set_stream_result(SnipAction::ExplainCode, label, String::new());
 
         let provider = ByokAiProvider::new(self.http.clone(), self.config.ai_provider.clone());
         let provider_label = provider.label();
@@ -432,10 +450,7 @@ impl SnipPopupApp {
 
         if !self.config.has_byok_key() {
             if let PopupContent::QuickAsk(state) = &mut self.content {
-                state.error = Some(
-                    "Quick AI Ask requires a Gemini or OpenAI-compatible API key in config.json."
-                        .to_string(),
-                );
+                state.error = Some("Add an API key in Settings to use Ask.".to_string());
                 state.needs_input_focus = true;
             }
             ctx.request_repaint();
@@ -516,4 +531,14 @@ mod tests {
         );
         assert_eq!(stream.append("d", start + Duration::from_millis(31)), None);
     }
+}
+
+#[test]
+fn retry_reuses_failed_question_without_duplicating_turns() {
+    let mut turns = Vec::new();
+    archive_followup(&mut turns, "original", "first?");
+    let first = archive_followup(&mut turns, "answer", "second?");
+    assert_eq!(first, "Answer: original\nQuestion: first?\nAnswer: answer");
+    assert_eq!(archive_followup(&mut turns, "", "second?"), first);
+    assert_eq!(turns.len(), 4);
 }

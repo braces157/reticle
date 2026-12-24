@@ -2,7 +2,7 @@ use super::{PinRuntimeState, clamp_opacity};
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
+    DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWL_EXSTYLE, GetWindowLongW, LWA_ALPHA, SetLayeredWindowAttributes,
@@ -24,7 +24,8 @@ impl PinRuntimeState {
                 && !hwnd.is_invalid()
             {
                 if needs_dwm {
-                    let corner = DWMWCP_ROUNDSMALL;
+                    // Matches `.pinshot { border-radius: 8px }` in Reticle-Design-Preview.html.
+                    let corner = DWMWCP_ROUND;
                     let _ = DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -38,7 +39,8 @@ impl PinRuntimeState {
                         (&raw const dark_mode).cast(),
                         std::mem::size_of_val(&dark_mode) as u32,
                     );
-                    let border_color: u32 = 0x00524838;
+                    // Neutral dark outer rim matching shared tool window styling (0x00BBGGRR: RGB 36,36,41).
+                    let border_color: u32 = 0x00292424;
                     let _ = DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_BORDER_COLOR,

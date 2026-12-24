@@ -1,4 +1,4 @@
-use crate::capture::{ScreenRect, WindowCandidate, MIN_SNIP_SIZE};
+use crate::capture::{MIN_SNIP_SIZE, ScreenRect, WindowCandidate};
 use egui::{Pos2, Rect, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,13 +137,31 @@ impl ResizeHandle {
         let cx = rect.x + rect.width / 2;
         let cy = rect.y + rect.height / 2;
         match self {
-            Self::Nw => ScreenPt { x: rect.x, y: rect.y },
+            Self::Nw => ScreenPt {
+                x: rect.x,
+                y: rect.y,
+            },
             Self::N => ScreenPt { x: cx, y: rect.y },
-            Self::Ne => ScreenPt { x: rect.right(), y: rect.y },
-            Self::E => ScreenPt { x: rect.right(), y: cy },
-            Self::Se => ScreenPt { x: rect.right(), y: rect.bottom() },
-            Self::S => ScreenPt { x: cx, y: rect.bottom() },
-            Self::Sw => ScreenPt { x: rect.x, y: rect.bottom() },
+            Self::Ne => ScreenPt {
+                x: rect.right(),
+                y: rect.y,
+            },
+            Self::E => ScreenPt {
+                x: rect.right(),
+                y: cy,
+            },
+            Self::Se => ScreenPt {
+                x: rect.right(),
+                y: rect.bottom(),
+            },
+            Self::S => ScreenPt {
+                x: cx,
+                y: rect.bottom(),
+            },
+            Self::Sw => ScreenPt {
+                x: rect.x,
+                y: rect.bottom(),
+            },
             Self::W => ScreenPt { x: rect.x, y: cy },
         }
     }
@@ -183,9 +201,9 @@ impl OverlayStage {
     pub fn selection_rect(&self) -> Option<ScreenRect> {
         match *self {
             Self::Idle => None,
-            Self::Selecting { anchor, current } => {
-                Some(ScreenRect::from_points(anchor.x, anchor.y, current.x, current.y))
-            }
+            Self::Selecting { anchor, current } => Some(ScreenRect::from_points(
+                anchor.x, anchor.y, current.x, current.y,
+            )),
             Self::Adjusting { rect, .. } => Some(rect),
         }
     }
@@ -350,75 +368,159 @@ pub fn monitor_under_point(
     }
 }
 
-/// Computes top-center position for the capture-mode switcher bar on `monitor_logical` (16px from top).
-pub fn compute_mode_bar_pos(monitor_logical: Rect, bar_size: Vec2) -> Pos2 {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayChrome {
+    pub top: f32,
+    pub min: f32,
+    pub max: f32,
+    pub over: bool,
+    pub low: bool,
+}
+
+/// Computes mode-bar vertical position and safe vertical bounds matching Reticle-Design-Preview.html.
+/// Normally the mode bar sits 12px from the top edge. If the selection's top edge overlaps it,
+/// the bar moves to the bottom edge (`low = true`), or tucks inside the top of tall selections.
+pub fn compute_overlay_chrome(sel_logical: Option<Rect>, monitor_logical: Rect) -> OverlayChrome {
+    let Some(r) = sel_logical else {
+        return OverlayChrome {
+            top: monitor_logical.top() + 12.0,
+            min: monitor_logical.top() + 64.0,
+            max: monitor_logical.bottom() - 8.0,
+            over: false,
+            low: false,
+        };
+    };
+    let cx = monitor_logical.center().x;
+    let over = r.left() < cx + 290.0 && r.right() > cx - 290.0;
+    if !over || r.top() >= monitor_logical.top() + 68.0 {
+        return OverlayChrome {
+            top: monitor_logical.top() + 12.0,
+            min: monitor_logical.top() + 64.0,
+            max: monitor_logical.bottom() - 8.0,
+            over,
+            low: false,
+        };
+    }
+    if r.bottom() <= monitor_logical.bottom() - 172.0 {
+        return OverlayChrome {
+            top: monitor_logical.bottom() - 54.0,
+            min: monitor_logical.top() + 8.0,
+            max: monitor_logical.bottom() - 62.0,
+            over,
+            low: true,
+        };
+    }
+    OverlayChrome {
+        top: r.top() + 16.0,
+        min: r.top() + 68.0,
+        max: monitor_logical.bottom() - 8.0,
+        over,
+        low: false,
+    }
+}
+
+/// Computes top-center position for the mode bar using `compute_overlay_chrome`.
+pub fn compute_mode_bar_pos_for_chrome(
+    monitor_logical: Rect,
+    bar_size: Vec2,
+    chrome: OverlayChrome,
+) -> Pos2 {
     let margin = 8.0;
     let min_x = monitor_logical.left() + margin;
     let max_x = (monitor_logical.right() - bar_size.x - margin).max(min_x);
     let x = (monitor_logical.center().x - bar_size.x * 0.5).clamp(min_x, max_x);
-    let y = (monitor_logical.top() + 16.0)
-        .min((monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin));
+    let y = chrome.top.clamp(
+        monitor_logical.top() + margin,
+        (monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin),
+    );
     Pos2::new(x, y)
 }
 
-/// Computes top-right Actions Bar position:
-/// 1) 8px above selection, right-aligned with `sel_logical.right()`,
-/// 2) Flips 8px below selection if clipped at monitor top,
-/// 3) Docks inside top-right if selection spans full monitor height.
-pub fn compute_actions_bar_pos(
+/// Computes bottom-edge actions bar position matching preview `belowTop(r, h)`:
+/// below selection (`+10`), else above (`-36 - h` to clear dims tag), else inside bottom edge (`-10 - h`).
+pub fn compute_actions_bar_below_pos(
     sel_logical: Rect,
     bar_size: Vec2,
     monitor_logical: Rect,
+    chrome: OverlayChrome,
+    min_x_override: Option<f32>,
 ) -> Pos2 {
-    let gap = 8.0;
-    let margin = 8.0;
-
-    let above_y = sel_logical.top() - gap - bar_size.y;
-    let below_y = sel_logical.bottom() + gap;
-
-    let y = if above_y >= monitor_logical.top() + margin {
-        above_y
-    } else if below_y + bar_size.y <= monitor_logical.bottom() - margin {
-        below_y
+    let below = sel_logical.bottom() + 10.0;
+    let y = if below + bar_size.y <= chrome.max {
+        below.max(chrome.min)
+    } else if sel_logical.top() - 36.0 - bar_size.y >= chrome.min {
+        sel_logical.top() - 36.0 - bar_size.y
     } else {
-        (sel_logical.top() + 12.0).clamp(
-            monitor_logical.top() + margin,
-            (monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin),
-        )
+        (sel_logical.bottom() - 10.0 - bar_size.y)
+            .clamp(chrome.min, (chrome.max - bar_size.y).max(chrome.min))
     };
 
-    let min_x = monitor_logical.left() + margin;
-    let max_x = (monitor_logical.right() - bar_size.x - margin).max(min_x);
-    let x = (sel_logical.right() - bar_size.x).clamp(min_x, max_x);
-    Pos2::new(x, y)
-}
-
-/// Computes bottom-center Drawing Tools Bar position:
-/// 1) Centered horizontally 12px below `sel_logical.bottom()`,
-/// 2) Docks inside bottom-center if clipped at monitor bottom (or flips above if actions bar took below).
-pub fn compute_draw_bar_pos(
-    sel_logical: Rect,
-    bar_size: Vec2,
-    monitor_logical: Rect,
-    actions_below: bool,
-) -> Pos2 {
-    let gap = 12.0;
     let margin = 8.0;
-
-    let below_y = sel_logical.bottom() + gap;
-    let y = if !actions_below && below_y + bar_size.y <= monitor_logical.bottom() - margin {
-        below_y
-    } else {
-        (sel_logical.bottom() - bar_size.y - gap).clamp(
-            monitor_logical.top() + margin,
-            (monitor_logical.bottom() - bar_size.y - margin).max(monitor_logical.top() + margin),
-        )
-    };
-
-    let min_x = monitor_logical.left() + margin;
-    let max_x = (monitor_logical.right() - bar_size.x - margin).max(min_x);
+    let max_x =
+        (monitor_logical.right() - bar_size.x - margin).max(monitor_logical.left() + margin);
+    let min_x = min_x_override
+        .unwrap_or(monitor_logical.left() + margin)
+        .clamp(monitor_logical.left() + margin, max_x);
     let x = (sel_logical.center().x - bar_size.x * 0.5).clamp(min_x, max_x);
     Pos2::new(x, y)
+}
+
+/// Separate the actual painted controls after the monitor edge has limited horizontal placement.
+pub fn avoid_draw_rail(
+    mut pos: Pos2,
+    size: Vec2,
+    rail: Rect,
+    monitor: Rect,
+    chrome: OverlayChrome,
+) -> Pos2 {
+    if !rail.expand(4.).intersects(Rect::from_min_size(pos, size)) {
+        return pos;
+    }
+    let above = rail.top() - 8. - size.y;
+    let below = rail.bottom() + 8.;
+    if below + size.y <= chrome.max && (above < chrome.min || pos.y >= rail.center().y) {
+        pos.y = below;
+    } else if above >= chrome.min {
+        pos.y = above;
+    } else if rail.left() - size.x - 8. >= monitor.left() + 8. {
+        pos.x = rail.left() - size.x - 8.;
+    } else if rail.right() + 8. + size.x <= monitor.right() - 8. {
+        pos.x = rail.right() + 8.;
+    }
+    pos
+}
+
+/// Computes left vertical annotation rail position (or horizontal flat fallback when space is tight).
+/// Returns `(pos, flat)`.
+pub fn compute_draw_rail_pos(
+    sel_logical: Rect,
+    vertical_size: Vec2,
+    flat_size: Vec2,
+    monitor_logical: Rect,
+    chrome: OverlayChrome,
+) -> (Pos2, bool) {
+    let avail_h = chrome.max - chrome.min;
+    if avail_h < vertical_size.y {
+        let min_x = monitor_logical.left() + 8.0;
+        let max_x = (monitor_logical.right() - flat_size.x - 8.0).max(min_x);
+        let x = (sel_logical.center().x - flat_size.x * 0.5).clamp(min_x, max_x);
+        let y = (sel_logical.bottom() - flat_size.y - 10.0)
+            .clamp(chrome.min, (chrome.max - flat_size.y).max(chrome.min));
+        return (Pos2::new(x, y), true);
+    }
+
+    let left_outside = sel_logical.left() - 50.0;
+    let x = if left_outside >= monitor_logical.left() + 8.0 {
+        left_outside
+    } else {
+        (sel_logical.left() + 10.0).clamp(
+            monitor_logical.left() + 8.0,
+            (monitor_logical.right() - vertical_size.x - 8.0).max(monitor_logical.left() + 8.0),
+        )
+    };
+    let ideal_y = sel_logical.center().y - vertical_size.y * 0.5;
+    let y = ideal_y.clamp(chrome.min, (chrome.max - vertical_size.y).max(chrome.min));
+    (Pos2::new(x, y), false)
 }
 
 #[cfg(test)]
@@ -525,27 +627,22 @@ mod tests {
     fn actions_and_draw_bars_flip_or_dock_inside_for_edge_and_fullscreen_selections() {
         let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         let act = Vec2::new(420.0, 48.0);
-        let draw = Vec2::new(380.0, 48.0);
-
-        // Normal middle selection -> actions above right-aligned, draw below centered
+        let draw = Vec2::new(40.0, 326.0);
         let mid = Rect::from_min_size(Pos2::new(400.0, 300.0), Vec2::new(400.0, 200.0));
-        let pos_act = compute_actions_bar_pos(mid, act, monitor);
-        assert_eq!(pos_act.y, 300.0 - 8.0 - 48.0);
-        assert_eq!(pos_act.x, 800.0 - 420.0);
-        let pos_draw = compute_draw_bar_pos(mid, draw, monitor, false);
-        assert_eq!(pos_draw.y, 500.0 + 12.0);
-        assert_eq!(pos_draw.x, 600.0 - 190.0);
+        let chrome = compute_overlay_chrome(Some(mid), monitor);
+        let pos_act = compute_actions_bar_below_pos(mid, act, monitor, chrome, None);
+        assert_eq!(pos_act, Pos2::new(390., 510.));
+        let (pos_draw, flat) =
+            compute_draw_rail_pos(mid, draw, Vec2::new(draw.y, draw.x), monitor, chrome);
+        assert!(!flat);
+        assert_eq!(pos_draw, Pos2::new(350., 237.));
 
-        // Top edge selection -> actions flips below
-        let top = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(400.0, 200.0));
-        let pos_top_act = compute_actions_bar_pos(top, act, monitor);
-        assert_eq!(pos_top_act.y, 210.0 + 8.0);
-
-        // Fullscreen selection -> both dock cleanly inside monitor bounds
-        let pos_full_act = compute_actions_bar_pos(monitor, act, monitor);
-        let pos_full_draw = compute_draw_bar_pos(monitor, draw, monitor, false);
-        assert!(pos_full_act.y >= 8.0 && pos_full_act.y + act.y <= 1072.0);
-        assert!(pos_full_draw.y >= 8.0 && pos_full_draw.y + draw.y <= 1072.0);
+        let chrome = compute_overlay_chrome(Some(monitor), monitor);
+        let pos_full_act = compute_actions_bar_below_pos(monitor, act, monitor, chrome, None);
+        let (pos_full_draw, _) =
+            compute_draw_rail_pos(monitor, draw, Vec2::new(draw.y, draw.x), monitor, chrome);
+        assert!(pos_full_act.y >= chrome.min && pos_full_act.y + act.y <= chrome.max);
+        assert!(pos_full_draw.y >= chrome.min && pos_full_draw.y + draw.y <= chrome.max);
     }
 
     #[test]
@@ -614,18 +711,23 @@ mod tests {
 
         let mon_log = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         let bar = Vec2::new(380.0, 48.0);
-        let pos = compute_mode_bar_pos(mon_log, bar);
-        assert_eq!(pos.x, (1920.0 - 380.0) * 0.5);
-        assert_eq!(pos.y, 16.0);
-
         let sel = Rect::from_min_size(Pos2::new(200.0, 160.0), Vec2::new(600.0, 220.0));
-        let act_pos = compute_actions_bar_pos(sel, Vec2::new(420.0, 48.0), mon_log);
-        assert_eq!(act_pos.x, 800.0 - 420.0);
-        assert_eq!(act_pos.y, 160.0 - 8.0 - 48.0);
-
-        let draw_pos = compute_draw_bar_pos(sel, Vec2::new(360.0, 48.0), mon_log, false);
-        assert_eq!(draw_pos.x, sel.center().x - 180.0);
-        assert_eq!(draw_pos.y, sel.bottom() + 12.0);
+        let chrome = compute_overlay_chrome(Some(sel), mon_log);
+        let pos = compute_mode_bar_pos_for_chrome(mon_log, bar, chrome);
+        assert_eq!(pos.x, (1920.0 - 380.0) * 0.5);
+        assert_eq!(pos.y, 12.0);
+        let act_pos =
+            compute_actions_bar_below_pos(sel, Vec2::new(420., 48.), mon_log, chrome, None);
+        assert_eq!(act_pos, Pos2::new(290., 390.));
+        let (draw_pos, _) = compute_draw_rail_pos(
+            sel,
+            Vec2::new(40., 326.),
+            Vec2::new(326., 40.),
+            mon_log,
+            chrome,
+        );
+        assert_eq!(draw_pos.x, sel.left() - 50.);
+        assert_eq!(draw_pos.y, sel.center().y - 163.);
     }
 
     #[test]
@@ -711,5 +813,93 @@ mod tests {
             CaptureShape::AllDisplays.cycle_for_intent(OverlayIntent::Record, true, true),
             CaptureShape::Window
         );
+    }
+
+    #[test]
+    fn overlay_chrome_moves_top_bar_low_or_inside_when_selection_overlaps() {
+        let mon = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Normal selection below top bar -> bar stays at top (12px).
+        let normal = Rect::from_min_size(Pos2::new(300.0, 120.0), Vec2::new(400.0, 300.0));
+        let c = compute_overlay_chrome(Some(normal), mon);
+        assert_eq!(c.top, 12.0);
+        assert!(!c.low);
+
+        // Selection overlapping top bar with room below -> bar moves to bottom (low = true).
+        let high = Rect::from_min_size(Pos2::new(300.0, 10.0), Vec2::new(400.0, 300.0));
+        let c_low = compute_overlay_chrome(Some(high), mon);
+        assert_eq!(c_low.top, 800.0 - 54.0);
+        assert!(c_low.low);
+
+        // Fullscreen / tall selection -> bar tucks inside top of selection.
+        let c_full = compute_overlay_chrome(Some(mon), mon);
+        assert_eq!(c_full.top, 16.0);
+        assert!(!c_full.low);
+    }
+
+    #[test]
+    fn draw_rail_places_left_outside_inside_or_flat_when_short() {
+        let mon = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let v_size = Vec2::new(40.0, 326.0);
+        let f_size = Vec2::new(326.0, 40.0);
+
+        let mid = Rect::from_min_size(Pos2::new(200.0, 200.0), Vec2::new(400.0, 300.0));
+        let chrome = compute_overlay_chrome(Some(mid), mon);
+        let (pos, flat) = compute_draw_rail_pos(mid, v_size, f_size, mon, chrome);
+        assert!(!flat);
+        assert_eq!(pos.x, 150.0);
+
+        let edge = Rect::from_min_size(Pos2::new(10.0, 200.0), Vec2::new(400.0, 300.0));
+        let chrome_edge = compute_overlay_chrome(Some(edge), mon);
+        let (pos_edge, flat_edge) = compute_draw_rail_pos(edge, v_size, f_size, mon, chrome_edge);
+        assert!(!flat_edge);
+        assert_eq!(pos_edge.x, 20.0);
+
+        let short_mon = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 240.0));
+        let short_sel = Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::new(300.0, 120.0));
+        let chrome_short = compute_overlay_chrome(Some(short_sel), short_mon);
+        let (_, flat_short) =
+            compute_draw_rail_pos(short_sel, v_size, f_size, short_mon, chrome_short);
+        assert!(flat_short);
+    }
+
+    #[test]
+    fn actions_below_pos_clears_left_rail_and_flips_above_near_bottom() {
+        let mon = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let bar = Vec2::new(480.0, 40.0);
+
+        let sel = Rect::from_min_size(Pos2::new(10.0, 200.0), Vec2::new(300.0, 200.0));
+        let chrome = compute_overlay_chrome(Some(sel), mon);
+        let pos = compute_actions_bar_below_pos(sel, bar, mon, chrome, Some(68.0));
+        assert_eq!(pos.x, 68.0);
+        assert_eq!(pos.y, sel.bottom() + 10.0);
+
+        let bottom_sel = Rect::from_min_size(Pos2::new(400.0, 580.0), Vec2::new(400.0, 200.0));
+        let chrome_bot = compute_overlay_chrome(Some(bottom_sel), mon);
+        let pos_bot = compute_actions_bar_below_pos(bottom_sel, bar, mon, chrome_bot, None);
+        assert_eq!(pos_bot.y, bottom_sel.top() - 36.0 - bar.y);
+    }
+
+    #[test]
+    fn edge_actions_and_cross_monitor_rail_stay_visible() {
+        let mon = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        let sel = Rect::from_min_size(Pos2::new(1860., 400.), Vec2::new(60., 100.));
+        let chrome = compute_overlay_chrome(Some(sel), mon);
+        let vertical = Vec2::new(40., 334.);
+        let flat = Vec2::new(334., 40.);
+        let rail = Rect::from_min_size(
+            compute_draw_rail_pos(sel, vertical, flat, mon, chrome).0,
+            vertical,
+        );
+        let size = Vec2::new(512., 40.);
+        let pos = compute_actions_bar_below_pos(sel, size, mon, chrome, Some(rail.right() + 8.));
+        let actions = Rect::from_min_size(avoid_draw_rail(pos, size, rail, mon, chrome), size);
+        assert!(!rail.expand(4.).intersects(actions));
+        assert!(mon.contains_rect(actions));
+        let second = mon.translate(mon.size());
+        let spanning = Rect::from_min_max(Pos2::new(1800., 900.), Pos2::new(2300., 1600.));
+        let chrome = compute_overlay_chrome(Some(spanning), second);
+        let (pos, flat_layout) = compute_draw_rail_pos(spanning, vertical, flat, second, chrome);
+        assert!(!flat_layout && second.contains_rect(Rect::from_min_size(pos, vertical)));
     }
 }

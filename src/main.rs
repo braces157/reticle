@@ -22,12 +22,12 @@ use std::sync::{Arc, OnceLock};
 use ui::popup::SnipPopupApp;
 use ui::tray::spawn_tray_and_hotkey_thread;
 use ui::{EguiContextSlot, UiEvent};
-use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::core::w;
 
 struct SingleInstanceGuard(HANDLE);
 impl Drop for SingleInstanceGuard {
@@ -44,8 +44,8 @@ impl Drop for SingleInstanceGuard {
 fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
     // SAFETY: Standard Win32 named mutex check for single-instance enforcement.
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\SnipTranslateSingleInstanceMutex"))
-            .ok()?;
+        let handle =
+            CreateMutexW(None, false, w!("Local\\SnipTranslateSingleInstanceMutex")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
             return None;
@@ -89,7 +89,10 @@ fn main() {
             )
         }
     };
-    log::info!("Loaded config: {app_config:?} (path={})", cfg_path.display());
+    log::info!(
+        "Loaded config: {app_config:?} (path={})",
+        cfg_path.display()
+    );
 
     let mut startup_warning = startup_warning;
     if startup_warning.is_none()
@@ -121,7 +124,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title("Reticle")
             .with_icon(ui::brand::build_window_icon())
-            .with_inner_size([400.0, 160.0])
+            .with_inner_size([ui::popup::POPUP_WIDTH, 160.0])
             .with_decorations(false)
             .with_transparent(false)
             .with_always_on_top()

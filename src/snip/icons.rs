@@ -1,136 +1,152 @@
-use crate::ui::theme;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
+#[inline]
+fn g(c: Pos2, x: f32, y: f32) -> Pos2 {
+    let s = 16.0 / 24.0;
+    Pos2::new(c.x + (x - 12.0) * s, c.y + (y - 12.0) * s)
+}
+
+#[inline]
+fn polyline(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], stroke: Stroke) {
+    for w in pts.windows(2) {
+        p.line_segment([g(c, w[0].0, w[0].1), g(c, w[1].0, w[1].1)], stroke);
+    }
+}
+
+#[inline]
+fn icon_stroke(fg: Color32) -> Stroke {
+    Stroke::new(1.25, fg)
+}
+
 pub(crate) fn paint_area_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    let b = Rect::from_center_size(c, Vec2::splat(13.0));
-    let arm = 3.5;
-    p.line_segment([b.left_top(), b.left_top() + Vec2::new(arm, 0.0)], s);
-    p.line_segment([b.left_top(), b.left_top() + Vec2::new(0.0, arm)], s);
-    p.line_segment([b.right_top(), b.right_top() + Vec2::new(-arm, 0.0)], s);
-    p.line_segment([b.right_top(), b.right_top() + Vec2::new(0.0, arm)], s);
-    p.line_segment([b.left_bottom(), b.left_bottom() + Vec2::new(arm, 0.0)], s);
-    p.line_segment([b.left_bottom(), b.left_bottom() + Vec2::new(0.0, -arm)], s);
-    p.line_segment(
-        [b.right_bottom(), b.right_bottom() + Vec2::new(-arm, 0.0)],
+    let s = icon_stroke(fg);
+    polyline(p, c, &[(3.0, 7.0), (3.0, 5.0), (5.0, 3.0), (7.0, 3.0)], s);
+    polyline(
+        p,
+        c,
+        &[(17.0, 3.0), (19.0, 3.0), (21.0, 5.0), (21.0, 7.0)],
         s,
     );
-    p.line_segment(
-        [b.right_bottom(), b.right_bottom() + Vec2::new(0.0, -arm)],
+    polyline(
+        p,
+        c,
+        &[(21.0, 17.0), (21.0, 19.0), (19.0, 21.0), (17.0, 21.0)],
+        s,
+    );
+    polyline(
+        p,
+        c,
+        &[(7.0, 21.0), (5.0, 21.0), (3.0, 19.0), (3.0, 17.0)],
         s,
     );
 }
 
 pub(super) fn paint_window_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    let b = Rect::from_center_size(c, Vec2::new(14.0, 12.0));
+    let s = icon_stroke(fg);
+    let b = Rect::from_min_max(g(c, 2.0, 4.0), g(c, 22.0, 20.0));
     p.rect_stroke(b, CornerRadius::same(2), s, StrokeKind::Middle);
-    let y = b.top() + 3.8;
-    p.line_segment([Pos2::new(b.left(), y), Pos2::new(b.right(), y)], s);
+    p.line_segment([g(c, 2.0, 9.0), g(c, 22.0, 9.0)], s);
 }
 
 pub(super) fn paint_monitor_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    let b = Rect::from_center_size(c + Vec2::new(0.0, -1.5), Vec2::new(14.0, 9.5));
+    let s = icon_stroke(fg);
+    let b = Rect::from_min_max(g(c, 2.0, 3.0), g(c, 22.0, 17.0));
     p.rect_stroke(b, CornerRadius::same(2), s, StrokeKind::Middle);
-    p.line_segment(
-        [Pos2::new(c.x, b.bottom()), Pos2::new(c.x, b.bottom() + 3.0)],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.5, b.bottom() + 3.0),
-            Pos2::new(c.x + 3.5, b.bottom() + 3.0),
-        ],
-        s,
-    );
+    p.line_segment([g(c, 12.0, 17.0), g(c, 12.0, 21.0)], s);
+    p.line_segment([g(c, 8.0, 21.0), g(c, 16.0, 21.0)], s);
 }
 
 pub(super) fn paint_all_displays_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let r1 = Rect::from_center_size(c + Vec2::new(-2.8, -1.8), Vec2::new(9.0, 6.8));
-    let r2 = Rect::from_center_size(c + Vec2::new(2.8, 1.8), Vec2::new(9.0, 6.8));
+    let s = icon_stroke(fg);
+    let r1 = Rect::from_min_max(g(c, 2.0, 5.0), g(c, 11.0, 13.0));
+    let r2 = Rect::from_min_max(g(c, 13.0, 5.0), g(c, 22.0, 13.0));
     p.rect_stroke(r1, CornerRadius::same(1), s, StrokeKind::Middle);
-    p.rect_filled(r2, CornerRadius::same(1), theme::BG_OVERLAY_BAR);
     p.rect_stroke(r2, CornerRadius::same(1), s, StrokeKind::Middle);
+    p.line_segment([g(c, 6.5, 13.0), g(c, 6.5, 17.0)], s);
+    p.line_segment([g(c, 17.5, 13.0), g(c, 17.5, 17.0)], s);
+    p.line_segment([g(c, 4.5, 17.0), g(c, 8.5, 17.0)], s);
+    p.line_segment([g(c, 15.5, 17.0), g(c, 19.5, 17.0)], s);
 }
 
 pub(super) fn paint_stopwatch_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let body = c + Vec2::new(0.0, 1.0);
-    p.circle_stroke(body, 6.0, s);
-    p.line_segment([body, body + Vec2::new(0.0, -3.2)], s);
-    p.line_segment([body, body + Vec2::new(2.2, 1.8)], s);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 2.4, c.y - 7.0),
-            Pos2::new(c.x + 2.4, c.y - 7.0),
-        ],
-        s,
-    );
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 10.0, 2.0), g(c, 14.0, 2.0)], s);
+    p.circle_stroke(g(c, 12.0, 14.0), 8.0 * (16.0 / 24.0), s);
+    p.line_segment([g(c, 12.0, 14.0), g(c, 15.0, 11.0)], s);
+}
+
+pub(super) fn paint_sliders_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 21.0, 4.0), g(c, 14.0, 4.0)], s);
+    p.line_segment([g(c, 10.0, 4.0), g(c, 3.0, 4.0)], s);
+    p.line_segment([g(c, 14.0, 2.0), g(c, 14.0, 6.0)], s);
+    p.line_segment([g(c, 21.0, 12.0), g(c, 12.0, 12.0)], s);
+    p.line_segment([g(c, 8.0, 12.0), g(c, 3.0, 12.0)], s);
+    p.line_segment([g(c, 8.0, 10.0), g(c, 8.0, 14.0)], s);
+    p.line_segment([g(c, 21.0, 20.0), g(c, 16.0, 20.0)], s);
+    p.line_segment([g(c, 12.0, 20.0), g(c, 3.0, 20.0)], s);
+    p.line_segment([g(c, 16.0, 18.0), g(c, 16.0, 22.0)], s);
+}
+
+pub(super) fn paint_enter_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.15, fg);
+    let sc = 12.0 / 24.0;
+    let pt = |x: f32, y: f32| Pos2::new(c.x + (x - 12.0) * sc, c.y + (y - 12.0) * sc);
+    p.line_segment([pt(20.0, 4.0), pt(20.0, 11.0)], s);
+    p.line_segment([pt(20.0, 11.0), pt(16.5, 14.5)], s);
+    p.line_segment([pt(16.5, 14.5), pt(4.0, 14.5)], s);
+    p.line_segment([pt(9.0, 10.0), pt(4.0, 14.5)], s);
+    p.line_segment([pt(4.0, 14.5), pt(9.0, 19.5)], s);
+}
+
+pub(super) fn paint_dot_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    p.circle_filled(c, 4.0, fg);
 }
 
 pub(crate) fn paint_close_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    let r = 4.6;
-    p.line_segment(
-        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
-        s,
-    );
-    p.line_segment(
-        [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
-        s,
-    );
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 18.0, 6.0), g(c, 6.0, 18.0)], s);
+    p.line_segment([g(c, 6.0, 6.0), g(c, 18.0, 18.0)], s);
 }
 
 pub(crate) fn paint_pin_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.2, c.y - 5.5),
-            Pos2::new(c.x + 3.2, c.y - 5.5),
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 12.0, 17.0), g(c, 12.0, 22.0)], s);
+    polyline(
+        p,
+        c,
+        &[
+            (9.0, 6.5),
+            (9.0, 10.8),
+            (6.0, 13.5),
+            (5.0, 15.2),
+            (5.0, 16.5),
+            (19.0, 16.5),
+            (19.0, 15.2),
+            (18.0, 13.5),
+            (15.0, 10.8),
+            (15.0, 6.5),
         ],
         s,
     );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 2.3, c.y - 5.2),
-            Pos2::new(c.x - 3.0, c.y + 0.5),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x + 2.3, c.y - 5.2),
-            Pos2::new(c.x + 3.0, c.y + 0.5),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 4.6, c.y + 0.8),
-            Pos2::new(c.x + 4.6, c.y + 0.8),
-        ],
-        s,
-    );
-    p.line_segment([Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x, c.y + 6.2)], s);
+    let head = Rect::from_min_max(g(c, 7.0, 2.5), g(c, 17.0, 6.5));
+    p.rect_stroke(head, CornerRadius::same(2), s, StrokeKind::Middle);
 }
 
 pub(crate) fn paint_download_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    p.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 2.2)], s);
-    p.line_segment(
-        [Pos2::new(c.x - 3.8, c.y - 1.5), Pos2::new(c.x, c.y + 2.5)],
-        s,
-    );
-    p.line_segment(
-        [Pos2::new(c.x + 3.8, c.y - 1.5), Pos2::new(c.x, c.y + 2.5)],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 5.5, c.y + 6.0),
-            Pos2::new(c.x + 5.5, c.y + 6.0),
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 12.0, 15.0), g(c, 12.0, 3.0)], s);
+    polyline(p, c, &[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)], s);
+    polyline(
+        p,
+        c,
+        &[
+            (3.0, 15.0),
+            (3.0, 19.0),
+            (5.0, 21.0),
+            (19.0, 21.0),
+            (21.0, 19.0),
+            (21.0, 15.0),
         ],
         s,
     );
@@ -138,279 +154,217 @@ pub(crate) fn paint_download_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
 
 pub(super) fn paint_text_scan_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     paint_area_icon(p, c, fg);
-    let s = Stroke::new(1.4, fg);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.2, c.y - 1.5),
-            Pos2::new(c.x + 3.2, c.y - 1.5),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.2, c.y + 1.8),
-            Pos2::new(c.x + 1.4, c.y + 1.8),
-        ],
-        s,
-    );
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 7.0, 8.5), g(c, 17.0, 8.5)], s);
+    p.line_segment([g(c, 7.0, 12.0), g(c, 17.0, 12.0)], s);
+    p.line_segment([g(c, 7.0, 15.5), g(c, 13.0, 15.5)], s);
 }
 
 pub(super) fn paint_translate_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.4, fg);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 6.5, c.y - 4.0),
-            Pos2::new(c.x - 0.5, c.y - 4.0),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.5, c.y - 6.0),
-            Pos2::new(c.x - 3.5, c.y - 4.0),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 5.2, c.y - 3.8),
-            Pos2::new(c.x - 1.2, c.y + 1.8),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 1.8, c.y - 3.8),
-            Pos2::new(c.x - 5.8, c.y + 1.8),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x + 0.5, c.y + 6.0),
-            Pos2::new(c.x + 3.5, c.y - 1.0),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x + 6.5, c.y + 6.0),
-            Pos2::new(c.x + 3.5, c.y - 1.0),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x + 1.6, c.y + 3.6),
-            Pos2::new(c.x + 5.4, c.y + 3.6),
-        ],
-        s,
-    );
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 2.0, 5.0), g(c, 14.0, 5.0)], s);
+    p.line_segment([g(c, 7.0, 2.0), g(c, 8.0, 2.0)], s);
+    polyline(p, c, &[(12.0, 5.0), (10.0, 11.0), (4.0, 14.0)], s);
+    polyline(p, c, &[(5.0, 8.0), (11.0, 14.0)], s);
+    polyline(p, c, &[(12.0, 22.0), (17.0, 12.0), (22.0, 22.0)], s);
+    p.line_segment([g(c, 14.0, 18.0), g(c, 20.0, 18.0)], s);
 }
 
-pub(super) fn paint_sparkle_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let r = 6.2;
-    let m = 1.8;
-    let pts = [
-        Pos2::new(c.x, c.y - r),
-        Pos2::new(c.x + m, c.y - m),
-        Pos2::new(c.x + r, c.y),
-        Pos2::new(c.x + m, c.y + m),
-        Pos2::new(c.x, c.y + r),
-        Pos2::new(c.x - m, c.y + m),
-        Pos2::new(c.x - r, c.y),
-        Pos2::new(c.x - m, c.y - m),
-    ];
-    for i in 0..pts.len() {
-        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
-    }
+pub(super) fn paint_explain_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = icon_stroke(fg);
+    let bulb_c = g(c, 12.0, 8.5);
+    p.circle_stroke(bulb_c, 5.6 * (16.0 / 24.0), s);
+    p.line_segment([g(c, 9.0, 18.0), g(c, 15.0, 18.0)], s);
+    p.line_segment([g(c, 10.0, 21.5), g(c, 14.0, 21.5)], s);
+    p.line_segment([g(c, 9.5, 14.0), g(c, 9.5, 18.0)], s);
+    p.line_segment([g(c, 14.5, 14.0), g(c, 14.5, 18.0)], s);
 }
 
 pub(crate) fn paint_ask_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let bubble = Rect::from_center_size(c + Vec2::new(0.0, -1.0), Vec2::new(12.5, 9.5));
-    p.rect_stroke(bubble, CornerRadius::same(3), s, StrokeKind::Middle);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 2.6, bubble.bottom()),
-            Pos2::new(c.x - 4.2, bubble.bottom() + 2.8),
+    let s = icon_stroke(fg);
+    polyline(
+        p,
+        c,
+        &[
+            (3.0, 5.0),
+            (5.0, 3.0),
+            (19.0, 3.0),
+            (21.0, 5.0),
+            (21.0, 15.0),
+            (19.0, 17.0),
+            (7.0, 17.0),
+            (3.0, 21.0),
+            (3.0, 5.0),
         ],
         s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 4.2, bubble.bottom() + 2.8),
-            Pos2::new(c.x + 0.4, bubble.bottom()),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.0, c.y - 1.0),
-            Pos2::new(c.x + 3.0, c.y - 1.0),
-        ],
-        Stroke::new(1.3, fg),
     );
 }
 
 pub(crate) fn paint_copy_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let front = Rect::from_center_size(c + Vec2::new(1.6, 1.6), Vec2::splat(9.0));
+    let s = icon_stroke(fg);
+    let front = Rect::from_min_max(g(c, 8.0, 8.0), g(c, 22.0, 22.0));
     p.rect_stroke(front, CornerRadius::same(2), s, StrokeKind::Middle);
-    let back = Rect::from_center_size(c + Vec2::new(-1.8, -1.8), Vec2::splat(9.0));
-    p.line_segment([back.left_top(), Pos2::new(back.right(), back.top())], s);
-    p.line_segment([back.left_top(), Pos2::new(back.left(), back.bottom())], s);
-    p.line_segment(
-        [
-            Pos2::new(back.left(), back.bottom()),
-            Pos2::new(front.left(), back.bottom()),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(back.right(), back.top()),
-            Pos2::new(back.right(), front.top()),
+    polyline(
+        p,
+        c,
+        &[
+            (4.0, 16.0),
+            (2.0, 14.0),
+            (2.0, 4.0),
+            (4.0, 2.0),
+            (14.0, 2.0),
+            (16.0, 4.0),
         ],
         s,
     );
 }
 
 pub(super) fn paint_rect_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let b = Rect::from_center_size(c, Vec2::new(13.0, 9.5));
+    let b = Rect::from_min_max(g(c, 4.0, 4.0), g(c, 20.0, 20.0));
     p.rect_stroke(
         b,
         CornerRadius::same(2),
-        Stroke::new(1.6, fg),
+        icon_stroke(fg),
         StrokeKind::Middle,
     );
 }
 
 pub(super) fn paint_arrow_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.7, fg);
-    let a = c + Vec2::new(-5.0, 5.0);
-    let b = c + Vec2::new(5.0, -5.0);
-    p.line_segment([a, b], s);
-    p.line_segment([b, b + Vec2::new(-5.8, 0.0)], s);
-    p.line_segment([b, b + Vec2::new(0.0, 5.8)], s);
+    let s = icon_stroke(fg);
+    p.line_segment([g(c, 7.0, 17.0), g(c, 17.0, 7.0)], s);
+    polyline(p, c, &[(8.0, 7.0), (17.0, 7.0), (17.0, 16.0)], s);
 }
 
 pub(super) fn paint_pen_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    let pts = [
-        c + Vec2::new(-6.2, 4.2),
-        c + Vec2::new(-2.4, -2.6),
-        c + Vec2::new(1.4, 2.2),
-        c + Vec2::new(6.2, -4.0),
-    ];
-    for w in pts.windows(2) {
-        p.line_segment([w[0], w[1]], s);
-    }
+    let s = icon_stroke(fg);
+    polyline(
+        p,
+        c,
+        &[
+            (17.5, 3.0),
+            (21.0, 6.5),
+            (7.5, 20.0),
+            (2.5, 21.5),
+            (4.0, 16.5),
+            (17.5, 3.0),
+        ],
+        s,
+    );
+    p.line_segment([g(c, 15.0, 5.5), g(c, 18.5, 9.0)], s);
 }
 
 pub(crate) fn paint_highlight_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let pts = [
-        c + Vec2::new(1.5, -6.0),
-        c + Vec2::new(5.8, -1.7),
-        c + Vec2::new(-1.8, 5.8),
-        c + Vec2::new(-5.8, 5.8),
-        c + Vec2::new(-5.8, 1.8),
-    ];
-    for i in 0..pts.len() {
-        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
-    }
+    let s = icon_stroke(fg);
+    polyline(
+        p,
+        c,
+        &[
+            (9.0, 11.0),
+            (3.0, 17.0),
+            (3.0, 20.0),
+            (12.0, 20.0),
+            (15.0, 17.0),
+        ],
+        s,
+    );
+    polyline(
+        p,
+        c,
+        &[(22.0, 12.0), (16.5, 17.5), (8.5, 9.5), (14.0, 4.0)],
+        s,
+    );
 }
 
 pub(super) fn paint_mosaic_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let b = Rect::from_center_size(c, Vec2::splat(13.0));
+    let s = icon_stroke(fg);
+    let b = Rect::from_min_max(g(c, 3.0, 3.0), g(c, 21.0, 21.0));
     p.rect_stroke(b, CornerRadius::same(2), s, StrokeKind::Middle);
-    for step in [-3.0f32, 0.0, 3.0] {
-        p.circle_filled(Pos2::new(c.x + step, c.y), 0.9, fg);
-        p.circle_filled(Pos2::new(c.x, c.y + step), 0.9, fg);
-    }
+    p.line_segment([g(c, 3.0, 9.0), g(c, 21.0, 9.0)], s);
+    p.line_segment([g(c, 3.0, 15.0), g(c, 21.0, 15.0)], s);
+    p.line_segment([g(c, 9.0, 3.0), g(c, 9.0, 21.0)], s);
+    p.line_segment([g(c, 15.0, 3.0), g(c, 15.0, 21.0)], s);
 }
 
 pub(super) fn paint_text_tool_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 5.2, c.y - 5.5),
-            Pos2::new(c.x + 5.2, c.y - 5.5),
-        ],
-        s,
-    );
-    p.line_segment([Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 5.8)], s);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 2.6, c.y + 5.8),
-            Pos2::new(c.x + 2.6, c.y + 5.8),
-        ],
-        s,
-    );
+    let s = icon_stroke(fg);
+    polyline(p, c, &[(4.0, 7.0), (4.0, 4.0), (20.0, 4.0), (20.0, 7.0)], s);
+    p.line_segment([g(c, 12.0, 4.0), g(c, 12.0, 20.0)], s);
+    p.line_segment([g(c, 9.0, 20.0), g(c, 15.0, 20.0)], s);
 }
 
 pub(super) fn paint_undo_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    p.line_segment([c + Vec2::new(-5.5, -1.5), c + Vec2::new(2.5, -1.5)], s);
-    p.line_segment([c + Vec2::new(-5.5, -1.5), c + Vec2::new(-2.0, -5.0)], s);
-    p.line_segment([c + Vec2::new(-5.5, -1.5), c + Vec2::new(-2.0, 2.0)], s);
-    p.line_segment([c + Vec2::new(2.5, -1.5), c + Vec2::new(5.2, 0.8)], s);
-    p.line_segment([c + Vec2::new(5.2, 0.8), c + Vec2::new(5.2, 3.5)], s);
-    p.line_segment([c + Vec2::new(5.2, 3.5), c + Vec2::new(2.2, 5.2)], s);
-    p.line_segment([c + Vec2::new(2.2, 5.2), c + Vec2::new(-0.5, 5.2)], s);
+    let s = icon_stroke(fg);
+    polyline(p, c, &[(9.0, 14.0), (4.0, 9.0), (9.0, 4.0)], s);
+    polyline(
+        p,
+        c,
+        &[
+            (4.0, 9.0),
+            (14.5, 9.0),
+            (18.5, 10.6),
+            (20.0, 14.5),
+            (18.5, 18.4),
+            (14.5, 20.0),
+            (11.0, 20.0),
+        ],
+        s,
+    );
 }
 
 pub(super) fn paint_redo_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.6, fg);
-    p.line_segment([c + Vec2::new(5.5, -1.5), c + Vec2::new(-2.5, -1.5)], s);
-    p.line_segment([c + Vec2::new(5.5, -1.5), c + Vec2::new(2.0, -5.0)], s);
-    p.line_segment([c + Vec2::new(5.5, -1.5), c + Vec2::new(2.0, 2.0)], s);
-    p.line_segment([c + Vec2::new(-2.5, -1.5), c + Vec2::new(-5.2, 0.8)], s);
-    p.line_segment([c + Vec2::new(-5.2, 0.8), c + Vec2::new(-5.2, 3.5)], s);
-    p.line_segment([c + Vec2::new(-5.2, 3.5), c + Vec2::new(-2.2, 5.2)], s);
-    p.line_segment([c + Vec2::new(-2.2, 5.2), c + Vec2::new(0.5, 5.2)], s);
+    let s = icon_stroke(fg);
+    polyline(p, c, &[(15.0, 14.0), (20.0, 9.0), (15.0, 4.0)], s);
+    polyline(
+        p,
+        c,
+        &[
+            (20.0, 9.0),
+            (9.5, 9.0),
+            (5.5, 10.6),
+            (4.0, 14.5),
+            (5.5, 18.4),
+            (9.5, 20.0),
+            (13.0, 20.0),
+        ],
+        s,
+    );
 }
 
 pub(crate) fn paint_camera_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let body = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(14.0, 9.5));
-    p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.6, body.top()),
-            Pos2::new(c.x - 2.3, body.top() - 2.4),
+    let s = icon_stroke(fg);
+    polyline(
+        p,
+        c,
+        &[
+            (14.5, 4.0),
+            (9.5, 4.0),
+            (7.0, 7.0),
+            (4.0, 7.0),
+            (2.0, 9.0),
+            (2.0, 18.0),
+            (4.0, 20.0),
+            (20.0, 20.0),
+            (22.0, 18.0),
+            (22.0, 9.0),
+            (20.0, 7.0),
+            (17.0, 7.0),
+            (14.5, 4.0),
         ],
         s,
     );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 2.3, body.top() - 2.4),
-            Pos2::new(c.x + 2.3, body.top() - 2.4),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x + 2.3, body.top() - 2.4),
-            Pos2::new(c.x + 3.6, body.top()),
-        ],
-        s,
-    );
-    p.circle_stroke(body.center(), 2.6, s);
+    p.circle_stroke(g(c, 12.0, 13.0), 3.0 * (16.0 / 24.0), s);
 }
 
 pub(crate) fn paint_video_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    let body = Rect::from_center_size(c + Vec2::new(-2.0, 0.0), Vec2::new(9.5, 8.8));
+    let s = icon_stroke(fg);
+    let body = Rect::from_min_max(g(c, 2.0, 6.0), g(c, 16.0, 18.0));
     p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
-    let tip_top = Pos2::new(body.right() + 4.2, c.y - 3.2);
-    let tip_bot = Pos2::new(body.right() + 4.2, c.y + 3.2);
-    p.line_segment([Pos2::new(body.right(), c.y - 1.5), tip_top], s);
-    p.line_segment([tip_top, tip_bot], s);
-    p.line_segment([tip_bot, Pos2::new(body.right(), c.y + 1.5)], s);
+    polyline(
+        p,
+        c,
+        &[(16.0, 10.5), (22.0, 7.2), (22.0, 16.8), (16.0, 13.0)],
+        s,
+    );
 }
 
 pub(crate) fn paint_speaker_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
@@ -473,17 +427,6 @@ pub(crate) fn paint_mic_muted_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     paint_mic_icon(p, c, fg);
     let slash = Stroke::new(1.6, fg);
     p.line_segment([c + Vec2::new(-5.8, -5.8), c + Vec2::new(5.8, 5.8)], slash);
-}
-
-pub(crate) fn paint_gear_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
-    let s = Stroke::new(1.5, fg);
-    p.circle_stroke(c, 4.4, s);
-    p.circle_stroke(c, 1.8, s);
-    for i in 0..8 {
-        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-        let dir = Vec2::new(angle.cos(), angle.sin());
-        p.line_segment([c + dir * 4.4, c + dir * 6.5], s);
-    }
 }
 
 pub(crate) fn paint_pause_icon(p: &egui::Painter, c: Pos2, fg: Color32) {

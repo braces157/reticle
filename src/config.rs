@@ -18,6 +18,8 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("{0}")]
+    InvalidChange(String),
     #[error("failed to locate %APPDATA% directory")]
     MissingAppDataDir,
     #[error("failed to read config file {path}: {source}")]
@@ -334,6 +336,18 @@ pub fn update_config_file_with_mtime(
     fallback: &AppConfig,
     mutate: impl FnOnce(&mut AppConfig),
 ) -> Result<(AppConfig, Option<std::time::SystemTime>), ConfigError> {
+    try_update_config_file(path, fallback, |cfg| {
+        mutate(cfg);
+        Ok(())
+    })
+}
+
+/// Validate the merged candidate under the same lock as the read and atomic replacement.
+pub(crate) fn try_update_config_file(
+    path: &Path,
+    fallback: &AppConfig,
+    mutate: impl FnOnce(&mut AppConfig) -> Result<(), String>,
+) -> Result<(AppConfig, Option<std::time::SystemTime>), ConfigError> {
     let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = match fs::read_to_string(path) {
         Ok(raw) => AppConfig::from_json_str(&raw).map_err(|source| ConfigError::ParseFailed {
@@ -348,7 +362,7 @@ pub fn update_config_file_with_mtime(
             });
         }
     };
-    mutate(&mut cfg);
+    mutate(&mut cfg).map_err(ConfigError::InvalidChange)?;
     cfg.record.normalize();
     let mtime = cfg.save_to_unlocked(path)?;
     Ok((cfg, mtime))

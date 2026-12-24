@@ -1,31 +1,32 @@
 # Reticle Website Design System (`DESIGN.md`)
 
-Direction: **light drafting-paper page, dark product screens.** The page reads like a clean spec sheet; every live demo sits inside a dark "screen" window so it looks like the real Reticle overlay.
+Direction: **stop a moving train and read it.** The hero is a night train that Reticle freezes so everything on it can be selected. Then one scroll scene shows the app in five everyday uses, and the page ends on one last snip. The train appears only in the hero.
 
-## 1. Tokens (`src/styles/main.css` `@theme`)
-| Token | Page (light) | Inside `.screen` (dark) |
+Keep copy short: one line where one line will do.
+
+## 1. Color (`src/styles/main.css` `:root`)
+| Token | Value | Use |
 | --- | --- | --- |
-| `canvas` | `#F1F2F4` | `#0A0B0D` |
-| `surface` | `#FFFFFF` | `#121317` |
-| `surface-2` | `#E5E7EB` | `#1A1B20` |
-| `line` / `line-strong` | ink at 10% / 20% | white at 8% / 18% |
-| `ink` | `#0C0D10` | `#F4F4F6` |
-| `muted` | `#555A66` (AA on canvas) | `#A2A4AE` |
-| `accent` | `#FF4D2E` (graphics, large type) | same |
-| `accent-ink` | `#C8341A` (small accent text) | `#FF6A4D` |
+| `--night` | `#060B10` | Hero |
+| `--dim` | `rgb(2 7 12 / .52)` | The freeze: laid over everything outside the selection |
+| `--vermilion` | `#FF4D2E` | Accent only: selection, logo corner, current step, recording. Never a full background |
+| `--obsidian` / `--well` / `--hairline` | `#1A1A1D` / `#111113` / white 8% | App surfaces, from the app redesign |
+| `--ink` / `--soft` | `#111113` / `#5A5A61` | Text on light sections |
 
-Add `class="screen"` to any element to flip every utility inside it (`text-ink`, `bg-surface`, `btn-primary`, `seg-active`, `keycap`...) to the dark palette. No separate dark classes needed.
+## 2. Type
+Geist Variable for the page and Geist Mono Variable for code and recognizer output, both self-hosted through Fontsource. Replicas of app UI use Segoe UI, as the app does.
 
-Annotation palette (matches `src/snip/annotate.rs`): `#EF4444`, `#F59E0B`, `#22C55E`, `#38BDF8`, `#FAFAFA`.
+## 3. Behavior
+- `src/lib/station.ts`: the WebGL2 hero scene. Motion blur, rain, and wet reflections follow the train's speed, so stopping it stops time. Draws a still frame when WebGL2 is missing.
+- Art: `public/scene/station.webp` (empty platform) and `train.webp` (one car, blank signs) are AI-generated. Sign lettering is drawn in code so it stays sharp and selectable. `PLATE_EDGE`, `LED`, and `NOTE` in `station.ts` are measured from these files; remeasure them if the art changes.
+- `src/lib/freeze.ts`: freeze and release (button, click, or Alt+O), then draw, move, resize, and nudge the selection. Translations are written by hand in `CARS`.
+- `src/lib/pins.ts`: floats a snapshot of the selection (drag, scroll to zoom, Shift + scroll to fade, double-click or Esc to close).
+- `src/lib/scene.ts`: the scroll scene. One desktop, one selection, five uses. Scrolling moves a camera over windows placed in world units (`.w` in `main.css`); `STEPS` holds what each step frames and where it sits on wide and phone screens. App UI stays at screen size. Scrolling is never blocked, and it runs backwards too.
+- Scene art (`wallpaper`, `cooking`, `game` in `public/scene/`) is AI-generated with no text. All text on it is real HTML.
+- `public/app/demo.html`: the app redesign (`outputs/Reticle-Design-Preview.html`) without its preview chrome. `src/lib/try.ts` opens it in a dialog. The site builds from the checked-in demo. To regenerate it from a local copy of the design, run `python scripts/build-demo.py path/to/Reticle-Design-Preview.html` from the website directory.
+- `src/lib/last-snip.ts`: the closing selection draws itself on scroll and shows its real size.
+- `prefers-reduced-motion` starts frozen. The visitor can still release the train.
 
-## 2. Typography
-- Geist (UI and display) + Geist Mono (code samples only).
-- Hero `.display` and section `.h2` use tight tracking (-0.04 to -0.05em). Body copy uses `.prose-body` (17px, max 60ch). Small text 13–15px. Nothing under 13px.
-
-## 3. Page structure
-Hero (headline + live sandbox) → Copy text (screenshot vs clipboard) → Pins → Offline OCR → Shortcuts → Footprint (dark band) → Pricing → Closing CTA.
-
-## 4. Motion
-- Native scroll only. Canvases pause offscreen via `IntersectionObserver`.
-- Transitions 140–520ms on `cubic-bezier(0.22, 1, 0.36, 1)`, explicit properties only.
-- Everything honors `prefers-reduced-motion: reduce`.
+## 4. Content rules
+- Only describe what is in the released build. Label anything newer. Keep the browser demo labeled as a sample desktop.
+- The privacy table must match `src/prefetch.rs` and `src/providers/`. Recheck it when either changes.

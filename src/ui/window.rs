@@ -12,9 +12,13 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
@@ -247,42 +251,73 @@ pub fn compute_popup_pos_with_width(
     compute_popup_pos_in_monitor_with_width(anchor, active_mon, ppp, width, height)
 }
 
-pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
-    let ppp = ctx.pixels_per_point().max(1.0);
-    // SAFETY: Read-only Win32 cursor and screen geometry queries.
-    let primary_bounds = unsafe {
-        ScreenRect {
-            x: 0,
-            y: 0,
-            width: GetSystemMetrics(SM_CXSCREEN),
-            height: GetSystemMetrics(SM_CYSCREEN),
+/// The Win32 work area excludes the taskbar. Keep the origin in physical
+/// coordinates until we know which viewport will consume the position.
+pub fn work_area_at(point: POINT) -> Option<(egui::Rect, f32)> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut x, mut y) = (96, 96);
+    // SAFETY: All outputs are initialized and the monitor is queried synchronously.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
         }
-    };
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    let r = info.rcWork;
+    Some((
+        egui::Rect::from_min_max(
+            Pos2::new(r.left as f32, r.top as f32),
+            Pos2::new(r.right as f32, r.bottom as f32),
+        ),
+        x.max(96) as f32 / 96.,
+    ))
+}
+
+fn cursor_work_area(ctx: &egui::Context) -> (egui::Rect, f32) {
     let mut pt = POINT::default();
-    let monitors = monitor_rects();
-    let active_mon = if unsafe { GetCursorPos(&mut pt).is_ok() } {
-        monitors
-            .iter()
-            .copied()
-            .find(|m| m.contains_point(pt.x, pt.y))
-            .unwrap_or(primary_bounds)
-    } else {
-        primary_bounds
-    };
+    // SAFETY: GetCursorPos writes only to the local point.
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    if let Some((area, dpi)) = work_area_at(pt) {
+        return (area, dpi * ctx.zoom_factor());
+    }
+    let scale = ctx.pixels_per_point();
+    let size = ctx.input(|i| i.viewport().monitor_size.unwrap_or(egui::vec2(800., 600.)));
+    (egui::Rect::from_min_size(Pos2::ZERO, size * scale), scale)
+}
 
-    let mon_l = active_mon.x as f32 / ppp;
-    let mon_t = active_mon.y as f32 / ppp;
-    let mon_r = active_mon.right() as f32 / ppp;
-    let mon_b = active_mon.bottom() as f32 / ppp;
-    let mon_w = (mon_r - mon_l).max(QUICK_ASK_POPUP_WIDTH);
-    let mon_h = (mon_b - mon_t).max(height);
+pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
+    let (work, scale) = cursor_work_area(ctx);
+    let size = egui::vec2(QUICK_ASK_POPUP_WIDTH, height) * scale;
+    let x = (work.width() - size.x) * 0.5;
+    let y = (work.height() * 0.22).min(work.height() - size.y - 12. * scale);
+    // OuterPosition on the existing popup uses its current scale.
+    (work.min + egui::vec2(x, y).max(egui::Vec2::splat(12. * scale))) / ctx.pixels_per_point()
+}
 
-    let x = (mon_l + (mon_w - QUICK_ASK_POPUP_WIDTH) * 0.5).clamp(
-        mon_l + 12.0,
-        (mon_r - QUICK_ASK_POPUP_WIDTH - 12.0).max(mon_l + 12.0),
-    );
-    let y = (mon_t + mon_h * 0.22).clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
-    Pos2::new(x, y)
+pub fn settings_rect(ctx: &egui::Context, desired: egui::Vec2) -> egui::Rect {
+    let (work, scale) = cursor_work_area(ctx);
+    fit_settings(work / scale, desired)
+}
+
+fn fit_settings(work: egui::Rect, desired: egui::Vec2) -> egui::Rect {
+    egui::Rect::from_center_size(
+        work.center(),
+        desired.min(work.shrink(12.).size().max(egui::Vec2::splat(1.))),
+    )
+}
+
+#[test]
+fn settings_fits_scaled_negative_monitor_work_area() {
+    let area = egui::Rect::from_min_size(Pos2::new(-1280., 0.), egui::vec2(1280., 680.)) / 2.;
+    let rect = fit_settings(area, egui::vec2(600., 398.));
+    assert!(area.shrink(12.).contains_rect(rect));
+    assert_eq!(rect.height(), 316.);
 }
 
 pub fn compute_toast_pos(
@@ -319,8 +354,8 @@ pub fn compute_toast_pos(
     let mon_t = active_mon.y as f32 / ppp;
     let mon_r = active_mon.right() as f32 / ppp;
     let mon_b = active_mon.bottom() as f32 / ppp;
-    let x = (mon_r - width - 20.0).max(mon_l + 12.0);
-    let y = (mon_b - height - 62.0).max(mon_t + 12.0);
+    let x = (mon_r - width - 16.0).max(mon_l + 12.0);
+    let y = (mon_b - height - 51.0).max(mon_t + 12.0);
     Pos2::new(x, y)
 }
 
@@ -449,8 +484,8 @@ pub fn apply_tool_window_dwm_styling(title: &str) -> bool {
             (&raw const disable_transitions).cast(),
             std::mem::size_of_val(&disable_transitions) as u32,
         );
-        // Razor-thin obsidian rim RGB(36, 36, 41) -> COLORREF 0x00292424
-        let border_color: u32 = 0x00292424;
+        // Surface with an 8% white hairline, in COLORREF byte order.
+        let border_color: u32 = 0x002F2C2C;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,

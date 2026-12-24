@@ -1,9 +1,9 @@
 use super::paint::paint_record_hint_pill;
 use super::{KeyOutcome, SnipOverlaySession};
-use crate::record::RecordSettings;
 use crate::snip::state::{
-    OverlayIntent, OverlayStage, SnipCommand, active_monitor_for, compute_actions_bar_pos,
-    compute_draw_bar_pos, compute_mode_bar_pos, phys_rect_to_logical,
+    OverlayIntent, OverlayStage, SnipCommand, active_monitor_for, avoid_draw_rail,
+    compute_actions_bar_below_pos, compute_draw_rail_pos, compute_mode_bar_pos_for_chrome,
+    compute_overlay_chrome, phys_rect_to_logical,
 };
 use crate::snip::toolbar::{
     ActionsBarEvent, DrawBarEvent, DrawBarViewState, ModeBarEvent, RecordBarEvent,
@@ -14,7 +14,7 @@ use egui::{Area, Id, Order, Painter, Pos2, Rect, Vec2};
 
 pub(super) struct FloatingBar {
     id: Id,
-    size: Vec2,
+    pub(super) size: Vec2,
     pub(super) rect: Option<Rect>,
 }
 
@@ -55,9 +55,18 @@ impl SnipOverlaySession {
         canvas: Rect,
         painter: &Painter,
     ) -> Option<ModeBarEvent> {
-        let monitor = phys_rect_to_logical(self.active_idle_monitor, canvas, self.window.bounds);
-        let pos = compute_mode_bar_pos(monitor, self.mode_bar.size);
-        let (bar_rect, (mode_ev, gear_rect)) =
+        let bounds = self.window.bounds;
+        let (monitor_phys, sel_logical) = match self.stage {
+            OverlayStage::Adjusting { rect, .. } => (
+                active_monitor_for(rect, &self.monitors, bounds),
+                Some(phys_rect_to_logical(rect, canvas, bounds)),
+            ),
+            _ => (self.active_idle_monitor, None),
+        };
+        let monitor = phys_rect_to_logical(monitor_phys, canvas, bounds);
+        let chrome = compute_overlay_chrome(sel_logical, monitor);
+        let pos = compute_mode_bar_pos_for_chrome(monitor, self.mode_bar.size, chrome);
+        let (bar_rect, (mode_ev, sliders_rect)) =
             self.mode_bar.show(ctx, Order::Foreground, pos, |ui| {
                 render_capture_mode_bar(
                     ui,
@@ -70,17 +79,21 @@ impl SnipOverlaySession {
             });
 
         if self.intent == OverlayIntent::Record && self.record_settings_open {
-            let anchor_x = gear_rect
-                .map(|r| r.center().x)
-                .unwrap_or_else(|| bar_rect.right() - 60.0);
             let pop_w = self.record_settings_popover.size.x;
             let pop_h = self.record_settings_popover.size.y;
-            let pop_x = (anchor_x - pop_w * 0.5).clamp(
+            let anchor_x = sliders_rect
+                .map(|r| r.right())
+                .unwrap_or(bar_rect.right() - 40.0);
+            let pop_x = (anchor_x - pop_w + 49.0).clamp(
                 monitor.left() + 8.0,
                 (monitor.right() - pop_w - 8.0).max(monitor.left() + 8.0),
             );
-            let pop_y = (bar_rect.bottom() + 8.0)
-                .min((monitor.bottom() - pop_h - 8.0).max(monitor.top() + 8.0));
+            let pop_y = if chrome.low {
+                (bar_rect.top() - 10.0 - pop_h).max(monitor.top() + 8.0)
+            } else {
+                (bar_rect.bottom() + 10.0)
+                    .min((monitor.bottom() - pop_h - 8.0).max(monitor.top() + 8.0))
+            };
             let (_, ev) = self.record_settings_popover.show(
                 ctx,
                 Order::Tooltip,
@@ -94,7 +107,9 @@ impl SnipOverlaySession {
             self.record_settings_popover.rect = None;
         }
 
-        if let Some(ref hint) = self.record_hint {
+        if self.stage == OverlayStage::Idle
+            && let Some(ref hint) = self.record_hint
+        {
             paint_record_hint_pill(
                 painter,
                 Pos2::new(bar_rect.center().x, bar_rect.bottom() + 14.0),
@@ -122,38 +137,32 @@ impl SnipOverlaySession {
 
         let bounds = self.window.bounds;
         let selection = phys_rect_to_logical(rect, canvas, bounds);
-        let monitor = active_monitor_for(rect, &self.monitors, bounds);
-        let monitor = phys_rect_to_logical(monitor, canvas, bounds);
+        let monitor_phys = active_monitor_for(rect, &self.monitors, bounds);
+        let monitor = phys_rect_to_logical(monitor_phys, canvas, bounds);
+        let chrome = compute_overlay_chrome(Some(selection), monitor);
 
         if self.intent == OverlayIntent::Record {
             self.actions_bar.rect = None;
             self.draw_bar.rect = None;
             self.color_popover.rect = None;
 
-            let bar_pos =
-                compute_draw_bar_pos(selection, self.record_confirm_bar.size, monitor, false);
+            let bar_pos = compute_actions_bar_below_pos(
+                selection,
+                self.record_confirm_bar.size,
+                monitor,
+                chrome,
+                None,
+            );
             let (confirm_rect, ev) =
                 self.record_confirm_bar
                     .show(ctx, Order::Foreground, bar_pos, |ui| {
-                        render_record_confirm_bar(ui, rect, &self.record_settings, monitor)
+                        render_record_confirm_bar(ui, monitor)
                     });
             let mut outcome = None;
             if let Some(ev) = ev {
                 match ev {
                     RecordBarEvent::StartRecord => {
                         outcome = self.build_record_request(bounds).map(KeyOutcome::Record);
-                    }
-                    RecordBarEvent::ToggleSystemAudio => {
-                        self.apply_record_settings_change(|s| s.system_audio = !s.system_audio);
-                    }
-                    RecordBarEvent::ToggleMic => {
-                        self.apply_record_settings_change(|s| s.mic = !s.mic);
-                    }
-                    RecordBarEvent::CycleCountdown => {
-                        self.apply_record_settings_change(RecordSettings::cycle_countdown);
-                    }
-                    RecordBarEvent::SwitchToStill => {
-                        self.set_intent(OverlayIntent::Still, bounds);
                     }
                     RecordBarEvent::Cancel => {
                         outcome = Some(KeyOutcome::Command(SnipCommand::Cancel));
@@ -171,24 +180,12 @@ impl SnipOverlaySession {
         }
 
         self.record_confirm_bar.rect = None;
-        let pos = compute_actions_bar_pos(selection, self.actions_bar.size, monitor);
-        let (actions, actions_ev) =
-            self.actions_bar
-                .show(ctx, Order::Foreground, pos, render_actions_bar);
-        let command = match actions_ev {
-            Some(ActionsBarEvent::Command(cmd)) => Some(KeyOutcome::Command(cmd)),
-            Some(ActionsBarEvent::SwitchToRecord) => {
-                self.set_intent(OverlayIntent::Record, bounds);
-                None
-            }
-            None => None,
-        };
-        let draw_pos = compute_draw_bar_pos(
-            selection,
-            self.draw_bar.size,
-            monitor,
-            actions.top() >= selection.bottom(),
-        );
+
+        // Vertical rail on the left (falls back to flat horizontal bar when vertical space is tight).
+        let vertical_est = Vec2::new(40.0, 334.0);
+        let flat_est = Vec2::new(334.0, 40.0);
+        let (draw_pos, flat) =
+            compute_draw_rail_pos(selection, vertical_est, flat_est, monitor, chrome);
         let draw_state = DrawBarViewState {
             active_tool: self.active_tool,
             active_color: self.active_color,
@@ -196,14 +193,40 @@ impl SnipOverlaySession {
             can_redo: self.doc.can_redo(),
             color_popover_open: self.color_popover_open,
         };
-        let (draw, (event, swatch)) = self.draw_bar.show(ctx, Order::Foreground, draw_pos, |ui| {
-            render_draw_tools_bar(ui, &draw_state)
-        });
+        let (draw_rect, (event, swatch)) =
+            self.draw_bar.show(ctx, Order::Foreground, draw_pos, |ui| {
+                render_draw_tools_bar(ui, &draw_state, flat)
+            });
         if let Some(event) = event {
             self.apply_draw_bar_event(event);
         }
+
+        let actions_min_x = if flat {
+            None
+        } else {
+            Some(draw_rect.right() + 8.0)
+        };
+        let actions_pos = compute_actions_bar_below_pos(
+            selection,
+            self.actions_bar.size,
+            monitor,
+            chrome,
+            actions_min_x,
+        );
+        let actions_pos = avoid_draw_rail(
+            actions_pos,
+            self.actions_bar.size,
+            draw_rect,
+            monitor,
+            chrome,
+        );
+        let (_, actions_ev) =
+            self.actions_bar
+                .show(ctx, Order::Foreground, actions_pos, render_actions_bar);
+        let command = actions_ev.map(|ActionsBarEvent::Command(cmd)| KeyOutcome::Command(cmd));
+
         if self.color_popover_open {
-            self.render_color_popover(ctx, draw, swatch.unwrap_or(draw).center().x, monitor);
+            self.render_color_popover(ctx, draw_rect, swatch.unwrap_or(draw_rect), monitor, flat);
         } else {
             self.color_popover.rect = None;
         }
@@ -221,19 +244,35 @@ impl SnipOverlaySession {
         &mut self,
         ctx: &egui::Context,
         draw_rect: Rect,
-        anchor_x: f32,
+        swatch_rect: Rect,
         monitor: Rect,
+        flat: bool,
     ) {
         let pop_w = self.color_popover.size.x;
         let pop_h = self.color_popover.size.y;
-        let pop_x = (anchor_x - pop_w * 0.5).clamp(
-            monitor.left() + 8.0,
-            (monitor.right() - pop_w - 8.0).max(monitor.left() + 8.0),
-        );
-        let pop_y = if draw_rect.bottom() + 8.0 + pop_h <= monitor.bottom() - 8.0 {
-            draw_rect.bottom() + 8.0
+        let (pop_x, pop_y) = if flat {
+            let x = (swatch_rect.center().x - pop_w * 0.5).clamp(
+                monitor.left() + 8.0,
+                (monitor.right() - pop_w - 8.0).max(monitor.left() + 8.0),
+            );
+            let y = if draw_rect.top() - 10.0 - pop_h >= monitor.top() + 8.0 {
+                draw_rect.top() - 10.0 - pop_h
+            } else {
+                (draw_rect.bottom() + 10.0)
+                    .min((monitor.bottom() - pop_h - 8.0).max(monitor.top() + 8.0))
+            };
+            (x, y)
         } else {
-            (draw_rect.top() - 8.0 - pop_h).max(monitor.top() + 8.0)
+            let x = if draw_rect.right() + 12.0 + pop_w <= monitor.right() - 8.0 {
+                draw_rect.right() + 12.0
+            } else {
+                (draw_rect.left() - 12.0 - pop_w).max(monitor.left() + 8.0)
+            };
+            let y = (swatch_rect.top() - 4.0).clamp(
+                monitor.top() + 8.0,
+                (monitor.bottom() - pop_h - 8.0).max(monitor.top() + 8.0),
+            );
+            (x, y)
         };
 
         let (_, event) =

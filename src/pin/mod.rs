@@ -4,9 +4,9 @@ use crate::capture::CroppedImage;
 use crate::snip::SnipCommand;
 use crate::ui::theme;
 use egui::{
-    Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Key, Modifiers, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
-    ViewportCommand, ViewportId,
+    Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Key, Margin, Modifiers, Popup,
+    Pos2, Rect, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,20 @@ const MAX_ZOOM: f32 = 4.0;
 const MIN_OPACITY: f32 = 0.2;
 const MAX_OPACITY: f32 = 1.0;
 const HUD_DURATION: Duration = Duration::from_millis(1100);
+
+const SURFACE_BG: Color32 = theme::BG_WINDOW;
+const SURFACE_BORDER: Color32 = theme::BORDER_SUBTLE;
+const PIN_INNER_RIM: Color32 = Color32::from_rgba_premultiplied(46, 46, 46, 46); // rgba(255,255,255,.18)
+const PIN_CLOSE_SIZE: f32 = 28.0; // .ib.hb
+const PIN_CLOSE_RADIUS: u8 = 7;
+const PIN_CLOSE_HOVER_BG: Color32 = Color32::from_rgb(44, 44, 48); // #1a1a1d + rgba(255,255,255,.07)
+const PIN_CLOSE_BORDER: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 28);
+const MENU_WIDTH: f32 = 210.0; // .menu.beside
+const MENU_ROW_HEIGHT: f32 = 28.0; // .menurow
+const MENU_ROW_HOVER_BG: Color32 = theme::BORDER_SUBTLE;
+const MENU_LABEL_FG: Color32 = Color32::from_rgb(236, 236, 239); // #ececef
+const MENU_HINT_FG: Color32 = Color32::from_rgb(133, 133, 142); // #85858e
+const MENU_SEP_COLOR: Color32 = theme::BG_OVERLAY_BTN_HOVER;
 
 pub struct PinCommandEvent {
     pub pin_id: u64,
@@ -89,11 +103,20 @@ impl PinRuntimeState {
     ) {
         self.sync_win32_style();
         let ctx = ui.ctx();
-        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+        let menu_id = egui::Id::unique(("reticle-pin-context-menu", self.title.as_str()));
+        let menu_open = Popup::is_id_open(ctx, menu_id);
+
+        if ctx.input(|i| i.viewport().close_requested()) {
             self.request_close(ctx);
             return;
         }
-        self.handle_shortcuts(ctx, &push_event);
+        if !menu_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.request_close(ctx);
+            return;
+        }
+        if !menu_open {
+            self.handle_shortcuts(ctx, &push_event);
+        }
 
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -109,9 +132,22 @@ impl PinRuntimeState {
                     Color32::WHITE,
                 );
 
-                self.paint_overlay_controls(&painter, rect, &response);
+                self.paint_overlay_controls(&painter, rect, &response, menu_open);
                 self.paint_hud_notice(&painter, rect);
-                response.context_menu(|ui| self.render_context_menu(ui, total_pins, &push_event));
+                Popup::context_menu(&response)
+                    .id(menu_id)
+                    .frame(pin_menu_frame())
+                    .show(|ui| {
+                        let available = (rect.size() - Vec2::splat(12.)).max(Vec2::splat(28.));
+                        egui::ScrollArea::both()
+                            .min_scrolled_width(28.)
+                            .min_scrolled_height(28.)
+                            .max_width(available.x.min(MENU_WIDTH - 12.))
+                            .max_height(available.y)
+                            .show(ui, |ui| {
+                                self.render_context_menu(ui, total_pins, &push_event)
+                            });
+                    });
             });
     }
 
@@ -156,30 +192,29 @@ impl PinRuntimeState {
         painter: &egui::Painter,
         rect: Rect,
         response: &egui::Response,
+        menu_open: bool,
     ) {
         let ctx = painter.ctx();
         let hovered = ctx.input(|i| i.pointer.has_pointer());
-        let border_col = if hovered {
-            theme::ACCENT_PICK
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-        };
         painter.rect_stroke(
             rect,
-            0.0,
-            Stroke::new(if hovered { 1.5 } else { 1.0 }, border_col),
+            CornerRadius::same(theme::RADIUS_MD),
+            Stroke::new(1.0, PIN_INNER_RIM),
             StrokeKind::Inside,
         );
 
-        let close_btn_rect = Rect::from_min_size(
-            Pos2::new(rect.right() - 26.0, rect.top() + 6.0),
-            Vec2::splat(20.0),
-        );
+        let close_btn_rect = pin_close_btn_rect(rect);
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-        let over_close = hovered && pointer_pos.is_some_and(|p| close_btn_rect.contains(p));
+        let show_close = hovered && rect.width() >= 56.0 && rect.height() >= 44.0;
+        let over_close =
+            !menu_open && show_close && pointer_pos.is_some_and(|p| close_btn_rect.contains(p));
 
-        if hovered && rect.width() >= 56.0 && rect.height() >= 36.0 {
-            paint_close_button(painter, close_btn_rect.center(), over_close);
+        if show_close {
+            paint_close_button(painter, close_btn_rect, over_close);
+        }
+
+        if menu_open {
+            return;
         }
 
         if over_close {
@@ -207,25 +242,25 @@ impl PinRuntimeState {
             self.hud_notice = None;
             return;
         }
-        let font = FontId::monospace(11.5);
-        let galley = painter.layout_no_wrap(label.clone(), font, theme::TEXT_PRIMARY);
-        let pad = Vec2::new(7.0, 3.0);
+        let font = FontId::monospace(11.0);
+        let galley = painter.layout_no_wrap(label.clone(), font, theme::TEXT_SECONDARY);
+        let pad = Vec2::new(7.0, 4.0);
         let pill = Rect::from_min_size(
             Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
             galley.size() + pad * 2.0,
         );
         painter.rect_filled(
             pill,
-            CornerRadius::same(10),
-            Color32::from_rgba_unmultiplied(15, 15, 15, 236),
+            CornerRadius::same(theme::RADIUS_SM),
+            Color32::from_rgba_unmultiplied(SURFACE_BG.r(), SURFACE_BG.g(), SURFACE_BG.b(), 242),
         );
         painter.rect_stroke(
             pill,
-            CornerRadius::same(10),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0, SURFACE_BORDER),
             StrokeKind::Inside,
         );
-        painter.galley(pill.min + pad, galley, theme::TEXT_PRIMARY);
+        painter.galley(pill.min + pad, galley, theme::TEXT_SECONDARY);
         painter
             .ctx()
             .request_repaint_after(Duration::from_millis(80));
@@ -237,28 +272,32 @@ impl PinRuntimeState {
         total_pins: usize,
         push_event: impl Fn(&Arc<CroppedImage>, SnipCommand),
     ) {
-        let action = |ui: &mut egui::Ui, label: &str, command| {
-            if ui.button(label).clicked() {
+        ui.set_min_width(MENU_WIDTH - 12.0);
+        ui.set_max_width(MENU_WIDTH - 12.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        let action = |ui: &mut egui::Ui, label: &str, hint: &str, command| {
+            if menu_row(ui, label, hint) {
                 push_event(&self.cropped, command);
                 ui.close();
             }
         };
-        action(ui, "Copy Image  (Ctrl+C)", SnipCommand::CopyImage);
-        action(ui, "Save PNG  (Ctrl+S)", SnipCommand::SavePng);
-        ui.separator();
-        action(ui, "OCR Copy Text  (O)", SnipCommand::OcrCopy);
-        action(ui, "Translate  (T)", SnipCommand::Translate);
-        action(ui, "Explain Code", SnipCommand::ExplainCode);
-        ui.separator();
-        if ui.button("Reset Zoom & Opacity  (0)").clicked() {
+        action(ui, "Copy image", "Ctrl+C", SnipCommand::CopyImage);
+        action(ui, "Save PNG", "Ctrl+S", SnipCommand::SavePng);
+        menu_divider(ui);
+        action(ui, "Extract text", "O", SnipCommand::OcrCopy);
+        action(ui, "Translate", "T", SnipCommand::Translate);
+        action(ui, "Explain code", "", SnipCommand::ExplainCode);
+        menu_divider(ui);
+        if menu_row(ui, "Reset view", "0") {
             self.reset_view(ui.ctx());
             ui.close();
         }
-        if ui.button("Close Pin  (Esc)").clicked() {
+        if menu_row(ui, "Close pin", "Esc") {
             self.request_close(ui.ctx());
             ui.close();
         }
-        if total_pins > 1 && ui.button("Close All Pins").clicked() {
+        if total_pins > 1 && menu_row(ui, "Close all pins", "") {
             self.close_all_requested = true;
             ui.ctx().request_repaint_of(ViewportId::ROOT);
             ui.close();
@@ -266,22 +305,99 @@ impl PinRuntimeState {
     }
 }
 
-fn paint_close_button(painter: &egui::Painter, c: Pos2, over_close: bool) {
-    let bg = if over_close {
-        theme::CLOSE_HOVER_BG
-    } else {
-        Color32::from_rgba_unmultiplied(15, 15, 15, 224)
-    };
-    painter.circle_filled(c, 10.0, bg);
-    if !over_close {
-        painter.circle_stroke(
-            c,
-            10.0,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+fn pin_menu_frame() -> Frame {
+    Frame::new()
+        .fill(SURFACE_BG)
+        .stroke(Stroke::new(1.0, SURFACE_BORDER))
+        .corner_radius(CornerRadius::same(theme::RADIUS_LG))
+        .inner_margin(Margin::same(5))
+        .shadow(Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        })
+}
+
+fn menu_row(ui: &mut egui::Ui, label: &str, hint: &str) -> bool {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, MENU_ROW_HEIGHT), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+
+    if hovered {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            MENU_ROW_HOVER_BG,
+        );
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let label_galley =
+        p.layout_no_wrap(label.to_string(), FontId::proportional(13.0), MENU_LABEL_FG);
+    p.galley(
+        Pos2::new(
+            rect.left() + 10.0,
+            rect.center().y - label_galley.size().y * 0.5,
+        ),
+        label_galley,
+        MENU_LABEL_FG,
+    );
+
+    if !hint.is_empty() {
+        let hint_galley =
+            p.layout_no_wrap(hint.to_string(), FontId::proportional(12.0), MENU_HINT_FG);
+        p.galley(
+            Pos2::new(
+                rect.right() - 10.0 - hint_galley.size().x,
+                rect.center().y - hint_galley.size().y * 0.5,
+            ),
+            hint_galley,
+            MENU_HINT_FG,
         );
     }
-    let r = 3.2;
-    let s = Stroke::new(1.35, theme::TEXT_PRIMARY);
+
+    resp.clicked()
+}
+
+fn menu_divider(ui: &mut egui::Ui) {
+    let width = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 13.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left() + 10.0, y),
+            Pos2::new(rect.right() - 10.0, y),
+        ],
+        Stroke::new(1.0, MENU_SEP_COLOR),
+    );
+}
+
+fn pin_close_btn_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(rect.right() - 6.0 - PIN_CLOSE_SIZE, rect.top() + 6.0),
+        Vec2::splat(PIN_CLOSE_SIZE),
+    )
+}
+
+fn paint_close_button(painter: &egui::Painter, rect: Rect, over_close: bool) {
+    let bg = if over_close {
+        PIN_CLOSE_HOVER_BG
+    } else {
+        SURFACE_BG
+    };
+    let radius = CornerRadius::same(PIN_CLOSE_RADIUS);
+    painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, PIN_CLOSE_BORDER),
+        StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let r = 4.2;
+    let s = Stroke::new(1.5, Color32::WHITE);
     painter.line_segment(
         [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
         s,
@@ -519,5 +635,110 @@ mod tests {
         assert_eq!(clamp_opacity(0.0), MIN_OPACITY);
         assert_eq!(clamp_opacity(2.0), MAX_OPACITY);
         assert_eq!(clamp_opacity(0.7), 0.7);
+    }
+
+    #[test]
+    fn pin_close_button_rect_matches_top_right_inset() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(450.0, 270.0));
+        let close = pin_close_btn_rect(rect);
+        assert_eq!(close.size(), Vec2::splat(28.0));
+        assert_eq!(close.right(), 444.0);
+        assert_eq!(close.top(), 6.0);
+    }
+
+    #[test]
+    fn pin_close_click_and_escape_respect_open_context_menu() {
+        let ctx = egui::Context::default();
+        let crop = CroppedImage {
+            width: 200,
+            height: 150,
+            rgba: vec![20; 200 * 150 * 4],
+            screen_rect: crate::capture::ScreenRect {
+                x: 100,
+                y: 100,
+                width: 200,
+                height: 150,
+            },
+        };
+        let pin = PinnedSnip::new(7, &ctx, Arc::new(crop));
+        let mut state = pin.state.lock().unwrap();
+        let menu_id = egui::Id::unique(("reticle-pin-context-menu", state.title.as_str()));
+        let close_center =
+            pin_close_btn_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 150.0))).center();
+
+        // Simulate open context menu + pointer click over the close button rect.
+        Popup::open_id(&ctx, menu_id);
+        let click_events = vec![
+            egui::Event::PointerMoved(close_center),
+            egui::Event::PointerButton {
+                pos: close_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: close_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 150.0))),
+                events: click_events.clone(),
+                ..Default::default()
+            },
+            |ui| {
+                state.render(ui, 1, |_, _| {});
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            !state.close_requested,
+            "menu open must block close-button click"
+        );
+
+        // Escape while menu is open must not close the pin itself.
+        Popup::open_id(&ctx, menu_id);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 150.0))),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                state.render(ui, 1, |_, _| {});
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            !state.close_requested,
+            "Escape while menu is open must not close pin"
+        );
+
+        // Once menu is closed, clicking the close button closes the pin.
+        Popup::close_id(&ctx, menu_id);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 150.0))),
+                events: click_events,
+                ..Default::default()
+            },
+            |ui| {
+                state.render(ui, 1, |_, _| {});
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            state.close_requested,
+            "clicking close button when menu closed must close pin"
+        );
     }
 }

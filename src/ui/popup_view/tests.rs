@@ -75,11 +75,11 @@ fn header_pin_and_close_buttons_are_clickable_and_not_blocked_by_header_drag() {
     run_frame(&ctx, &mut app, init);
     assert!(!app.pinned);
 
-    let pin_pos = Pos2::new(POPUP_WIDTH - 10.0 - 32.0 - 8.0 - 16.0, HEADER_HEIGHT * 0.5);
+    let pin_pos = Pos2::new(POPUP_WIDTH - 10.0 - 28.0 - 8.0 - 14.0, HEADER_HEIGHT * 0.5);
     simulate_click(&ctx, &mut app, pin_pos);
     assert!(app.pinned, "Pin button click must toggle pinned=true");
 
-    let close_pos = Pos2::new(POPUP_WIDTH - 10.0 - 16.0, HEADER_HEIGHT * 0.5);
+    let close_pos = Pos2::new(POPUP_WIDTH - 10.0 - 14.0, HEADER_HEIGHT * 0.5);
     simulate_click(&ctx, &mut app, close_pos);
     assert!(
         matches!(app.content, PopupContent::Hidden),
@@ -162,7 +162,7 @@ fn detects_code_language_and_human_language_names() {
         detect_code_language("Intro\n```rust\nlet x = 1;\n```").map(|(l, _)| l),
         Some("Rust")
     );
-    assert_eq!(short_provider_display("OpenRouter · Claude"), "Claude");
+    assert_eq!(provider_meta_label("OpenRouter · Claude"), "Claude");
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn quick_ask_focuses_input_on_frame_one_and_distinguishes_enter_vs_shift_enter()
                 state
                     .error
                     .as_deref()
-                    .is_some_and(|e| e.contains("config.json")),
+                    .is_some_and(|e| e.contains("API key") && e.contains("Settings")),
                 "Plain Enter should trigger submit_quick_ask (showing missing-key error when unconfigured)"
             );
         }
@@ -444,14 +444,15 @@ fn quick_ask_preview_preserves_aspect_ratio_and_bounds_for_wide_normal_and_tall(
         for clipped in &out.shapes {
             let r = clipped.shape.visual_bounding_rect();
             max_shape_right = max_shape_right.max(r.right());
-            if let egui::epaint::Shape::Mesh(mesh) = &clipped.shape
-                && mesh.texture_id == tex_id
+            if let egui::epaint::Shape::Rect(rect) = &clipped.shape
+                && rect.fill_texture_id() == tex_id
             {
-                preview_rect = Some(r);
+                assert_eq!(rect.corner_radius, CornerRadius::same(5));
+                preview_rect = Some(rect.rect);
             }
         }
 
-        let pr = preview_rect.expect("preview texture mesh must be painted");
+        let pr = preview_rect.expect("rounded preview texture must be painted");
         assert!(
             pr.width() <= QUICK_ASK_PREVIEW_MAX_W + 0.5
                 && pr.height() <= QUICK_ASK_PREVIEW_MAX_H + 0.5,
@@ -460,11 +461,10 @@ fn quick_ask_preview_preserves_aspect_ratio_and_bounds_for_wide_normal_and_tall(
             pr.height()
         );
         assert!(
-            (pr.width() - (expected.x - 2.0)).abs() <= 1.5
-                && (pr.height() - (expected.y - 2.0)).abs() <= 1.5,
+            (pr.width() - expected.x).abs() <= 1.5 && (pr.height() - expected.y).abs() <= 1.5,
             "rendered preview ({w}x{h}) expected ~{:.1}x{:.1}, got {:.1}x{:.1}",
-            expected.x - 2.0,
-            expected.y - 2.0,
+            expected.x,
+            expected.y,
             pr.width(),
             pr.height()
         );
@@ -503,8 +503,8 @@ fn quick_ask_preview_remove_button_clears_attachment_and_preview() {
     );
 
     let remove_pos = Pos2::new(
-        QUICK_ASK_POPUP_WIDTH - 16.0 - 10.0 - 12.0,
-        HEADER_HEIGHT + 8.0 + 32.0,
+        QUICK_ASK_POPUP_WIDTH - 16.0 - 6.0 - 14.0,
+        HEADER_HEIGHT + 16.0 + 38.0,
     );
     let mut down = egui::RawInput {
         screen_rect: Some(screen),
@@ -718,4 +718,439 @@ fn explain_fallback_renders_local_ocr_below_warning() {
         has_fallback_text,
         "Explain Code fallback must render local OCR text below the warning banner"
     );
+}
+
+#[test]
+fn provider_meta_label_and_config_meta_format_accurately() {
+    assert_eq!(
+        provider_meta_label("Windows OCR · Google Translate"),
+        "Google Translate"
+    );
+    assert_eq!(
+        provider_meta_label("Gemini (gemini-2.5-flash)"),
+        "Gemini · gemini-2.5-flash"
+    );
+    assert_eq!(
+        provider_meta_label("OpenRouter (anthropic/claude-3.5-sonnet)"),
+        "OpenRouter · claude-3.5-sonnet"
+    );
+    assert_eq!(provider_meta_label("OpenAI"), "OpenAI");
+
+    let mut cfg = AppConfig::default();
+    cfg.ai_provider.model = "openai/gpt-4o-mini".to_string();
+    assert_eq!(config_provider_meta(&cfg), "Gemini · gpt-4o-mini");
+}
+
+#[test]
+fn markdown_supports_headings_lists_quotes_rules_and_inline_styles_within_width() {
+    let ctx = egui::Context::default();
+    let (mut app, _rt) = test_popup_with_error(&ctx);
+    app.active_action = SnipAction::ExplainCode;
+    app.content = PopupContent::Result {
+        output: SnipOutput {
+            primary_text: "\
+## Overview\n\
+\n\
+Uses `badge_colors` with **strict** *exhaustive* matching.\n\
+\n\
+1. First step checks `Kind::Code`.\n\
+2. Second step returns colors.\n\
+\n\
+> Keep pairs aligned for readability.\n\
+\n\
+---\n\
+\n\
+```rust\n\
+fn badge_colors(kind: Kind) -> (&'static str, &'static str) {\n\
+    (\"#111\", \"#fff\")\n\
+}\n\
+```"
+            .to_string(),
+            original_text: None,
+            detected_language: None,
+            provider_label: "Gemini (gemini-2.5-flash)".to_string(),
+            warning: None,
+            is_markdown: true,
+        },
+        is_streaming: false,
+    };
+
+    let width = 448.0;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 520.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    out.textures_delta.clear();
+
+    let max_right = out
+        .shapes
+        .iter()
+        .map(|s| s.shape.visual_bounding_rect().right())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_right <= width + 1.0,
+        "Rich markdown must stay within 448px, got max_right={max_right:.1}px"
+    );
+
+    let all_text: String = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "Overview",
+        "badge_colors",
+        "1.",
+        "2.",
+        "Keep pairs aligned",
+        "rust",
+    ] {
+        assert!(
+            all_text.contains(needle),
+            "expected rendered markdown to include {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn translate_panel_renders_translation_divider_and_source_text() {
+    let ctx = egui::Context::default();
+    let (mut app, _rt) = test_popup_with_error(&ctx);
+    app.active_action = SnipAction::Translate;
+    app.content = PopupContent::Result {
+        output: SnipOutput {
+            primary_text: "Press Enter to copy the selection.".to_string(),
+            original_text: Some("Appuyez sur Entrée pour copier.".to_string()),
+            detected_language: Some("fr".to_string()),
+            provider_label: "Windows OCR · Google Translate".to_string(),
+            warning: None,
+            is_markdown: false,
+        },
+        is_streaming: false,
+    };
+
+    let width = 448.0;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 360.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    out.textures_delta.clear();
+
+    let texts: Vec<&str> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    let joined = texts.join(" ");
+    assert!(joined.contains("Translate"));
+    assert!(joined.contains("French"));
+    assert!(joined.contains("Press Enter to copy the selection."));
+    assert!(joined.contains("Appuyez sur Entrée pour copier."));
+    assert!(joined.contains("Google Translate"));
+    assert!(joined.contains("New snip"));
+    let language = app.config.target_language.clone();
+    app.swap_translation();
+    assert!(app.translation_swapped);
+    let PopupContent::Result { output, .. } = &app.content else {
+        unreachable!()
+    };
+    assert_eq!(output.primary_text, "Appuyez sur Entrée pour copier.");
+    assert_eq!(app.config.target_language, language);
+    app.swap_translation();
+    assert!(!app.translation_swapped);
+    let PopupContent::Result { output, .. } = &app.content else {
+        unreachable!()
+    };
+    assert_eq!(output.primary_text, "Press Enter to copy the selection.");
+}
+
+#[test]
+fn ocr_panel_shows_gutter_for_formatted_code_and_hides_for_raw_view() {
+    let ctx = egui::Context::default();
+    let (mut app, _rt) = test_popup_with_error(&ctx);
+    let code = "fn main() {\n    println!(\"hi\");\n}";
+    app.content = PopupContent::Ocr {
+        ocr_request_id: 7,
+        text: code.to_string(),
+        raw_text: code.to_string(),
+        format_kind: Some(SmartFormatKind::Code),
+        format_badge: Some("Code"),
+        ai_enhancing: false,
+        local_ocr_pending: false,
+        pending_ai_error: None,
+        user_edited: false,
+        is_formatted_view: true,
+    };
+    let width = 448.0;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 320.0));
+    let mut formatted_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    formatted_out.textures_delta.clear();
+    let has_gutter = formatted_out.shapes.iter().any(|s| match &s.shape {
+        egui::epaint::Shape::Text(t) => t.galley.text() == "1\n2\n3",
+        _ => false,
+    });
+    assert!(has_gutter, "Formatted code OCR must display line numbers");
+    let label_rect = |label: &str| {
+        formatted_out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing OCR control {label}"))
+    };
+    let raw = label_rect("Raw");
+    assert!(raw.right() < label_rect("Formatted").left());
+    for name in ["Code", "Join lines", "Formatted"] {
+        assert!(
+            (label_rect(name).center().y - raw.center().y).abs() < 1.5,
+            "misaligned {name}"
+        );
+    }
+
+    if let PopupContent::Ocr {
+        is_formatted_view, ..
+    } = &mut app.content
+    {
+        *is_formatted_view = false;
+    }
+    let mut raw_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    raw_out.textures_delta.clear();
+    let raw_has_gutter = raw_out.shapes.iter().any(|s| match &s.shape {
+        egui::epaint::Shape::Text(t) => t.galley.text() == "1\n2\n3",
+        _ => false,
+    });
+    assert!(!raw_has_gutter, "Raw OCR view must hide line numbers");
+    let raw_text: String = raw_out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(raw_text.contains("Raw OCR"));
+    assert!(raw_text.contains("Read on this PC"));
+    assert!(raw_text.contains("Join lines"));
+    assert!(raw_text.contains("New snip"));
+}
+
+#[test]
+fn explain_panel_renders_dock_composer_and_prompt_chips_when_configured() {
+    let ctx = egui::Context::default();
+    let (mut app, _rt) = test_popup_with_error(&ctx);
+    app.config.ai_provider.api_key = "test-key".to_string();
+    app.active_action = SnipAction::ExplainCode;
+    app.content = PopupContent::Result {
+        output: SnipOutput {
+            primary_text: "Explains `badge_colors` exhaustively.".to_string(),
+            original_text: None,
+            detected_language: None,
+            provider_label: "Gemini (gemini-2.5-flash)".to_string(),
+            warning: None,
+            is_markdown: true,
+        },
+        is_streaming: false,
+    };
+
+    let width = 448.0;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 400.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    out.textures_delta.clear();
+
+    let all_text: String = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(all_text.contains("Explain"));
+    assert!(all_text.contains("Any edge cases?"));
+    assert!(all_text.contains("Simplify this"));
+    assert!(all_text.contains("Ask a follow-up"));
+    assert!(all_text.contains("Gemini · gemini-2.5-flash"));
+}
+
+#[test]
+fn quick_ask_panel_renders_right_aligned_user_bubble_and_starter_chips() {
+    use crate::providers::AskTurn;
+
+    let ctx = egui::Context::default();
+    let (mut app, _rt) = test_popup_with_error(&ctx);
+    app.config.ai_provider.api_key = "test-key".to_string();
+    let state = QuickAskState::new(
+        Some(AskAttachment::Text {
+            content: "hello".to_string(),
+            label: "Clipboard (5 chars)".to_string(),
+        }),
+        None,
+    );
+    app.content = PopupContent::QuickAsk(state);
+
+    let width = 448.0;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 320.0));
+    let mut starter_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    starter_out.textures_delta.clear();
+    let starter_text: String = starter_out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(starter_text.contains("Ask"));
+    assert!(starter_text.contains("What is this?"));
+    assert!(starter_text.contains("Summarize key details"));
+    assert!(starter_text.contains("Enter to send"));
+
+    let mut conv_state = QuickAskState::new(None, None);
+    conv_state.turns.push(AskTurn {
+        role: AskRole::User,
+        text: "Short question".to_string(),
+        attachment: None,
+    });
+    conv_state.turns.push(AskTurn {
+        role: AskRole::Assistant,
+        text: "Here is the answer.".to_string(),
+        attachment: None,
+    });
+    app.content = PopupContent::QuickAsk(conv_state);
+    let mut conv_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| render_popup(&mut app, ui, &ctx.clone()),
+    );
+    conv_out.textures_delta.clear();
+    let bubble_rect = conv_out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) if r.fill == widgets::USER_BUBBLE_BG => Some(r.rect),
+            _ => None,
+        })
+        .next()
+        .expect("User bubble rect must be painted");
+    assert!(
+        bubble_rect.right() > width - 32.0,
+        "User bubble must be right-aligned near right padding, got right={:.1}",
+        bubble_rect.right()
+    );
+    assert!(
+        bubble_rect.width() < width * 0.6,
+        "Short user bubble must hug content instead of spanning full width, got width={:.1}",
+        bubble_rect.width()
+    );
+}
+
+#[test]
+fn explain_answers_render_in_chronological_order_after_streaming_and_on_failure() {
+    use crate::providers::{AskRole, AskTurn};
+    let ctx = egui::Context::default();
+    let (mut app, _) = test_popup_with_error(&ctx);
+    app.active_action = SnipAction::ExplainCode;
+    app.explain_history = vec![
+        AskTurn {
+            role: AskRole::Assistant,
+            text: "Original answer".into(),
+            attachment: None,
+        },
+        AskTurn {
+            role: AskRole::User,
+            text: "Next question".into(),
+            attachment: None,
+        },
+    ];
+    for (streaming, answer, warning) in [
+        (true, "Partial", None),
+        (false, "Final answer", None),
+        (false, "", Some("Network failure".into())),
+    ] {
+        app.content = PopupContent::Result {
+            output: SnipOutput {
+                primary_text: answer.into(),
+                provider_label: "Gemini".into(),
+                original_text: None,
+                detected_language: None,
+                warning,
+                is_markdown: true,
+            },
+            is_streaming: streaming,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(448., 520.))),
+                ..Default::default()
+            },
+            |ui| render_popup(&mut app, ui, &ctx),
+        );
+        out.textures_delta.clear();
+        let y = |label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos.y),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert!(y("Original answer") < y("Next question"));
+        assert!(
+            y("Next question")
+                < y(if answer.is_empty() {
+                    "Retry follow-up"
+                } else {
+                    answer
+                })
+        );
+    }
 }

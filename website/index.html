@@ -3,600 +3,236 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Reticle · Snip, pin, and copy text from anything on Windows</title>
-  <meta name="description" content="One hotkey freezes your screen. Mark it up, pin it on top, or copy text out of anything. A native 11.4 MB Windows app, free and open source." />
+  <title>Reticle: select anything on your Windows screen</title>
+  <meta name="description" content="Freeze your screen, then copy text, translate, mark up, record, or pin anything on it. Free and open source for Windows." />
+  <meta property="og:title" content="Reticle: select anything on your Windows screen" />
+  <meta property="og:description" content="Freeze your screen, then copy text, translate, mark up, record, or pin anything on it. Free and open source for Windows." />
+  <meta property="og:type" content="website" />
   <link rel="icon" href="/favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="manifest" href="/site.webmanifest" />
-  <meta name="theme-color" content="#F1F2F4" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <meta name="theme-color" content="#060B10" />
   <link rel="stylesheet" href="/src/styles/main.css" />
+  <noscript><style>.hero { background: #060b10 url(/scene/station.webp) center bottom / cover; } .hero .sel, .hero .bar, .control, .stage > :not(.talking), .jumps, .try { display: none; } .scenes, .stage { height: auto !important; } .talking { position: static !important; width: auto !important; padding: 80px var(--edge); } .talking ol { gap: 48px; } .caption { grid-area: auto !important; transform: none !important; opacity: 1 !important; visibility: visible !important; }</style></noscript>
 </head>
-<body class="selection:bg-accent selection:text-white">
+<body>
+  <a class="skip" href="#main">Skip to content</a>
 
-  <!-- HEADER -->
-  <header id="site-header" class="site-header fixed top-0 inset-x-0 z-40">
-    <div class="max-w-[1200px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-6">
-      <a href="#top" class="logo-mark flex items-center gap-2.5 shrink-0" aria-label="Reticle home">
-        <svg width="22" height="22" viewBox="0 0 256 256" fill="none" aria-hidden="true" class="overflow-visible">
-          <path fill="currentColor" d="M115 42 H36 A20 20 0 0 0 16 62 V220 A20 20 0 0 0 36 240 H194 A20 20 0 0 0 214 220 V141 H167 A52 52 0 1 1 115 89 V42 Z" />
-          <path class="logo-corner" fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z" />
-        </svg>
-        <span class="text-[19px] font-semibold tracking-[-0.03em]">Reticle</span>
-      </a>
-
-      <nav class="hidden md:flex items-center gap-8 text-sm text-muted">
-        <a href="#demo" class="hover:text-ink transition-colors">Demo</a>
-        <a href="#text" class="hover:text-ink transition-colors">Copy text</a>
-        <a href="#pins" class="hover:text-ink transition-colors">Pins</a>
-        <a href="#keys" class="hover:text-ink transition-colors">Shortcuts</a>
-        <a href="#pricing" class="hover:text-ink transition-colors">Pricing</a>
-      </nav>
-
-      <div class="flex items-center gap-2 shrink-0">
-        <button type="button" class="open-dl-btn btn-primary px-4 py-2 rounded-lg text-sm font-medium">Download</button>
-        <button id="mobile-menu-btn" type="button" aria-label="Menu" aria-expanded="false" class="md:hidden p-2 rounded-lg btn-outline">
-          <i data-lucide="menu" class="w-4 h-4"></i>
-        </button>
-      </div>
-    </div>
-
-    <div id="mobile-menu" class="hidden md:hidden border-t border-line bg-canvas px-5 py-3">
-      <nav class="flex flex-col text-[15px]">
-        <a href="#demo" class="py-2.5 border-b border-line">Demo</a>
-        <a href="#text" class="py-2.5 border-b border-line">Copy text</a>
-        <a href="#pins" class="py-2.5 border-b border-line">Pins</a>
-        <a href="#keys" class="py-2.5 border-b border-line">Shortcuts</a>
-        <a href="#pricing" class="py-2.5">Pricing</a>
-      </nav>
-    </div>
-    <div id="scroll-progress" class="scroll-progress" aria-hidden="true"></div>
+  <header class="top">
+    <a href="./" class="brand" aria-label="Reticle home">
+      <svg viewBox="16 40 872 176" aria-hidden="true">
+        <g transform="translate(16 40) scale(.6875)">
+          <path d="M118 45H42A17 17 0 0 0 25 62V214A17 17 0 0 0 42 231H194A17 17 0 0 0 211 214V138H175A57 57 0 1 1 118 81V45Z" />
+          <path class="snip" d="M138 25H214A17 17 0 0 1 231 42V118H195A57 57 0 0 0 138 61V25Z" />
+        </g>
+        <g transform="translate(-60)">
+          <path fill-rule="evenodd" d="M296 74H340A32 32 0 0 1 351.6 135.8L378.3 182H355L329.6 138H314V182H296V74ZM314 90V122H338A16 16 0 0 0 338 90H314Z" />
+          <path d="M404 74H468V90H422V119H460V135H422V166H468V182H404V74Z" />
+          <path d="M486 74H558V90H531V182H513V90H486V74Z" />
+          <path d="M578 74H596V182H578V74Z" />
+          <path d="M720.1 102H699.8A34 40 0 1 0 699.8 154H720.1A52 56 0 1 1 720.1 102Z" />
+          <path d="M742 74H760V166H800V182H742V74Z" />
+          <path d="M820 74H884V90H838V119H876V135H838V166H884V182H820V74Z" />
+        </g>
+      </svg>
+    </a>
+    <nav aria-label="Main">
+      <a href="#scenes">Features</a>
+      <a href="#privacy">Privacy</a>
+      <a href="https://github.com/braces157/reticle">GitHub</a>
+    </nav>
   </header>
 
-  <main>
-    <!-- HERO: monumental headline + live product stage -->
-    <section id="top" class="relative isolate pt-32 sm:pt-40 pb-20 sm:pb-28">
-      <div class="hero-bg" aria-hidden="true">
-        <div id="hero-bg-stage" class="hero-bg-stage">
-          <div id="hero-bg-base" class="hero-bg-img"></div>
-          <video
-            id="hero-freeze-video"
-            class="hero-freeze-video"
-            src="/hero-freeze.mp4"
-            poster="/hero-bg.webp"
-            muted
-            playsinline
-            preload="auto"
-          ></video>
+  <main id="main">
+    <section id="hero" class="hero" data-state="loading">
+      <canvas id="scene" class="scene" role="img" aria-label="A commuter train at a rainy station at night, with Japanese signs on its side"></canvas>
+
+      <div class="pitch">
+        <h1 id="headline"><span>Select the</span> <span>unselectable.</span></h1>
+        <div class="pitch-row">
+          <p class="lede">Copy, translate, or pin anything on screen.</p>
+          <div class="cta">
+            <a class="btn btn-white" href="https://github.com/braces157/reticle/releases/latest/download/reticle.exe">Download for Windows</a>
+            <span>Free · v0.3.0</span>
+          </div>
         </div>
-        <div id="hero-freeze-dim" class="hero-freeze-dim"></div>
-        <div id="hero-shutter-flash" class="hero-shutter-flash"></div>
       </div>
-      <div class="relative max-w-[1200px] mx-auto px-5 sm:px-8">
-        <div class="text-center">
-          <h1 class="display">
-            <span class="block hero-enter" style="--d: 0ms">Select the</span>
-            <span id="hero-ocr-word" class="ocr-hero-marquee hero-enter mt-[0.12em]" style="--d: 90ms" title="Hover to scan, click to copy">
-              <span class="marquee-handle tl"></span>
-              <span class="marquee-handle tr"></span>
-              <span class="marquee-handle bl"></span>
-              <span class="marquee-handle br"></span>
-              <span class="ocr-word-raw">unselectable.</span>
-              <span class="ocr-word-decoded" aria-hidden="true">unselectable.</span>
-              <span class="hero-word-beam" aria-hidden="true"></span>
-            </span>
-          </h1>
 
-          <p class="prose-body hero-lead hero-enter mx-auto mt-10 sm:mt-12 text-lg" style="--d: 170ms">
-            One hotkey freezes your screen. Mark it up, pin it on top, or copy the text out of anything. A native Windows app that weighs 11.4&nbsp;MB.
-          </p>
+      <div id="sel" class="sel" tabindex="0" role="group" aria-label="Screen selection. Arrow keys move it, W picks the next sign, O reads the text, T translates, P pins, Enter copies.">
+        <span id="sel-size" class="sel-size"></span>
+        <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i>
+        <i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
+      </div>
 
-          <div class="hero-enter mt-8 flex flex-col items-center gap-4" style="--d: 240ms">
-            <div class="flex flex-wrap items-center justify-center gap-3">
-              <button type="button" class="open-dl-btn btn-primary inline-flex items-center gap-2.5 px-6 py-3.5 rounded-xl text-base font-medium">
-                <i data-lucide="download" class="w-[18px] h-[18px]"></i>
-                <span>Download for Windows</span>
-              </button>
-              <button type="button" class="open-snip-btn btn-outline bg-surface/85 backdrop-blur-sm inline-flex items-center gap-2.5 px-5 py-3.5 rounded-xl text-base font-medium">
-                <i data-lucide="crop" class="w-[18px] h-[18px] text-accent"></i>
-                <span>Try a live snip</span>
-                <kbd class="keycap">S</kbd>
-              </button>
-            </div>
-            <p id="hero-freeze-status" class="hero-freeze-prompt text-sm text-muted flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
-              <span class="inline-flex items-center gap-1.5">
-                <span id="hero-freeze-dot" class="led-dot"></span>
-                <span id="hero-freeze-label">Press <kbd class="keycap mx-0.5">S</kbd> — try it yourself.</span>
-              </span>
-              <span class="text-dim" aria-hidden="true">·</span>
-              <button id="hero-replay-freeze" type="button" class="text-ink/80 hover:text-accent underline underline-offset-4 decoration-line-strong hover:decoration-accent transition-colors cursor-pointer">
-                Replay freeze
-              </button>
-            </p>
-          </div>
+      <div id="bar" class="bar" role="toolbar" aria-label="Selection actions">
+        <button type="button" data-action="pin" aria-label="Pin" title="Pin to screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></button>
+        <i></i>
+        <button type="button" data-action="text"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</button>
+        <button type="button" data-action="translate"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</button>
+        <i></i>
+        <button type="button" data-action="copy" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button>
+      </div>
+
+      <div id="pop" class="pop" role="region" aria-labelledby="pop-title" aria-live="polite" hidden>
+        <div class="pop-head">
+          <svg class="mark" viewBox="0 0 256 256" aria-hidden="true"><path d="M118 45H42a17 17 0 0 0-17 17v152a17 17 0 0 0 17 17h152a17 17 0 0 0 17-17v-76h-36a57 57 0 1 1-57-57z" /><path class="snip" d="M138 25h76a17 17 0 0 1 17 17v76h-36a57 57 0 0 0-57-57z" /></svg>
+          <strong id="pop-title">Text</strong><span id="pop-note"></span>
+          <button id="pop-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg></button>
         </div>
-
-        <!-- Live sandbox window -->
-        <div id="demo" class="hero-window-enter mt-16 sm:mt-20 screen window">
-          <div class="px-3 sm:px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-3">
-            <div class="seg-track flex flex-nowrap overflow-x-auto max-w-full items-center gap-0.5 p-0.5 rounded-lg" role="tablist" aria-label="Demo mode">
-              <button type="button" data-mode="annotate" class="sb-mode-btn seg-active shrink-0 px-3 py-1.5 rounded-md text-[13px] font-medium">Snip &amp; mark up</button>
-              <button type="button" data-mode="pin" class="sb-mode-btn shrink-0 px-3 py-1.5 rounded-md text-[13px] font-medium text-muted hover:text-ink">Pin on top</button>
-              <button type="button" data-mode="ocr" class="sb-mode-btn shrink-0 px-3 py-1.5 rounded-md text-[13px] font-medium text-muted hover:text-ink">Copy text</button>
-              <button type="button" data-mode="explain" class="sb-mode-btn shrink-0 px-3 py-1.5 rounded-md text-[13px] font-medium text-muted hover:text-ink">Explain with AI</button>
-            </div>
-            <div class="flex flex-wrap items-center gap-3">
-              <div class="transport-group">
-                <button type="button" data-tool="snip" class="sb-tool-btn px-2.5 py-1.5 text-[13px] font-medium text-muted hover:text-ink">Snip</button>
-                <button type="button" data-tool="rect" class="sb-tool-btn px-2.5 py-1.5 text-[13px] font-medium text-muted hover:text-ink">Box</button>
-                <button type="button" data-tool="arrow" class="sb-tool-btn seg-active px-2.5 py-1.5 text-[13px] font-medium">Arrow</button>
-                <button type="button" data-tool="mosaic" class="sb-tool-btn px-2.5 py-1.5 text-[13px] font-medium text-muted hover:text-ink">Blur</button>
-                <button id="sb-undo" type="button" class="px-2.5 py-1.5 text-[13px] font-medium text-muted hover:text-ink inline-flex items-center gap-1" aria-label="Undo">
-                  <i data-lucide="undo-2" class="w-3.5 h-3.5"></i>
-                </button>
-              </div>
-              <div class="flex items-center gap-2">
-                <button type="button" data-color="#EF4444" class="sb-swatch w-4 h-4 rounded-full bg-[#EF4444] ring-2 ring-white ring-offset-2 ring-offset-[#0A0B0D]" aria-label="Red"></button>
-                <button type="button" data-color="#F59E0B" class="sb-swatch w-4 h-4 rounded-full bg-[#F59E0B] ring-offset-2 ring-offset-[#0A0B0D]" aria-label="Amber"></button>
-                <button type="button" data-color="#22C55E" class="sb-swatch w-4 h-4 rounded-full bg-[#22C55E] ring-offset-2 ring-offset-[#0A0B0D]" aria-label="Green"></button>
-                <button type="button" data-color="#38BDF8" class="sb-swatch w-4 h-4 rounded-full bg-[#38BDF8] ring-offset-2 ring-offset-[#0A0B0D]" aria-label="Blue"></button>
-              </div>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 lg:grid-cols-12">
-            <div id="sb-stage" class="lg:col-span-8 desktop-stage relative min-h-[420px] p-6 sm:p-8 grid grid-cols-1 sm:grid-cols-2 gap-5 content-center">
-              <div id="sb-guide-h" class="pointer-events-none absolute left-0 right-0 top-0 h-px bg-white/15 z-10"></div>
-              <div id="sb-guide-v" class="pointer-events-none absolute top-0 bottom-0 left-0 w-px bg-white/15 z-10"></div>
-              <div id="sb-loupe" class="pointer-events-none absolute top-0 left-0 z-30 px-2 py-0.5 rounded bg-canvas border border-line-strong font-mono text-[11px] text-ink opacity-0 transition-opacity">0, 0</div>
-
-              <div data-sb-card="annotate" class="rounded-lg bg-surface border border-line p-4 font-mono text-[13px] leading-relaxed">
-                <div class="text-dim mb-2">Paused tutorial · 04:18</div>
-                <div>export function formatPrice(n: number) &#123;</div>
-                <div class="pl-4 text-muted">return new Intl.NumberFormat('en-US',</div>
-                <div class="pl-4 text-muted">&#123; style: 'currency', currency: 'USD' &#125;).format(n);</div>
-                <div>&#125;</div>
-              </div>
-
-              <div data-sb-card="pin" class="rounded-lg bg-[#F4F4F1] text-[#111113] p-4 font-mono text-[13px]">
-                <div class="flex justify-between font-semibold border-b border-black/15 pb-2 mb-2">
-                  <span>Q3_ledger_scan.pdf</span>
-                  <span class="text-[#C8341A]">Locked</span>
-                </div>
-                <div class="flex justify-between py-1 border-b border-black/10"><span>Aspheric prism</span><span class="tabular">$1,740.00</span></div>
-                <div class="flex justify-between py-1 border-b border-black/10"><span>Optical mount</span><span class="tabular">$2,420.00</span></div>
-                <div class="flex justify-between pt-1.5 font-semibold"><span>Total</span><span class="tabular">$4,160.00</span></div>
-              </div>
-
-              <div data-sb-card="explain" class="rounded-lg bg-surface border border-line p-4 font-mono text-[13px] text-muted leading-relaxed">
-                <div class="text-dim mb-2">cargo check</div>
-                <div><span class="text-[#FF6A4D]">error[E0502]</span>: cannot borrow `frame` as mutable because it is also borrowed as immutable</div>
-              </div>
-
-              <div data-sb-card="ocr" class="rounded-lg bg-surface border border-line p-4">
-                <div class="font-mono text-dim text-[13px] mb-2">Dark app · text can't be selected</div>
-                <div class="font-semibold text-[17px]">東京・渋谷 夜間モード</div>
-                <div class="text-muted text-sm mt-1">画像や動画からそのまま文字をコピー</div>
-              </div>
-
-              <div id="sb-box" class="snip-box">
-                <span class="snip-handle tl"></span>
-                <span class="snip-handle tr"></span>
-                <span class="snip-handle bl"></span>
-                <span class="snip-handle br"></span>
-                <div id="sb-ocr-sweep" class="hidden ocr-sweep-line"></div>
-              </div>
-              <canvas id="sb-canvas" class="absolute inset-0 z-[25] pointer-events-none"></canvas>
-
-              <div id="sb-pin" class="hidden absolute right-6 bottom-6 z-30 w-60 rounded-lg bg-surface-2 border border-line-strong shadow-2xl p-3.5 cursor-grab active:cursor-grabbing">
-                <div class="flex items-center justify-between text-[13px] text-muted mb-1.5">
-                  <span class="inline-flex items-center gap-1.5 font-medium text-ink"><span class="led-dot"></span>Pinned · drag me</span>
-                  <span id="sb-pin-val" class="tabular text-ink">90%</span>
-                </div>
-                <div class="text-sm font-medium text-ink mb-2 tabular">INV-8841 · $4,160.00</div>
-                <div id="sb-pin-opacity" aria-label="Pin opacity"></div>
-              </div>
-            </div>
-
-            <div class="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-line p-6 flex flex-col justify-between gap-6">
-              <div>
-                <div class="flex flex-wrap items-center justify-between gap-2 text-[13px] mb-4">
-                  <span id="sb-out-badge" class="font-medium text-ink">Annotate &amp; copy</span>
-                  <span id="sb-out-time" class="text-muted tabular">Instant · Offline</span>
-                </div>
-                <h3 id="sb-out-title" class="text-xl font-semibold tracking-[-0.02em] text-ink mb-3">Ready to paste</h3>
-                <pre id="sb-out-body" class="font-sans text-sm text-muted whitespace-pre-wrap leading-relaxed min-h-[150px]"></pre>
-              </div>
-              <button id="sb-copy" type="button" class="btn-primary w-full py-2.5 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2">
-                <i data-lucide="copy" class="w-4 h-4"></i>
-                <span>Copy output</span>
-              </button>
-            </div>
-          </div>
+        <div class="pop-body">
+          <div id="pop-body" class="pop-result"></div>
+          <p id="pop-source" class="pop-source" hidden></p>
         </div>
-        <p class="mt-4 text-sm text-dim text-center">Drag on the stage to draw, or pick Snip to reselect a region.</p>
+        <div class="pop-foot"><button id="pop-copy" type="button" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button></div>
+      </div>
+
+      <div class="control">
+        <button id="toggle" type="button"><kbd>Alt</kbd><kbd>O</kbd><span id="toggle-label">Freeze it</span></button>
+        <p id="hint" role="status">Too fast to read.</p>
       </div>
     </section>
 
-    <!-- COPY TEXT: before/after curtain -->
-    <section id="text" class="py-24 sm:py-32 border-t border-line">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8">
-        <div class="fade-in grid lg:grid-cols-12 gap-8 items-end mb-12">
-          <div class="lg:col-span-7">
-            <h2 class="h2">Copy text from anything, already formatted.</h2>
-            <p class="prose-body mt-5">
-              Tables turn into Markdown, receipts into JSON, and wrapped commands into one clean line. Pick a format to see what lands on your clipboard.
-            </p>
-          </div>
-          <div class="lg:col-span-5 lg:justify-self-end">
-            <div class="seg-track inline-flex flex-wrap items-center gap-0.5 p-0.5 rounded-lg" role="tablist" aria-label="Output format">
-              <button type="button" data-split="markdown" class="split-mode-btn seg-active px-3 py-1.5 rounded-md text-sm font-medium">Markdown</button>
-              <button type="button" data-split="json" class="split-mode-btn px-3 py-1.5 rounded-md text-sm font-medium text-muted hover:text-ink">JSON</button>
-              <button type="button" data-split="join" class="split-mode-btn px-3 py-1.5 rounded-md text-sm font-medium text-muted hover:text-ink">One line</button>
-              <button type="button" data-split="code" class="split-mode-btn px-3 py-1.5 rounded-md text-sm font-medium text-muted hover:text-ink">Code</button>
+    <section id="scenes" class="scenes" data-step="0" aria-labelledby="scenes-title">
+      <h2 id="scenes-title" class="sr">What you can do with Reticle</h2>
+      <div class="stage">
+        <img class="paper" src="./scene/wallpaper.webp" alt="" loading="lazy" />
+        <div class="world" aria-hidden="true">
+          <div class="w video">
+            <div class="wbar"><span>Weeknight ramen, step 3</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <div class="screen"><img src="./scene/cooking.webp" alt="" loading="lazy" />
+              <div class="recipe"><b>Shoyu broth</b><span>Soy sauce, 30 ml</span><span>Chicken stock, 350 ml</span><span>Noodles, 90 seconds</span><span>Egg, 6 min 30 s</span></div>
+              <div class="controls"><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z" /></svg><i></i><small>4:18 / 11:02</small></div>
             </div>
+          </div>
+          <div class="w game">
+            <div class="wbar"><span>霧の港</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <div class="screen"><img src="./scene/game.webp" alt="" loading="lazy" />
+              <div class="talk"><b>駅員</b><span>最終列車はもう出たよ。</span><span>朝まで待つしかないね。</span></div>
+            </div>
+          </div>
+          <div class="w viewer">
+            <div class="wbar"><span>receipt.pdf</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <div class="receipt">
+              <h4>Harbor Noodle House</h4>
+              <p>12 Pier Road<br />Oct 4, 7:42 PM</p>
+              <dl><dt>Shoyu ramen</dt><dd>$14.50</dd><dt>Miso ramen</dt><dd>$15.00</dd><dt>Gyoza</dt><dd>$6.00</dd><dt>Tax</dt><dd>$2.90</dd></dl>
+              <dl class="total"><dt>Total</dt><dd>$38.40</dd></dl>
+              <p class="card">Visa <span>4000 1234 5678 9010<em class="mosaic"><i style="--c:#8d8d8b;--n:0"></i><i style="--c:#5b5b5a;--n:1"></i><i style="--c:#a9a8a5;--n:2"></i><i style="--c:#6f6e6d;--n:3"></i><i style="--c:#c9c7c3;--n:4"></i><i style="--c:#7d7c7a;--n:5"></i><i style="--c:#4c4c4b;--n:6"></i><i style="--c:#b5b3af;--n:7"></i><i style="--c:#94928f;--n:8"></i><i style="--c:#63625f;--n:9"></i><i style="--c:#a19f9b;--n:10"></i><i style="--c:#d2d0cb;--n:11"></i><i style="--c:#75736f;--n:12"></i><i style="--c:#b0aea9;--n:13"></i><i style="--c:#57564f;--n:14"></i><i style="--c:#8b8986;--n:15"></i><i style="--c:#c0beb9;--n:16"></i><i style="--c:#6a6865;--n:17"></i><i style="--c:#9d9b97;--n:18"></i><i style="--c:#51504e;--n:19"></i><i style="--c:#b9b7b2;--n:20"></i><i style="--c:#807e7b;--n:21"></i><i style="--c:#a5a39f;--n:22"></i><i style="--c:#686663;--n:23"></i><i style="--c:#cbc9c4;--n:24"></i><i style="--c:#74726f;--n:25"></i><i style="--c:#979591;--n:26"></i><i style="--c:#5e5d5b;--n:27"></i><i style="--c:#afada8;--n:28"></i><i style="--c:#898784;--n:29"></i></em></span></p>
+              <p>Thank you!</p>
+              <svg class="marks" viewBox="0 0 384 546"><rect pathLength="1" x="24" y="318" width="336" height="54" rx="3" /><path pathLength="1" d="M176 232C200 246 208 272 200 304m-13-15 13 15 16-12" /></svg>
+            </div>
+          </div>
+          <div class="w sheet">
+            <div class="wbar"><span>October expenses</span><svg viewBox="0 0 92 12" aria-hidden="true"><path d="M2 6.500h9M42 2h8v8h-8zM81 2l9 9m0-9-9 9" /></svg></div>
+            <table><thead><tr><th>Date</th><th>Where</th><th>Type</th><th>Amount</th></tr></thead><tbody><tr class=""><td>Oct 3</td><td>Flight to Sendai</td><td>Travel</td><td>$412.00</td></tr><tr class=""><td>Oct 4</td><td>Harbor Inn</td><td>Lodging</td><td>$96.20</td></tr><tr class="typing"><td>Oct 4</td><td>Harbor Noodle House</td><td>Meals</td><td><b>$38.40</b></td></tr><tr class=""><td>Oct 5</td><td>Airport bus</td><td>Travel</td><td>$18.75</td></tr></tbody>
+            <tfoot><tr><td></td><td>Total</td><td></td><td><b class="before">$526.95</b><b class="after">$565.35</b></td></tr></tfoot></table>
           </div>
         </div>
 
-        <div class="fade-in grid lg:grid-cols-2 gap-4 lg:gap-0 items-stretch">
-          <!-- Screenshot (pixels) -->
-          <div class="relative overflow-hidden rounded-2xl lg:rounded-r-none bg-[#FAFAF7] text-[#141418] border border-line p-6 sm:p-10 flex flex-col min-h-[340px] sm:min-h-[400px]">
-            <div class="flex items-center justify-between text-sm text-black/55">
-              <span>Screenshot</span>
-              <span>Pixels you can't select</span>
-            </div>
-            <div class="flex-1 flex items-center justify-center py-8">
-              <div id="split-left-visual" class="w-full max-w-sm flex justify-center select-none"></div>
-            </div>
-            <div class="text-[13px] text-black/55"><span id="split-left-meta">Table in a screenshot</span></div>
-            <div id="split-sweep" class="split-sweep" aria-hidden="true"></div>
-          </div>
+        <div class="shot" aria-hidden="true"><span class="sel-size"></span>
+          <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i><i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
+        </div>
+        <div class="held" aria-hidden="true"></div>
+        <div class="scrim"></div>
 
-          <!-- Clipboard (text) -->
-          <div class="screen relative rounded-2xl lg:rounded-l-none p-6 sm:p-10 flex flex-col min-h-[340px] sm:min-h-[400px]">
-            <div class="flex items-center justify-between gap-3 text-sm">
-              <span class="text-muted">Clipboard · <span id="split-right-badge" class="text-ink">Markdown table</span></span>
-              <button id="split-copy-btn" type="button" class="btn-outline inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[13px] font-medium">
-                <i data-lucide="copy" class="w-3.5 h-3.5"></i>
-                <span>Copy</span>
-              </button>
-            </div>
-            <div class="flex-1 flex items-center py-8 min-w-0">
-              <pre id="split-right-code" class="code-scroll font-mono text-[13px] sm:text-sm leading-relaxed text-ink overflow-x-auto w-full whitespace-pre"></pre>
-            </div>
-            <div class="text-[13px] text-muted"><span id="split-right-meta">Pastes cleanly into docs, GitHub, and Notion</span></div>
-            <span class="split-arrow-badge hidden lg:flex absolute left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-accent text-white items-center justify-center shadow-lg" aria-hidden="true">
-              <i data-lucide="arrow-right" class="w-4 h-4"></i>
-            </span>
+        <button type="button" class="bar actions" data-ui="bar" data-for="0" data-try aria-label="Try these tools yourself">
+          <span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></svg></span><i></i><span class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>Ask</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></svg>Explain</span><i></i><span class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</span>
+        </button>
+        <div class="pop" data-ui="panel" data-for="0">
+          <div class="pop-head"><svg class="mark" viewBox="0 0 256 256" aria-hidden="true"><path d="M118 45H42a17 17 0 0 0-17 17v152a17 17 0 0 0 17 17h152a17 17 0 0 0 17-17v-76h-36a57 57 0 1 1-57-57z" /><path class="snip" d="M138 25h76a17 17 0 0 1 17 17v76h-36a57 57 0 0 0-57-57z" /></svg><strong>Extracted text</strong><span>5 lines</span></div>
+          <div class="pop-body"><div class="out-text"><p>Shoyu broth</p><p>Soy sauce, 30 ml</p><p>Chicken stock, 350 ml</p><p>Noodles, 90 seconds</p><p>Egg, 6 min 30 s</p></div></div>
+          <div class="pop-foot"><button type="button" class="primary" data-copy-from=".out-text"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button></div>
+        </div>
+        <button type="button" class="bar actions" data-ui="bar" data-for="1" data-try aria-label="Try these tools yourself">
+          <span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></svg></span><i></i><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</span><span class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>Ask</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></svg>Explain</span><i></i><span class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</span>
+        </button>
+        <div class="pop" data-ui="panel" data-for="1">
+          <div class="pop-head"><svg class="mark" viewBox="0 0 256 256" aria-hidden="true"><path d="M118 45H42a17 17 0 0 0-17 17v152a17 17 0 0 0 17 17h152a17 17 0 0 0 17-17v-76h-36a57 57 0 1 1-57-57z" /><path class="snip" d="M138 25h76a17 17 0 0 1 17 17v76h-36a57 57 0 0 0-57-57z" /></svg><strong>Translate</strong><span>Japanese to English</span></div>
+          <div class="pop-body"><div class="pop-result out-game"><p>The last train already left.</p><p>You’ll have to wait until morning.</p></div><p class="pop-source">最終列車はもう出たよ。朝まで待つしかないね。</p></div>
+          <div class="pop-foot"><button type="button" class="primary" data-copy-from=".out-game"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</button></div>
+        </div>
+        <button type="button" class="bar rail" data-ui="rail" data-for="2" data-try aria-label="Try the markup tools yourself"><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.2 6.8a2.8 2.8 0 0 0-4-4L3.8 16.2a2 2 0 0 0-.5.8L2 21.4a.5.5 0 0 0 .6.6l4.4-1.3a2 2 0 0 0 .8-.5zM15 5l4 4" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" /></svg></span><span class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18M9 3v18M15 3v18" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16" /></svg></span><i></i><span class="ink"></span></button>
+        <button type="button" class="bar actions" data-ui="bar" data-for="2" data-try aria-label="Try these tools yourself">
+          <span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2v.8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg></span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" /></svg></span><i></i><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6" /></svg>Text</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></svg>Translate</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>Ask</span><span class=""><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></svg>Explain</span><i></i><span class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2" /></svg>Copy</span>
+        </button>
+        <div class="bar recbar" data-ui="top" data-for="4">
+          <span class="live"></span><span class="rec-time" role="timer">00:00</span><i></i>
+          <button type="button" data-rec="pause" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M7 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM14 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z" /></svg><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z" /></svg></button>
+          <button type="button" data-rec="stop" class="stop"><svg viewBox="0 0 24 24" aria-hidden="true" class=solid><path d="M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z" /></svg>Stop</button>
+          <span class="rec-done"><strong>Recording demo ended</strong><small class="rec-saved"></small></span>
+        </div>
+
+        <div class="talking">
+          <ol>
+          <li class="caption"><h3>Copy text from a paused video.</h3><p>Reads it right on your PC.</p></li>
+          <li class="caption"><h3>Translate the game you’re playing.</h3><p>Free, with no account.</p></li>
+          <li class="caption"><h3>Blur what others shouldn’t see.</h3><p>The blur is saved into the image.</p></li>
+          <li class="caption"><h3>Pin it while you&nbsp;type.</h3><p>It stays above every window.</p></li>
+          <li class="caption"><h3>Record just this&nbsp;part.</h3><p>With system sound and your mic.</p></li>
+          </ol>
+          <div class="jumps" role="group" aria-label="Jump to a feature">
+          <button type="button" data-jump>Copy</button>
+          <button type="button" data-jump>Translate</button>
+          <button type="button" data-jump>Mark up</button>
+          <button type="button" data-jump>Pin</button>
+          <button type="button" data-jump>Record</button>
           </div>
+          <div class="try"><button type="button" class="btn btn-white" data-try>Try it yourself</button><p>Explore the controls with a sample desktop.</p></div>
         </div>
       </div>
     </section>
 
-    <!-- PINS -->
-    <section id="pins" class="py-24 sm:py-32 border-t border-line">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-16 items-center">
-        <div class="fade-in lg:col-span-5">
-          <h2 class="h2">Keep it on top while you work.</h2>
-          <p class="prose-body mt-5">
-            Pin a snip and it floats above every window: an invoice next to your spreadsheet, a design spec beside your editor, an error message while you search for the fix.
-          </p>
-          <dl class="mt-8 border-t border-line text-[15px]">
-            <div class="flex items-center justify-between gap-4 py-3.5 border-b border-line">
-              <dt class="text-muted">Pin the current snip</dt>
-              <dd><kbd class="keycap">P</kbd></dd>
-            </div>
-            <div class="flex items-center justify-between gap-4 py-3.5 border-b border-line">
-              <dt class="text-muted">Zoom in or out</dt>
-              <dd><kbd class="keycap">Scroll</kbd></dd>
-            </div>
-            <div class="flex items-center justify-between gap-4 py-3.5 border-b border-line">
-              <dt class="text-muted">Fade to see through</dt>
-              <dd class="inline-flex gap-1"><kbd class="keycap">Shift</kbd><kbd class="keycap">Scroll</kbd></dd>
-            </div>
-          </dl>
-        </div>
+    <dialog id="try" class="trybox" aria-label="Interactive Reticle demo">
+      <div class="trybox-head"><strong>Reticle, running in your browser</strong><button id="try-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg></button></div>
+      <div class="trybox-stage"><iframe id="try-frame" title="Interactive Reticle demo" allow="clipboard-write"></iframe></div>
+    </dialog>
 
-        <div class="fade-in lg:col-span-7 screen window p-5 sm:p-6">
-          <div id="pin-demo-arena" class="relative h-64 sm:h-72 rounded-lg overflow-hidden p-5 select-none bg-surface border border-line">
-            <div class="font-mono text-[13px] text-dim leading-7">
-              <div>// Your editor underneath</div>
-              <div><span class="text-muted">const</span> subtotal = 1740.00;</div>
-              <div><span class="text-muted">const</span> mountFee = 2420.00;</div>
-              <div><span class="text-muted">const</span> totalDue = subtotal + mountFee;</div>
-              <div><span class="text-muted">export default</span> totalDue;</div>
-            </div>
-            <div id="pin-demo-card" class="pin-float absolute left-6 top-[30%] sm:left-[38%] w-56 sm:w-60 rounded-lg bg-[#F4F4F1] text-[#111113] shadow-2xl p-4 cursor-grab active:cursor-grabbing origin-top-left ring-1 ring-[#FF4D2E]">
-              <div class="flex items-center justify-between text-[13px] mb-2">
-                <span class="inline-flex items-center gap-1.5 font-medium"><span class="led-dot"></span>Pinned</span>
-                <span class="text-black/50">Drag me</span>
-              </div>
-              <div class="font-mono text-[13px] flex justify-between"><span>INV-8841</span><span class="tabular font-semibold">$4,160.00</span></div>
-              <div class="text-[13px] text-black/55 mt-1">Stays above every app</div>
-            </div>
-          </div>
-
-          <div class="mt-5 grid grid-cols-2 gap-6 text-[13px] text-muted">
-            <div>
-              <div class="flex justify-between"><span>Opacity</span><span id="pin-demo-opacity-val" class="text-ink font-medium tabular">92%</span></div>
-              <div id="pin-demo-opacity" aria-label="Pin opacity"></div>
-            </div>
-            <div>
-              <div class="flex justify-between"><span>Zoom</span><span id="pin-demo-zoom-val" class="text-ink font-medium tabular">100%</span></div>
-              <div id="pin-demo-zoom" aria-label="Pin zoom"></div>
-            </div>
-          </div>
+    <section id="privacy" class="wrap privacy">
+      <h2>What leaves your PC</h2>
+      <div class="ledger">
+        <table>
+          <thead><tr><th scope="col">When you</th><th scope="col">What happens</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Mark up, save, pin, or record</th><td>These actions run locally.</td></tr>
+            <tr><th scope="row">Read text with Windows OCR</th><td>Text recognition runs locally.</td></tr>
+            <tr><th scope="row">Use free translation</th><td>Google Translate or MyMemory receives the recognized text.</td></tr>
+            <tr><th scope="row">Use your own AI key</th><td>Your provider receives your prompt and any text or image you include.</td></tr>
+          </tbody>
+        </table>
+        <div class="heads-up">
+          <p><strong>Free translation can start early.</strong> By default, selecting an area can send recognized text for translation, even if you only plan to copy it. To wait until you choose Translate, turn off <strong>Prepare answers early</strong> in Settings → AI and translation, or set this in <code>config.json</code>.</p>
+          <div class="cmd"><code>"speculative_prefetch": false</code><button type="button" data-copy="&quot;speculative_prefetch&quot;: false">Copy</button></div>
         </div>
       </div>
     </section>
 
-    <!-- OFFLINE OCR -->
-    <section id="ocr" class="py-24 sm:py-32 border-t border-line">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-16 items-center">
-        <div class="fade-in lg:col-span-7 lg:order-1 order-2 screen window p-5 sm:p-6">
-          <canvas id="ocr-loupe-canvas" class="w-full h-auto block rounded-lg cursor-crosshair border border-line"></canvas>
-          <div class="mt-4 flex items-center gap-3 text-sm min-w-0">
-            <span class="text-accent-ink font-medium shrink-0">Copied</span>
-            <span id="ocr-loupe-readout" class="text-ink truncate">Order #8841 · Shipped via Express</span>
-          </div>
+    <section id="download" class="get">
+      <div class="wrap">
+        <div id="last-snip" class="snip-frame">
+          <span class="sel-size" aria-hidden="true"></span>
+          <h2>Your next screenshot is one hotkey away.</h2>
+          <p class="combo"><kbd>Alt</kbd><kbd>O</kbd></p>
+          <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i>
+          <i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
         </div>
-
-        <div class="fade-in lg:col-span-5 lg:order-2 order-1">
-          <h2 class="h2">Reads what you can barely see.</h2>
-          <p class="prose-body mt-5">
-            Dim dark-mode apps, paused videos, scanned PDFs, Japanese and Chinese. Text recognition runs on your PC, so nothing you capture leaves it and it works without internet.
-          </p>
-          <p class="prose-body mt-4">
-            Need it in another language? Press <kbd class="keycap">T</kbd> to translate for free, no account required.
-          </p>
+        <div class="get-bar">
+          <span>Free · v0.3.0 · Windows 10 and 11</span>
+          <a class="btn btn-white" href="https://github.com/braces157/reticle/releases/latest/download/reticle.exe">Download</a>
         </div>
-      </div>
-    </section>
-
-    <!-- SHORTCUTS -->
-    <section id="keys" class="py-24 sm:py-32 border-t border-line">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8">
-        <div class="fade-in max-w-2xl mb-14">
-          <h2 class="h2">Every tool is one key away.</h2>
-          <p class="prose-body mt-5">
-            Press <kbd class="keycap">Ctrl</kbd> <kbd class="keycap">Shift</kbd> <kbd class="keycap">O</kbd> anywhere. Your monitors freeze, hover menus and tooltips included, and everything below works on the frozen frame. No editor window opens.
-          </p>
-        </div>
-
-        <div class="stagger-grid grid sm:grid-cols-2 lg:grid-cols-3 border-t border-line">
-          <div class="key-card py-8 sm:pr-8 border-b border-line lg:border-r">
-            <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">1</kbd><kbd class="keycap keycap-lg">to</kbd><kbd class="keycap keycap-lg">6</kbd></div>
-            <h3 class="font-semibold text-lg tracking-[-0.01em]">Mark it up</h3>
-            <p class="text-[15px] text-muted mt-2 leading-relaxed">Boxes, arrows, pen, highlighter, blur, and text, with full undo and redo.</p>
-          </div>
-          <div class="key-card py-8 sm:pl-8 lg:px-8 border-b border-line lg:border-r">
-            <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">5</kbd></div>
-            <h3 class="font-semibold text-lg tracking-[-0.01em]">Hide private details</h3>
-            <p class="text-[15px] text-muted mt-2 leading-relaxed">Mosaic blur is baked into the pixels, so passwords and account numbers can't be recovered.</p>
-          </div>
-          <div class="key-card py-8 sm:pr-8 lg:pl-8 lg:pr-0 border-b border-line">
-            <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">P</kbd></div>
-            <h3 class="font-semibold text-lg tracking-[-0.01em]">Pin on top</h3>
-            <p class="text-[15px] text-muted mt-2 leading-relaxed">Float the crop above every window. Scroll to zoom, Shift and scroll to fade.</p>
-          </div>
-          <div class="key-card py-8 sm:pl-8 lg:pl-0 lg:pr-8 border-b border-line lg:border-r">
-            <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">O</kbd></div>
-            <h3 class="font-semibold text-lg tracking-[-0.01em]">Copy the text</h3>
-            <p class="text-[15px] text-muted mt-2 leading-relaxed">Offline recognition for videos, images, dark apps, and locked PDFs.</p>
-          </div>
-          <div class="key-card py-8 sm:pr-8 lg:px-8 border-b border-line lg:border-r">
-            <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">T</kbd></div>
-            <h3 class="font-semibold text-lg tracking-[-0.01em]">Translate</h3>
-            <p class="text-[15px] text-muted mt-2 leading-relaxed">Turn foreign dialogs and documents into your language for free.</p>
-          </div>
-          <div class="key-card py-8 sm:pl-8 border-b border-line">
-            <div class="flex gap-1 mb-5"><kbd class="keycap keycap-lg">E</kbd></div>
-            <h3 class="font-semibold text-lg tracking-[-0.01em]">Explain with AI</h3>
-            <p class="text-[15px] text-muted mt-2 leading-relaxed">Add your own Gemini, OpenAI, or OpenRouter key to explain code and error messages.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- FOOTPRINT (dark band) -->
-    <section id="size" class="screen py-24 sm:py-32">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-16 items-end">
-        <div class="fade-in lg:col-span-6">
-          <div class="text-[clamp(4rem,7.6vw,7.25rem)] font-semibold tracking-[-0.06em] leading-[0.9] tabular whitespace-nowrap"><span data-count-to="11.4">11.4</span><span class="text-accent"> MB</span></div>
-          <h2 class="h2 mt-8">Starts instantly. Stays out of the way.</h2>
-          <p class="prose-body mt-5">
-            Reticle is a single Rust executable. No Chromium, no .NET runtime, no installer, and no background updater eating memory.
-          </p>
-        </div>
-
-        <div class="fade-in lg:col-span-6 space-y-8 text-[15px] tabular">
-          <div>
-            <div class="flex justify-between mb-3">
-              <span class="font-medium">Reticle</span>
-              <span class="text-accent-ink font-medium">11.4 MB</span>
-            </div>
-            <div class="h-3 rounded-full bg-surface-2 overflow-hidden">
-              <div class="bench-bar h-full rounded-full bg-accent" data-width="6%" style="width: 0%;"></div>
-            </div>
-          </div>
-          <div>
-            <div class="flex justify-between mb-3">
-              <span class="text-muted">Typical .NET capture suite</span>
-              <span class="text-muted">~85 MB + runtime</span>
-            </div>
-            <div class="h-3 rounded-full bg-surface-2 overflow-hidden">
-              <div class="bench-bar h-full rounded-full bg-white/35" data-width="47%" style="width: 0%;"></div>
-            </div>
-          </div>
-          <div>
-            <div class="flex justify-between mb-3">
-              <span class="text-muted">Electron screenshot and AI apps</span>
-              <span class="text-muted">~180 MB+</span>
-            </div>
-            <div class="h-3 rounded-full bg-surface-2 overflow-hidden">
-              <div class="bench-bar h-full rounded-full bg-white/20" data-width="100%" style="width: 0%;"></div>
-            </div>
-          </div>
-          <p class="text-[13px] text-dim">Download size, measured on Windows 11 (64-bit).</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- PRICING -->
-    <section id="pricing" class="py-24 sm:py-32">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8">
-        <div class="fade-in max-w-2xl mb-14">
-          <h2 class="h2">Free forever. Bring your own key for AI.</h2>
-          <p class="prose-body mt-5">Everything except AI explanations is free and MIT licensed. AI requests go straight from your PC to your provider, never through our servers.</p>
-        </div>
-
-        <div class="fade-in grid md:grid-cols-2 rounded-2xl bg-surface border border-line overflow-hidden">
-          <div class="p-8 sm:p-10 flex flex-col gap-8">
-            <div>
-              <h3 class="font-semibold text-lg">Free</h3>
-              <div class="mt-3 text-5xl font-semibold tracking-[-0.04em] tabular">$0</div>
-              <p class="text-[15px] text-muted mt-2">MIT license, no account</p>
-              <ul class="mt-8 space-y-3.5 text-[15px]">
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Freeze-frame capture across every monitor</span></li>
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>All six markup tools and permanent blur</span></li>
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Unlimited pins with zoom and opacity</span></li>
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Offline text copy and free translation</span></li>
-              </ul>
-            </div>
-            <button type="button" class="open-dl-btn btn-primary mt-auto w-full py-3 rounded-xl text-[15px] font-medium">Download for Windows</button>
-          </div>
-
-          <div class="p-8 sm:p-10 flex flex-col gap-8 border-t md:border-t-0 md:border-l border-line bg-[#FAFAFB]">
-            <div>
-              <h3 class="font-semibold text-lg">Bring your own key</h3>
-              <div class="mt-3 text-5xl font-semibold tracking-[-0.04em]">Your API</div>
-              <p class="text-[15px] text-muted mt-2">Gemini, OpenAI, or OpenRouter</p>
-              <ul class="mt-8 space-y-3.5 text-[15px]">
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Everything in Free</span></li>
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Press <kbd class="keycap mx-0.5">E</kbd> to explain code or error messages</span></li>
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Direct connection to your provider, no proxy</span></li>
-                <li class="flex gap-3"><i data-lucide="check" class="w-[18px] h-[18px] text-accent-ink shrink-0 mt-0.5"></i><span>Optional background prep so answers open instantly</span></li>
-              </ul>
-            </div>
-            <button id="copy-config-btn" type="button" class="btn-outline mt-auto w-full py-3 rounded-xl text-[15px] font-medium inline-flex items-center justify-center gap-2">
-              <i data-lucide="copy" class="w-4 h-4"></i>
-              <span>Copy config.json template</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- CLOSING CTA -->
-    <section class="pb-24 sm:pb-32">
-      <div class="max-w-[1200px] mx-auto px-5 sm:px-8">
-        <div class="fade-in screen rounded-3xl px-6 py-20 sm:py-28 text-center relative overflow-hidden">
-          <h2 class="h2 max-w-3xl mx-auto">Your next screenshot is one hotkey away.</h2>
-          <div class="cta-hotkey mt-8 flex items-center justify-center gap-1.5 text-2xl" aria-label="Control Shift O">
-            <kbd class="keycap keycap-lg">Ctrl</kbd><kbd class="keycap keycap-lg">Shift</kbd><kbd class="keycap keycap-lg">O</kbd>
-          </div>
-          <button type="button" class="open-dl-btn btn-primary mt-10 inline-flex items-center gap-2.5 px-6 py-3.5 rounded-xl text-base font-medium">
-            <i data-lucide="download" class="w-[18px] h-[18px]"></i>
-            <span>Download for Windows</span>
-          </button>
-        </div>
+        <footer>
+          <span>Open source, MIT license</span>
+          <nav aria-label="Footer">
+            <a href="https://github.com/braces157/reticle">Source</a>
+            <a href="https://github.com/braces157/reticle/releases/latest">Release and checksum</a>
+            <a href="https://github.com/braces157/reticle/issues">Report a problem</a>
+          </nav>
+        </footer>
       </div>
     </section>
   </main>
 
-  <footer class="border-t border-line py-10">
-    <div class="max-w-[1200px] mx-auto px-5 sm:px-8 flex flex-col sm:flex-row sm:items-center justify-between gap-6">
-      <div class="flex items-center gap-2.5">
-        <svg width="18" height="18" viewBox="0 0 256 256" fill="none" aria-hidden="true">
-          <path fill="currentColor" d="M115 42 H36 A20 20 0 0 0 16 62 V220 A20 20 0 0 0 36 240 H194 A20 20 0 0 0 214 220 V141 H167 A52 52 0 1 1 115 89 V42 Z" />
-          <path fill="#FF4D2E" d="M141 16 H220 A20 20 0 0 1 240 36 V115 H193 A52 52 0 0 0 141 63 V16 Z" />
-        </svg>
-        <span class="font-semibold">Reticle</span>
-        <span class="text-sm text-muted ml-2">Native app for Windows 10 &amp; 11</span>
-      </div>
-      <div class="flex flex-wrap items-center gap-6 text-sm text-muted">
-        <a href="#demo" class="hover:text-ink transition-colors">Demo</a>
-        <a href="#keys" class="hover:text-ink transition-colors">Shortcuts</a>
-        <a href="#pricing" class="hover:text-ink transition-colors">Pricing</a>
-        <button type="button" class="open-sc-btn inline-flex items-center gap-2 hover:text-ink transition-colors">
-          <span>Keyboard reference</span><kbd class="keycap">?</kbd>
-        </button>
-      </div>
-    </div>
-  </footer>
-
-  <!-- LIVE "SNIP THIS PAGE" OVERLAY -->
-  <div id="live-snip-overlay" class="hidden fixed inset-0 z-50 bg-black/40 cursor-crosshair select-none">
-    <div class="screen fixed top-20 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-lg text-sm flex items-center gap-3 whitespace-nowrap shadow-2xl border border-line-strong">
-      <span class="led-dot"></span>
-      <span>Drag anywhere to snip</span>
-      <button id="live-snip-exit" type="button" class="keycap">Esc</button>
-    </div>
-    <div id="live-snip-box" class="hidden fixed border border-white shadow-[0_0_0_9999px_rgba(10,11,13,0.55)] pointer-events-none">
-      <span id="live-snip-dims" class="absolute -top-7 left-0 font-mono text-[12px] px-1.5 py-0.5 rounded bg-[#0A0B0D] text-white">0 × 0 px</span>
-    </div>
-    <div id="live-snip-hud" class="screen hidden fixed z-50 p-1 rounded-lg shadow-xl border border-line-strong flex items-center gap-1">
-      <button id="live-snip-pin" type="button" class="btn-primary px-3 py-1.5 rounded-md text-[13px] font-medium inline-flex items-center gap-1.5">
-        <i data-lucide="pin" class="w-3.5 h-3.5"></i>
-        <span>Pin on top</span>
-      </button>
-      <button id="live-snip-copy" type="button" class="btn-outline px-3 py-1.5 rounded-md text-[13px] font-medium">Copy region</button>
-    </div>
-  </div>
-
-  <!-- DOWNLOAD MODAL -->
-  <div id="download-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="dl-title" class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50">
-    <div class="modal-box w-full max-w-md rounded-2xl bg-surface border border-line overflow-hidden shadow-2xl">
-      <div class="px-6 py-5 border-b border-line flex items-center justify-between">
-        <span id="dl-title" class="font-semibold">Reticle for Windows 10 &amp; 11 (x64)</span>
-        <button type="button" class="close-modal-btn text-muted hover:text-ink p-1" aria-label="Close"><i data-lucide="x" class="w-4 h-4"></i></button>
-      </div>
-      <div class="p-6 space-y-4">
-        <div class="flex items-baseline justify-between">
-          <span class="font-mono text-[15px] font-medium">reticle.exe</span>
-          <span class="text-accent-ink font-medium tabular">11.4 MB</span>
-        </div>
-        <p class="text-sm text-muted">Portable single file, no installer. Settings live in <code class="font-mono text-[13px] text-ink">%APPDATA%\reticle\config.json</code>.</p>
-        <div class="text-sm text-muted pt-2">Or build it from source:</div>
-        <div class="screen flex items-center justify-between gap-2 px-4 py-3 rounded-lg font-mono text-[13px]">
-          <code>cargo build --release</code>
-          <button id="copy-cargo-btn" type="button" class="btn-outline px-2.5 py-1 rounded-md text-[13px]">Copy</button>
-        </div>
-        <button id="copy-exe-btn" type="button" class="btn-primary w-full py-3 rounded-xl text-[15px] font-medium inline-flex items-center justify-center gap-2">
-          <i data-lucide="terminal" class="w-4 h-4"></i>
-          <span>Copy launch command</span>
-        </button>
-      </div>
-    </div>
-  </div>
-
-  <!-- SHORTCUTS MODAL -->
-  <div id="shortcuts-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="sc-title" class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50">
-    <div class="modal-box w-full max-w-md rounded-2xl bg-surface border border-line overflow-hidden shadow-2xl">
-      <div class="px-6 py-5 border-b border-line flex items-center justify-between">
-        <span id="sc-title" class="font-semibold">Keyboard shortcuts</span>
-        <button type="button" class="close-modal-btn text-muted hover:text-ink p-1" aria-label="Close"><i data-lucide="x" class="w-4 h-4"></i></button>
-      </div>
-      <div class="px-6 py-3 text-sm">
-        <div class="flex justify-between items-center py-3 border-b border-line"><span class="text-muted">Start a snip</span><span class="inline-flex gap-1"><kbd class="keycap">Ctrl</kbd><kbd class="keycap">Shift</kbd><kbd class="keycap">O</kbd></span></div>
-        <div class="flex justify-between items-center py-3 border-b border-line"><span class="text-muted">Box, arrow, pen, highlight, blur, text</span><span class="inline-flex items-center gap-1"><kbd class="keycap">1</kbd><span class="text-dim">to</span><kbd class="keycap">6</kbd></span></div>
-        <div class="flex justify-between items-center py-3 border-b border-line"><span class="text-muted">Pin on top</span><kbd class="keycap">P</kbd></div>
-        <div class="flex justify-between items-center py-3 border-b border-line"><span class="text-muted">Copy text, translate, explain</span><span class="inline-flex gap-1"><kbd class="keycap">O</kbd><kbd class="keycap">T</kbd><kbd class="keycap">E</kbd></span></div>
-        <div class="flex justify-between items-center py-3 border-b border-line"><span class="text-muted">Pin zoom / opacity</span><span class="inline-flex gap-1"><kbd class="keycap">Scroll</kbd><kbd class="keycap">Shift</kbd></span></div>
-        <div class="flex justify-between items-center py-3"><span class="text-muted">Try a live snip on this page</span><kbd class="keycap">S</kbd></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- TOAST -->
-  <div id="toast" role="status" aria-live="polite" class="toast-bar screen fixed bottom-5 right-5 z-50 pointer-events-none px-4 py-2.5 rounded-lg text-sm font-medium flex items-center gap-2 shadow-xl">
-    <span class="led-dot"></span>
-    <span id="toast-msg">Copied</span>
-  </div>
-
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

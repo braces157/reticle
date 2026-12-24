@@ -1,6 +1,6 @@
 use super::paint::clamped_handle_center;
 use super::*;
-use crate::snip::state::ResizeHandle;
+use crate::snip::state::{DragMode, ResizeHandle};
 use crate::snip::toolbar::render_capture_mode_bar;
 use crate::snip::win32::{compute_overlay_window_styles, is_gl_canvas_synced};
 use egui::{Modifiers, ViewportCommand};
@@ -94,7 +94,10 @@ fn floating_controls_follow_selection_and_draft_state() {
     session.finish_selection(session.capture.bounds());
     session.color_popover_open = true;
     render(&mut session);
-    assert!(session.mode_bar.rect.is_none());
+    assert!(
+        session.mode_bar.rect.is_some(),
+        "top mode bar stays visible during adjusting to match preview"
+    );
     assert!(session.actions_bar.rect.is_some());
     assert!(session.draw_bar.rect.is_some());
     assert!(session.color_popover.rect.is_some());
@@ -106,6 +109,38 @@ fn floating_controls_follow_selection_and_draft_state() {
     assert!(session.actions_bar.rect.is_none());
     assert!(session.draw_bar.rect.is_none());
     assert!(session.color_popover.rect.is_none());
+
+    // Dragging selection hides mode bar, rail, and actions bar (matches preview #ui.resizing).
+    session.in_progress = None;
+    session.stage = OverlayStage::Adjusting {
+        rect: session.capture.bounds(),
+        drag: Some(DragMode::Move {
+            grab_x: 10,
+            grab_y: 10,
+            original: session.capture.bounds(),
+        }),
+    };
+    let pointer_frame = |session: &mut SnipOverlaySession, pressed| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 540.))),
+            events: vec![egui::Event::PointerButton {
+                pos: Pos2::new(480., 270.),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ui| assert!(session.render_canvas(ui).is_none()));
+    };
+    pointer_frame(&mut session, true);
+    assert!(session.mode_bar.rect.is_none());
+    assert!(session.actions_bar.rect.is_none());
+    assert!(session.draw_bar.rect.is_none());
+    pointer_frame(&mut session, false);
+    assert!(session.mode_bar.rect.is_some());
+    assert!(session.actions_bar.rect.is_some());
+    assert!(session.draw_bar.rect.is_some());
 }
 
 #[test]
@@ -876,4 +911,140 @@ fn record_area_in_monitor_gap_returns_none_instead_of_zero_hmonitor() {
         session.record_hint.as_deref(),
         Some("Selection must overlap a display")
     );
+}
+
+#[test]
+fn mode_bar_shape_events_from_adjusting_preserve_area_and_reset_for_window_pick() {
+    let ctx = egui::Context::default();
+    let mon1 = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 180,
+    };
+    let mon2 = ScreenRect {
+        x: 160,
+        y: 0,
+        width: 160,
+        height: 180,
+    };
+    let bounds = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 180,
+    };
+    let mut session = make_test_session(&ctx, vec![mon1, mon2], vec![], SnipMode::Interactive);
+    let sel = ScreenRect {
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+    };
+    session.finish_selection(sel);
+    session.active_tool = Some(AnnotationTool::Arrow);
+
+    let mut cmd = None;
+    let mut delay = None;
+    session.handle_mode_bar_event(
+        ModeBarEvent::SelectShape(CaptureShape::Area),
+        bounds,
+        &mut cmd,
+        &mut delay,
+    );
+    assert_eq!(session.stage.selection_rect(), Some(sel));
+    assert_eq!(session.capture_shape, CaptureShape::Area);
+
+    session.handle_mode_bar_event(
+        ModeBarEvent::SelectShape(CaptureShape::Window),
+        bounds,
+        &mut cmd,
+        &mut delay,
+    );
+    assert_eq!(session.stage, OverlayStage::Idle);
+    assert_eq!(session.capture_shape, CaptureShape::Window);
+    assert_eq!(session.active_tool, None);
+
+    session.handle_mode_bar_event(
+        ModeBarEvent::CaptureAllDisplays,
+        bounds,
+        &mut cmd,
+        &mut delay,
+    );
+    assert_eq!(session.capture_shape, CaptureShape::AllDisplays);
+    assert_eq!(session.stage.selection_rect(), Some(bounds));
+}
+
+#[test]
+fn record_setup_shows_top_bar_and_confirm_bar_only() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Record);
+    session.finish_selection(ScreenRect {
+        x: 40,
+        y: 30,
+        width: 160,
+        height: 100,
+    });
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 540.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| assert!(session.render_canvas(ui).is_none()));
+    out.textures_delta.clear();
+
+    assert!(session.mode_bar.rect.is_some());
+    assert!(session.record_confirm_bar.rect.is_some());
+    assert!(session.actions_bar.rect.is_none());
+    assert!(session.draw_bar.rect.is_none());
+    assert!(session.color_popover.rect.is_none());
+}
+
+#[test]
+fn palette_matches_six_preview_inks() {
+    assert_eq!(PALETTE.len(), 6);
+    assert_eq!(PALETTE[0], [255, 77, 46, 255]); // #ff4d2e
+    assert_eq!(PALETTE[5], [17, 17, 19, 255]); // #111113
+}
+
+#[test]
+fn overlay_bars_keep_spacing_at_common_dpi_scales_and_short_heights() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        ctx.set_pixels_per_point(scale);
+        let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+        session.finish_selection(session.capture.bounds());
+        for height in [560., 320.] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(996., height));
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert!(session.render_canvas(ui).is_none());
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            let bars = [
+                session.mode_bar.rect.unwrap(),
+                session.draw_bar.rect.unwrap(),
+                session.actions_bar.rect.unwrap(),
+            ];
+            for (idx, r) in bars.iter().enumerate() {
+                assert!(
+                    screen.shrink(6.).contains_rect(*r),
+                    "outside monitor at {scale}: {bars:?}"
+                );
+                assert!(
+                    bars[..idx].iter().all(|bar| !bar.expand(3.).intersects(*r)),
+                    "overlap at {scale}: {bars:?}"
+                );
+            }
+            assert!((bars[0].height() - 40.).abs() < 1.5);
+            assert!((bars[2].height() - 40.).abs() < 1.5);
+        }
+    }
 }

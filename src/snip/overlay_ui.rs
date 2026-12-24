@@ -32,7 +32,7 @@ use egui::{
 
 pub const OVERLAY_VIEWPORT_TITLE: &str = "SnipToolOverlayViewport";
 
-const HANDLE_HIT_RADIUS: f32 = 11.0;
+const HANDLE_HIT_RADIUS: f32 = 12.0;
 
 pub fn overlay_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("snip-tool-overlay-viewport")
@@ -117,9 +117,7 @@ impl SnipOverlaySession {
                 .ok();
             let img = capture.to_color_image();
             let env = match win_handle {
-                Some(handle) => handle
-                    .join()
-                    .unwrap_or_else(|_| (Vec::new(), Vec::new())),
+                Some(handle) => handle.join().unwrap_or_else(|_| (Vec::new(), Vec::new())),
                 None => (monitors(), visible_windows(initial_bounds)),
             };
             (img, env)
@@ -147,12 +145,12 @@ impl SnipOverlaySession {
             window: OverlayWindow::new(initial_bounds),
             active_idle_monitor,
             last_cursor_phys,
-            mode_bar: FloatingBar::new("snip-capture-mode-bar", 340.0, 48.0),
-            actions_bar: FloatingBar::new("snip-actions-bar", 540.0, 48.0),
-            draw_bar: FloatingBar::new("snip-draw-tools-bar", 386.0, 48.0),
-            color_popover: FloatingBar::new("snip-color-size-popover", 256.0, 40.0),
-            record_settings_popover: FloatingBar::new("snip-record-settings-popover", 240.0, 128.0),
-            record_confirm_bar: FloatingBar::new("snip-record-confirm-bar", 420.0, 48.0),
+            mode_bar: FloatingBar::new("snip-capture-mode-bar", 420.0, 40.0),
+            actions_bar: FloatingBar::new("snip-actions-bar", 512.0, 40.0),
+            draw_bar: FloatingBar::new("snip-draw-tools-bar", 40.0, 334.0),
+            color_popover: FloatingBar::new("snip-color-size-popover", 287.0, 40.0),
+            record_settings_popover: FloatingBar::new("snip-record-settings-popover", 264.0, 202.0),
+            record_confirm_bar: FloatingBar::new("snip-record-confirm-bar", 236.0, 40.0),
             text_area_id: Id::unique("snip-inline-text-area"),
             text_edit_id: Id::unique("snip-inline-text-edit"),
             text_box_rect: None,
@@ -180,6 +178,10 @@ impl SnipOverlaySession {
 
     /// Returns the updated `RecordSettings` (and clears the dirty flag) whenever the user
     /// modified any recording toggle inside the overlay bar or settings popover.
+    pub(crate) fn sync_record_settings(&mut self, settings: &RecordSettings) {
+        self.record_settings.clone_from(settings);
+    }
+
     pub fn take_updated_record_settings(&mut self) -> Option<RecordSettings> {
         if self.record_settings_dirty {
             self.record_settings_dirty = false;
@@ -281,9 +283,7 @@ impl SnipOverlaySession {
             self.last_cursor_phys = pt;
             self.active_idle_monitor = monitor_under_point(pt, &self.monitors, bounds).1;
         }
-        if self.record_settings_open
-            && !over_mode_bar
-            && ctx.input(|i| i.pointer.primary_pressed())
+        if self.record_settings_open && !over_mode_bar && ctx.input(|i| i.pointer.primary_pressed())
         {
             self.record_settings_open = false;
         }
@@ -305,42 +305,21 @@ impl SnipOverlaySession {
         } else {
             self.text_box_rect = None;
             self.render_idle_preview(&painter, canvas, hover, over_mode_bar);
+        }
+
+        let show_mode_bar = match self.stage {
+            OverlayStage::Idle => true,
+            OverlayStage::Adjusting { drag: None, .. } => self.in_progress.is_none(),
+            _ => false,
+        };
+        if show_mode_bar {
             if let Some(event) = self.render_mode_bar(ctx, canvas, &painter) {
-                match event {
-                    ModeBarEvent::SetIntent(next) => self.set_intent(next, bounds),
-                    ModeBarEvent::SelectShape(shape) => {
-                        self.record_hint = None;
-                        if let Some(cmd) = self.activate_capture_shape(shape, bounds) {
-                            triggered_cmd = Some(cmd);
-                        }
-                    }
-                    ModeBarEvent::CaptureAllDisplays => {
-                        if self.intent == OverlayIntent::Still
-                            && let Some(cmd) = self.lock_selection(bounds, bounds)
-                        {
-                            triggered_cmd = Some(cmd);
-                        }
-                    }
-                    ModeBarEvent::DelayRecapture => {
-                        delay_recapture = Some(3);
-                    }
-                    ModeBarEvent::ToggleSystemAudio => {
-                        self.apply_record_settings_change(|s| s.system_audio = !s.system_audio);
-                    }
-                    ModeBarEvent::ToggleMic => {
-                        self.apply_record_settings_change(|s| s.mic = !s.mic);
-                    }
-                    ModeBarEvent::CycleRecordCountdown => {
-                        self.apply_record_settings_change(RecordSettings::cycle_countdown);
-                    }
-                    ModeBarEvent::ToggleRecordSettingsPopover => {
-                        self.record_settings_open = !self.record_settings_open;
-                    }
-                    ModeBarEvent::Cancel => {
-                        triggered_cmd = Some(SnipCommand::Cancel);
-                    }
-                }
+                self.handle_mode_bar_event(event, bounds, &mut triggered_cmd, &mut delay_recapture);
             }
+        } else {
+            self.mode_bar.rect = None;
+            self.record_settings_popover.rect = None;
+            self.record_settings_open = false;
         }
         if let Some(outcome) = self.render_adjusting_toolbars(ctx, canvas, &painter) {
             match outcome {
@@ -366,6 +345,67 @@ impl SnipOverlaySession {
             });
         }
         triggered_cmd.map(|cmd| self.finalize_command(cmd))
+    }
+
+    fn handle_mode_bar_event(
+        &mut self,
+        event: ModeBarEvent,
+        bounds: ScreenRect,
+        triggered_cmd: &mut Option<SnipCommand>,
+        delay_recapture: &mut Option<u8>,
+    ) {
+        match event {
+            ModeBarEvent::SetIntent(next) => self.set_intent(next, bounds),
+            ModeBarEvent::SelectShape(shape) => {
+                self.record_hint = None;
+                let was_adjusting = self.stage.is_adjusting();
+                if was_adjusting && shape != CaptureShape::Area {
+                    let single_mon_still_full = self.intent == OverlayIntent::Still
+                        && shape == CaptureShape::FullScreen
+                        && self.monitors.len() <= 1;
+                    if !single_mon_still_full {
+                        self.clear_annotation_doc();
+                        self.active_tool = None;
+                        self.color_popover_open = false;
+                        self.in_progress = None;
+                        self.pending_text = None;
+                        self.text_box_rect = None;
+                        self.locked_window = None;
+                        self.locked_monitor = None;
+                        self.stage = OverlayStage::Idle;
+                    }
+                }
+                if let Some(cmd) = self.activate_capture_shape(shape, bounds) {
+                    *triggered_cmd = Some(cmd);
+                }
+            }
+            ModeBarEvent::CaptureAllDisplays => {
+                if self.intent == OverlayIntent::Still {
+                    self.capture_shape = CaptureShape::AllDisplays;
+                    if let Some(cmd) = self.lock_selection(bounds, bounds) {
+                        *triggered_cmd = Some(cmd);
+                    }
+                }
+            }
+            ModeBarEvent::DelayRecapture => {
+                *delay_recapture = Some(3);
+            }
+            ModeBarEvent::ToggleSystemAudio => {
+                self.apply_record_settings_change(|s| s.system_audio = !s.system_audio);
+            }
+            ModeBarEvent::ToggleMic => {
+                self.apply_record_settings_change(|s| s.mic = !s.mic);
+            }
+            ModeBarEvent::CycleRecordCountdown => {
+                self.apply_record_settings_change(RecordSettings::cycle_countdown);
+            }
+            ModeBarEvent::ToggleRecordSettingsPopover => {
+                self.record_settings_open = !self.record_settings_open;
+            }
+            ModeBarEvent::Cancel => {
+                *triggered_cmd = Some(SnipCommand::Cancel);
+            }
+        }
     }
 
     fn finalize_outcome(&mut self, outcome: KeyOutcome) -> SnipOverlayResult {
@@ -680,7 +720,7 @@ impl SnipOverlaySession {
             .fixed_pos(pos - Vec2::new(4.0, 3.0))
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(20, 20, 24, 210))
+                    .fill(Color32::from_rgba_unmultiplied(26, 26, 29, 224))
                     .stroke(Stroke::new(1.0, SEL_ACCENT))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(5, 3))

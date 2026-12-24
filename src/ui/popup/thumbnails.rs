@@ -44,16 +44,17 @@ pub(super) fn build_toast_thumbnail(
     let w = cropped.width as usize;
     let h = cropped.height as usize;
     let image = if valid_rgba(w, h, &cropped.rgba) {
-        let side = w.min(h);
+        let crop_w = w.min((h * 74 / 46).max(1));
+        let crop_h = h.min((w * 46 / 74).max(1));
         downsample_rgba_box2x2(
             &cropped.rgba,
             w,
-            [(w - side) / 2, (h - side) / 2],
-            [side; 2],
-            [80; 2],
+            [(w - crop_w) / 2, (h - crop_h) / 2],
+            [crop_w, crop_h],
+            [148, 92],
         )
     } else {
-        ColorImage::filled([80; 2], Color32::from_rgb(24, 24, 24))
+        ColorImage::filled([148, 92], Color32::from_rgb(24, 24, 24))
     };
     ctx.load_texture("toast-copy-thumb", image, TextureOptions::LINEAR)
 }

@@ -3,10 +3,13 @@ use crate::ui::theme;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 pub fn dim_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(4, 4, 8, 153)
+    Color32::from_rgba_unmultiplied(6, 6, 9, 143)
 }
 
-pub const SEL_ACCENT: Color32 = theme::ACCENT_PICK;
+pub const SEL_ACCENT: Color32 = Color32::from_rgb(255, 77, 46); // #ff4d2e
+const DIMS_SURFACE: Color32 = Color32::from_rgb(26, 26, 29); // #1a1a1d
+const DIMS_BORDER: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+const DIMS_TEXT: Color32 = Color32::from_rgb(228, 228, 231); // #e4e4e7
 
 pub fn paint_dimmed_surround(painter: &egui::Painter, canvas: Rect, sel: Rect) {
     let top = Rect::from_min_max(canvas.min, Pos2::new(canvas.max.x, sel.top()));
@@ -120,48 +123,53 @@ pub fn paint_selection_size_tag(
     painter: &egui::Painter,
     sel_logical: Rect,
     sel_phys: ScreenRect,
-    canvas: Rect,
-    actions_rect: Option<Rect>,
+    mon_logical: Rect,
+    chrome: crate::snip::state::OverlayChrome,
+    resizing: bool,
 ) {
     let text = format!("{} × {}", sel_phys.width, sel_phys.height);
-    let galley = painter.layout_no_wrap(text, FontId::monospace(11.5), Color32::WHITE);
-    let h = 28.0;
-    let w = galley.size().x + 20.0;
+    let fg = if resizing { Color32::WHITE } else { DIMS_TEXT };
+    let galley = painter.layout_no_wrap(text, FontId::monospace(11.0), fg);
+    let pad = Vec2::new(6.0, 4.0);
+    let w = galley.size().x + pad.x * 2.0;
+    let h = galley.size().y + pad.y * 2.0;
 
-    let preferred_y = sel_logical.top() - 8.0 - h;
-    let mut y = if preferred_y >= canvas.top() + 8.0 {
-        preferred_y
+    let min_outside = if chrome.over {
+        chrome.min
+    } else {
+        mon_logical.top() + 4.0
+    };
+    let outside = sel_logical.top() - 26.0 >= min_outside;
+    let max_x = (mon_logical.right() - w - 4.0).max(mon_logical.left() + 4.0);
+    let x = if outside {
+        sel_logical.left()
+    } else {
+        sel_logical.left() + 8.0
+    }
+    .clamp(mon_logical.left() + 4.0, max_x);
+    let bar_center = mon_logical.center().x;
+    let y = if outside {
+        sel_logical.top() - 26.0
+    } else if chrome.over && !chrome.low && x + w > bar_center - 260.0 {
+        chrome.top + 48.0
     } else {
         sel_logical.top() + 8.0
     };
-    let x = sel_logical.left().clamp(
-        canvas.left() + 8.0,
-        (canvas.right() - w - 8.0).max(canvas.left() + 8.0),
-    );
-    let mut tag = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
-    if let Some(act) = actions_rect
-        && tag.intersects(act.expand(4.0))
-    {
-        y = sel_logical.top() + 8.0;
-        tag = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
-    }
+    let tag = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
 
     painter.rect_filled(
-        tag,
-        CornerRadius::same(theme::RADIUS_MD),
-        theme::BG_OVERLAY_BAR,
+        tag.translate(Vec2::new(0.0, 2.0)),
+        CornerRadius::same(5),
+        Color32::from_black_alpha(76),
     );
+    painter.rect_filled(tag, CornerRadius::same(5), DIMS_SURFACE);
     painter.rect_stroke(
         tag,
-        CornerRadius::same(theme::RADIUS_MD),
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        CornerRadius::same(5),
+        Stroke::new(1.0, DIMS_BORDER),
         StrokeKind::Inside,
     );
-    painter.galley(
-        Pos2::new(tag.left() + 10.0, tag.center().y - galley.size().y * 0.5),
-        galley,
-        Color32::WHITE,
-    );
+    painter.galley(tag.min + pad, galley, fg);
 }
 
 fn clean_app_display_name(raw_title: &str) -> String {
