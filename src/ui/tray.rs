@@ -25,15 +25,41 @@ const WM_SHUTDOWN_TRAY: u32 = WM_APP + 2;
 const WM_TOGGLE_AUTOSTART: u32 = WM_APP + 3;
 const WM_TOGGLE_SSH_TUNNEL: u32 = WM_APP + 4;
 const WM_TOGGLE_PRINT_SCREEN: u32 = WM_APP + 5;
+const WM_SET_RECORDING_ACTIVE: u32 = WM_APP + 6;
+const WM_SET_RECORDING_IDLE: u32 = WM_APP + 7;
+
+#[derive(Clone)]
+struct HotkeySlots {
+    active: Arc<AtomicU32>,
+    quick_copy: Arc<AtomicU32>,
+    quick_translate: Arc<AtomicU32>,
+    quick_ask: Arc<AtomicU32>,
+    record: Arc<AtomicU32>,
+}
+
+impl HotkeySlots {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicU32::new(0)),
+            quick_copy: Arc::new(AtomicU32::new(0)),
+            quick_translate: Arc::new(AtomicU32::new(0)),
+            quick_ask: Arc::new(AtomicU32::new(0)),
+            record: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
 
 fn fallback_bindings(
     cfg: &AppConfig,
     print_screen_active: bool,
-    active_id: u32,
-    quick_copy_id: u32,
-    quick_translate_id: u32,
-    quick_ask_id: u32,
+    slots: &HotkeySlots,
 ) -> Vec<FallbackShortcut> {
+    let active_id = slots.active.load(Ordering::SeqCst);
+    let quick_copy_id = slots.quick_copy.load(Ordering::SeqCst);
+    let quick_translate_id = slots.quick_translate.load(Ordering::SeqCst);
+    let quick_ask_id = slots.quick_ask.load(Ordering::SeqCst);
+    let record_id = slots.record.load(Ordering::SeqCst);
+
     let mut bindings = Vec::new();
     if active_id != 0
         && !(print_screen_active && is_bare_print_screen_spec(&cfg.hotkey))
@@ -64,7 +90,34 @@ fn fallback_bindings(
     {
         bindings.push(binding);
     }
+    if record_id != 0
+        && !(print_screen_active
+            && cfg
+                .record_hotkey
+                .as_deref()
+                .is_some_and(is_bare_print_screen_spec))
+        && let Some(spec) = cfg.record_hotkey.as_deref()
+        && let Some(binding) = fallback_shortcut_from_spec(spec, record_id)
+    {
+        bindings.push(binding);
+    }
     bindings
+}
+
+fn format_record_menu_label(spec: Option<&str>, recording: bool, conflict: bool) -> String {
+    if recording {
+        return match spec {
+            Some(hk) if !hk.is_empty() && !conflict => format!("Stop Recording ({hk})"),
+            _ => "Stop Recording".to_string(),
+        };
+    }
+    if conflict {
+        return "Record Screen (hotkey conflict)".to_string();
+    }
+    match spec {
+        Some(hk) if !hk.is_empty() => format!("Record Screen ({hk})"),
+        _ => "Record Screen".to_string(),
+    }
 }
 
 fn format_hotkey_label(spec: &str, print_screen_active: bool) -> String {
@@ -129,6 +182,15 @@ impl TrayController {
         post_tray_msg(self.thread_id.load(Ordering::SeqCst), WM_SHUTDOWN_TRAY);
     }
 
+    pub fn set_recording(&self, active: bool) {
+        let msg = if active {
+            WM_SET_RECORDING_ACTIVE
+        } else {
+            WM_SET_RECORDING_IDLE
+        };
+        post_tray_msg(self.thread_id.load(Ordering::SeqCst), msg);
+    }
+
     #[cfg(test)]
     pub(crate) fn noop() -> Self {
         Self {
@@ -181,6 +243,11 @@ pub fn spawn_tray_and_hotkey_thread(
                     .unwrap_or_else(|| "Fast Copy Snip".to_string())
             };
             let fast_copy_item = MenuItem::new(fast_copy_label, true, None);
+            let record_item = MenuItem::new(
+                format_record_menu_label(initial_config.record_hotkey.as_deref(), false, false),
+                true,
+                None,
+            );
             let quick_ask_label = initial_config
                 .quick_ask_hotkey
                 .as_deref()
@@ -189,6 +256,7 @@ pub fn spawn_tray_and_hotkey_thread(
             let quick_ask_item = MenuItem::new(quick_ask_label, true, None);
             let close_pins_item = MenuItem::new("Close All Pinned Screenshots", true, None);
             let open_snips_item = MenuItem::new("Open Screenshots Folder", true, None);
+            let open_recs_item = MenuItem::new("Open Recordings Folder", true, None);
             let print_screen_item = CheckMenuItem::new(
                 "Use PrintScreen Key",
                 true,
@@ -205,9 +273,11 @@ pub fn spawn_tray_and_hotkey_thread(
 
             let trigger_id = trigger_item.id().clone();
             let fast_copy_id = fast_copy_item.id().clone();
+            let record_menu_id = record_item.id().clone();
             let quick_ask_id = quick_ask_item.id().clone();
             let close_pins_id = close_pins_item.id().clone();
             let open_snips_id = open_snips_item.id().clone();
+            let open_recs_id = open_recs_item.id().clone();
             let print_screen_id = print_screen_item.id().clone();
             let ssh_tunnel_id = ssh_tunnel_item.id().clone();
             let auto_start_id = auto_start_item.id().clone();
@@ -218,9 +288,11 @@ pub fn spawn_tray_and_hotkey_thread(
             let menu = Menu::new();
             let _ = menu.append(&trigger_item);
             let _ = menu.append(&fast_copy_item);
+            let _ = menu.append(&record_item);
             let _ = menu.append(&quick_ask_item);
             let _ = menu.append(&close_pins_item);
             let _ = menu.append(&open_snips_item);
+            let _ = menu.append(&open_recs_item);
             let _ = menu.append(&PredefinedMenuItem::separator());
             let _ = menu.append(&print_screen_item);
             let _ = menu.append(&ssh_tunnel_item);
@@ -301,23 +373,23 @@ pub fn spawn_tray_and_hotkey_thread(
                     Ok(())
                 };
 
-            let active_hotkey_id = Arc::new(AtomicU32::new(0));
-            let quick_copy_hotkey_id = Arc::new(AtomicU32::new(0));
-            let quick_translate_hotkey_id = Arc::new(AtomicU32::new(0));
-            let quick_ask_hotkey_id = Arc::new(AtomicU32::new(0));
+            let slots = HotkeySlots::new();
+            let mut recording_active = false;
+            let mut record_hotkey_conflict = false;
             #[allow(clippy::too_many_arguments)]
             let register_and_report = |reg: &mut Option<HotkeyRegistration>,
                                        cfg: &AppConfig,
                                        tray_icon: &tray_icon::TrayIcon,
                                        trigger_menu_item: &MenuItem,
                                        fast_copy_menu_item: &MenuItem,
+                                       record_menu_item: &MenuItem,
                                        quick_ask_menu_item: &MenuItem,
-                                       id_slot: &Arc<AtomicU32>,
-                                       fast_copy_id_slot: &Arc<AtomicU32>,
-                                       quick_id_slot: &Arc<AtomicU32>,
-                                       quick_ask_id_slot: &Arc<AtomicU32>,
-                                       print_screen_active: bool| {
+                                       slots: &HotkeySlots,
+                                       print_screen_active: bool,
+                                       is_recording: bool,
+                                       record_conflict_out: &mut bool| {
                 let mut warnings = Vec::new();
+                *record_conflict_out = false;
                 let prtsc_for_fast_copy = cfg
                     .quick_copy_hotkey
                     .as_deref()
@@ -325,16 +397,19 @@ pub fn spawn_tray_and_hotkey_thread(
                 print_screen_fast_copy.store(prtsc_for_fast_copy, Ordering::SeqCst);
 
                 if let Some(manager) = reg.as_mut() {
+                    // Release all existing slots first so swapping chords between slots (e.g.
+                    // primary <-> record) validates against the new config without stale conflicts.
+                    manager.clear_all();
                     let spec = &cfg.hotkey;
                     if print_screen_active && is_bare_print_screen_spec(spec) {
                         manager.clear_primary();
-                        id_slot.store(0, Ordering::SeqCst);
+                        slots.active.store(0, Ordering::SeqCst);
                         update_tray_hotkey_labels(tray_icon, trigger_menu_item, spec, false, true);
                         log::info!("Primary hotkey '{spec}' handled by PrintScreen keyboard hook");
                     } else {
                         match manager.register_from_str(spec) {
                             Ok(hk) => {
-                                id_slot.store(hk.id(), Ordering::SeqCst);
+                                slots.active.store(hk.id(), Ordering::SeqCst);
                                 update_tray_hotkey_labels(
                                     tray_icon,
                                     trigger_menu_item,
@@ -345,7 +420,7 @@ pub fn spawn_tray_and_hotkey_thread(
                                 log::info!("Registered global hotkey: {spec} (id={})", hk.id());
                             }
                             Err(err) => {
-                                id_slot.store(0, Ordering::SeqCst);
+                                slots.active.store(0, Ordering::SeqCst);
                                 update_tray_hotkey_labels(
                                     tray_icon,
                                     trigger_menu_item,
@@ -363,13 +438,13 @@ pub fn spawn_tray_and_hotkey_thread(
 
                     if print_screen_active && prtsc_for_fast_copy {
                         manager.clear_quick_copy();
-                        fast_copy_id_slot.store(0, Ordering::SeqCst);
+                        slots.quick_copy.store(0, Ordering::SeqCst);
                         fast_copy_menu_item.set_text("Fast Copy Snip (PrtSc)");
                         log::info!("Fast-copy hotkey handled by PrintScreen keyboard hook");
                     } else {
                         match manager.register_quick_copy_from_str(cfg.quick_copy_hotkey.as_deref()) {
                             Ok(Some(hk)) => {
-                                fast_copy_id_slot.store(hk.id(), Ordering::SeqCst);
+                                slots.quick_copy.store(hk.id(), Ordering::SeqCst);
                                 let label = cfg.quick_copy_hotkey.as_deref().unwrap_or("");
                                 fast_copy_menu_item.set_text(format!("Fast Copy Snip ({label})"));
                                 log::info!(
@@ -379,11 +454,11 @@ pub fn spawn_tray_and_hotkey_thread(
                                 );
                             }
                             Ok(None) => {
-                                fast_copy_id_slot.store(0, Ordering::SeqCst);
+                                slots.quick_copy.store(0, Ordering::SeqCst);
                                 fast_copy_menu_item.set_text("Fast Copy Snip");
                             }
                             Err(err) => {
-                                fast_copy_id_slot.store(0, Ordering::SeqCst);
+                                slots.quick_copy.store(0, Ordering::SeqCst);
                                 fast_copy_menu_item.set_text("Fast Copy Snip (hotkey conflict)");
                                 log::warn!("Fast-copy hotkey error: {err}");
                                 warnings.push(format!("Fast-copy hotkey failed: {err}"));
@@ -393,7 +468,7 @@ pub fn spawn_tray_and_hotkey_thread(
 
                     match manager.register_secondary_from_str(cfg.quick_translate_hotkey.as_deref()) {
                         Ok(Some(hk)) => {
-                            quick_id_slot.store(hk.id(), Ordering::SeqCst);
+                            slots.quick_translate.store(hk.id(), Ordering::SeqCst);
                             log::info!(
                                 "Registered quick-translate hotkey: {:?} (id={})",
                                 cfg.quick_translate_hotkey,
@@ -401,10 +476,10 @@ pub fn spawn_tray_and_hotkey_thread(
                             );
                         }
                         Ok(None) => {
-                            quick_id_slot.store(0, Ordering::SeqCst);
+                            slots.quick_translate.store(0, Ordering::SeqCst);
                         }
                         Err(err) => {
-                            quick_id_slot.store(0, Ordering::SeqCst);
+                            slots.quick_translate.store(0, Ordering::SeqCst);
                             log::warn!("Quick-translate hotkey error: {err}");
                             warnings.push(format!("Quick-translate hotkey failed: {err}"));
                         }
@@ -412,7 +487,7 @@ pub fn spawn_tray_and_hotkey_thread(
 
                     match manager.register_quick_ask_from_str(cfg.quick_ask_hotkey.as_deref()) {
                         Ok(Some(hk)) => {
-                            quick_ask_id_slot.store(hk.id(), Ordering::SeqCst);
+                            slots.quick_ask.store(hk.id(), Ordering::SeqCst);
                             let label = cfg.quick_ask_hotkey.as_deref().unwrap_or("");
                             quick_ask_menu_item.set_text(format!("Quick AI Ask ({label})"));
                             log::info!(
@@ -422,16 +497,76 @@ pub fn spawn_tray_and_hotkey_thread(
                             );
                         }
                         Ok(None) => {
-                            quick_ask_id_slot.store(0, Ordering::SeqCst);
+                            slots.quick_ask.store(0, Ordering::SeqCst);
                             quick_ask_menu_item.set_text("Quick AI Ask");
                         }
                         Err(err) => {
-                            quick_ask_id_slot.store(0, Ordering::SeqCst);
+                            slots.quick_ask.store(0, Ordering::SeqCst);
                             quick_ask_menu_item.set_text("Quick AI Ask (hotkey conflict)");
                             log::warn!("Quick-ask hotkey error: {err}");
                             warnings.push(format!("Quick-ask hotkey failed: {err}"));
                         }
                     }
+
+                    if print_screen_active
+                        && cfg
+                            .record_hotkey
+                            .as_deref()
+                            .is_some_and(is_bare_print_screen_spec)
+                    {
+                        slots.record.store(0, Ordering::SeqCst);
+                        *record_conflict_out = true;
+                        record_menu_item.set_text(format_record_menu_label(
+                            cfg.record_hotkey.as_deref(),
+                            is_recording,
+                            true,
+                        ));
+                        log::warn!(
+                            "Record hotkey 'PrintScreen' conflicts with active Use PrintScreen Key hook"
+                        );
+                        warnings.push(
+                            "Record hotkey failed: bare PrintScreen is reserved while Use PrintScreen Key is enabled."
+                                .to_string(),
+                        );
+                    } else {
+                        match manager.register_record_from_str(cfg.record_hotkey.as_deref()) {
+                            Ok(Some(hk)) => {
+                                slots.record.store(hk.id(), Ordering::SeqCst);
+                                record_menu_item.set_text(format_record_menu_label(
+                                    cfg.record_hotkey.as_deref(),
+                                    is_recording,
+                                    false,
+                                ));
+                                log::info!(
+                                    "Registered record hotkey: {:?} (id={})",
+                                    cfg.record_hotkey,
+                                    hk.id()
+                                );
+                            }
+                            Ok(None) => {
+                                slots.record.store(0, Ordering::SeqCst);
+                                record_menu_item.set_text(format_record_menu_label(
+                                    None,
+                                    is_recording,
+                                    false,
+                                ));
+                            }
+                            Err(err) => {
+                                slots.record.store(0, Ordering::SeqCst);
+                                *record_conflict_out = true;
+                                record_menu_item.set_text(format_record_menu_label(
+                                    cfg.record_hotkey.as_deref(),
+                                    is_recording,
+                                    true,
+                                ));
+                                log::warn!("Record hotkey error: {err}");
+                                warnings.push(format!("Record hotkey failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                if is_recording {
+                    let _ = tray_icon.set_tooltip(Some("Reticle — Recording..."));
                 }
                 if warnings.is_empty() {
                     None
@@ -454,12 +589,12 @@ pub fn spawn_tray_and_hotkey_thread(
                 &tray,
                 &trigger_item,
                 &fast_copy_item,
+                &record_item,
                 &quick_ask_item,
-                &active_hotkey_id,
-                &quick_copy_hotkey_id,
-                &quick_translate_hotkey_id,
-                &quick_ask_hotkey_id,
+                &slots,
                 print_screen_hook.is_some(),
+                recording_active,
+                &mut record_hotkey_conflict,
             ) {
                 startup_warnings.push(warning);
             }
@@ -472,32 +607,25 @@ pub fn spawn_tray_and_hotkey_thread(
             // path wins the race.
             let fallback_ui_tx = ui_tx.clone();
             let fallback_egui_slot = Arc::clone(&egui_slot);
-            let fallback_active_id = Arc::clone(&active_hotkey_id);
-            let fallback_fast_copy_id = Arc::clone(&quick_copy_hotkey_id);
-            let fallback_quick_id = Arc::clone(&quick_translate_hotkey_id);
-            let fallback_quick_ask_id = Arc::clone(&quick_ask_hotkey_id);
+            let fallback_slots = slots.clone();
             let mut shortcut_hook = match ShortcutFallbackHook::install(
-                fallback_bindings(
-                    &latest_config,
-                    print_screen_hook.is_some(),
-                    active_hotkey_id.load(Ordering::SeqCst),
-                    quick_copy_hotkey_id.load(Ordering::SeqCst),
-                    quick_translate_hotkey_id.load(Ordering::SeqCst),
-                    quick_ask_hotkey_id.load(Ordering::SeqCst),
-                ),
+                fallback_bindings(&latest_config, print_screen_hook.is_some(), &slots),
                 move |event_id| {
-                    let primary = fallback_active_id.load(Ordering::SeqCst);
-                    let fast_copy = fallback_fast_copy_id.load(Ordering::SeqCst);
-                    let quick = fallback_quick_id.load(Ordering::SeqCst);
-                    let quick_ask = fallback_quick_ask_id.load(Ordering::SeqCst);
-                    let event = if event_id == primary {
+                    let primary = fallback_slots.active.load(Ordering::SeqCst);
+                    let fast_copy = fallback_slots.quick_copy.load(Ordering::SeqCst);
+                    let quick = fallback_slots.quick_translate.load(Ordering::SeqCst);
+                    let quick_ask = fallback_slots.quick_ask.load(Ordering::SeqCst);
+                    let record = fallback_slots.record.load(Ordering::SeqCst);
+                    let event = if primary != 0 && event_id == primary {
                         Some(UiEvent::TriggerSnip(SnipMode::Interactive))
-                    } else if event_id == fast_copy {
+                    } else if fast_copy != 0 && event_id == fast_copy {
                         Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
-                    } else if event_id == quick {
+                    } else if quick != 0 && event_id == quick {
                         Some(UiEvent::TriggerSnip(SnipMode::QuickTranslate))
-                    } else if event_id == quick_ask {
+                    } else if quick_ask != 0 && event_id == quick_ask {
                         Some(UiEvent::TriggerQuickAsk)
+                    } else if record != 0 && event_id == record {
+                        Some(UiEvent::ToggleRecord)
                     } else {
                         None
                     };
@@ -526,12 +654,16 @@ pub fn spawn_tray_and_hotkey_thread(
                     Some(UiEvent::TriggerSnip(SnipMode::Interactive))
                 } else if event.id == fast_copy_id {
                     Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
+                } else if event.id == record_menu_id {
+                    Some(UiEvent::ToggleRecord)
                 } else if event.id == quick_ask_id {
                     Some(UiEvent::TriggerQuickAsk)
                 } else if event.id == close_pins_id {
                     Some(UiEvent::CloseAllPins)
                 } else if event.id == open_snips_id {
                     Some(UiEvent::OpenScreenshotsFolder)
+                } else if event.id == open_recs_id {
+                    Some(UiEvent::OpenRecordingsFolder)
                 } else if event.id == open_cfg_id {
                     Some(UiEvent::OpenConfigRequested(menu_cfg_path.clone()))
                 } else if event.id == quit_id {
@@ -540,13 +672,10 @@ pub fn spawn_tray_and_hotkey_thread(
                     None
                 };
                 if let Some(ev) = ui_ev {
-                    let is_quit = matches!(ev, UiEvent::Quit);
                     let _ = menu_ui_tx.send(ev);
                     wake_ui(&menu_egui_slot);
-                    if is_quit {
-                        // SAFETY: Ends the tray Win32 message loop.
-                        unsafe { PostQuitMessage(0) };
-                    }
+                    // Note: Quit lets the UI finish async recording finalization before calling
+                    // `tray_controller.request_shutdown()` (WM_SHUTDOWN_TRAY -> PostQuitMessage).
                 } else if event.id == print_screen_id {
                     post_tray_msg(current_tid, WM_TOGGLE_PRINT_SCREEN);
                 } else if event.id == ssh_tunnel_id {
@@ -576,10 +705,7 @@ pub fn spawn_tray_and_hotkey_thread(
             // Global hotkey callback
             let hk_ui_tx = ui_tx.clone();
             let hk_egui_slot = Arc::clone(&egui_slot);
-            let hk_id_slot = Arc::clone(&active_hotkey_id);
-            let hk_fast_copy_id_slot = Arc::clone(&quick_copy_hotkey_id);
-            let hk_quick_id_slot = Arc::clone(&quick_translate_hotkey_id);
-            let hk_quick_ask_id_slot = Arc::clone(&quick_ask_hotkey_id);
+            let hk_slots = slots.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 if event.state == HotKeyState::Pressed {
                     if !mark_native_shortcut_delivery(event.id) {
@@ -589,17 +715,19 @@ pub fn spawn_tray_and_hotkey_thread(
                         );
                         return;
                     }
-                    let primary = hk_id_slot.load(Ordering::SeqCst);
-                    let fast_copy = hk_fast_copy_id_slot.load(Ordering::SeqCst);
-                    let quick = hk_quick_id_slot.load(Ordering::SeqCst);
-                    let quick_ask = hk_quick_ask_id_slot.load(Ordering::SeqCst);
+                    let primary = hk_slots.active.load(Ordering::SeqCst);
+                    let fast_copy = hk_slots.quick_copy.load(Ordering::SeqCst);
+                    let quick = hk_slots.quick_translate.load(Ordering::SeqCst);
+                    let quick_ask = hk_slots.quick_ask.load(Ordering::SeqCst);
+                    let record = hk_slots.record.load(Ordering::SeqCst);
                     log::info!(
-                        "Global hotkey pressed (event_id={}, primary={}, fast_copy={}, quick={}, quick_ask={})",
+                        "Global hotkey pressed (event_id={}, primary={}, fast_copy={}, quick={}, quick_ask={}, record={})",
                         event.id,
                         primary,
                         fast_copy,
                         quick,
-                        quick_ask
+                        quick_ask,
+                        record
                     );
                     if primary != 0 && event.id == primary {
                         let _ = hk_ui_tx.send(UiEvent::TriggerSnip(SnipMode::Interactive));
@@ -612,6 +740,9 @@ pub fn spawn_tray_and_hotkey_thread(
                         wake_ui(&hk_egui_slot);
                     } else if quick_ask != 0 && event.id == quick_ask {
                         let _ = hk_ui_tx.send(UiEvent::TriggerQuickAsk);
+                        wake_ui(&hk_egui_slot);
+                    } else if record != 0 && event.id == record {
+                        let _ = hk_ui_tx.send(UiEvent::ToggleRecord);
                         wake_ui(&hk_egui_slot);
                     }
                 }
@@ -627,35 +758,50 @@ pub fn spawn_tray_and_hotkey_thread(
                             let desired = print_screen_item.is_checked();
                             match sync_print_screen_hook(&mut print_screen_hook, desired) {
                                 Ok(()) => {
-                                    let mut updated = config::load_or_create_at(&config_path)
-                                        .unwrap_or_else(|_| latest_config.clone());
-                                    updated.override_print_screen = desired;
-                                    let save_err = updated.save_to(&config_path).err();
+                                    let (updated, save_err) = match config::update_config_file(
+                                        &config_path,
+                                        &latest_config,
+                                        |cfg| cfg.override_print_screen = desired,
+                                    ) {
+                                        Ok(cfg) => (cfg, None),
+                                        Err(err) => {
+                                            let mut fallback = latest_config.clone();
+                                            fallback.override_print_screen = desired;
+                                            (fallback, Some(err))
+                                        }
+                                    };
                                     latest_config = updated.clone();
                                     let prtsc_for_fast = updated
                                         .quick_copy_hotkey
                                         .as_deref()
                                         .is_some_and(is_bare_print_screen_spec);
-                                    if is_bare_print_screen_spec(&updated.hotkey) || prtsc_for_fast {
+                                    let prtsc_for_record = updated
+                                        .record_hotkey
+                                        .as_deref()
+                                        .is_some_and(is_bare_print_screen_spec);
+                                    if is_bare_print_screen_spec(&updated.hotkey)
+                                        || prtsc_for_fast
+                                        || prtsc_for_record
+                                    {
                                         let _ = register_and_report(
                                             &mut hotkey_reg,
                                             &updated,
                                             &tray,
                                             &trigger_item,
                                             &fast_copy_item,
+                                            &record_item,
                                             &quick_ask_item,
-                                            &active_hotkey_id,
-                                            &quick_copy_hotkey_id,
-                                            &quick_translate_hotkey_id,
-                                            &quick_ask_hotkey_id,
+                                            &slots,
                                             print_screen_hook.is_some(),
+                                            recording_active,
+                                            &mut record_hotkey_conflict,
                                         );
                                     } else {
                                         update_tray_hotkey_labels(
                                             &tray,
                                             &trigger_item,
                                             &updated.hotkey,
-                                            active_hotkey_id.load(Ordering::SeqCst) != 0,
+                                            slots.active.load(Ordering::SeqCst) != 0,
                                             print_screen_hook.is_some(),
                                         );
                                     }
@@ -663,14 +809,11 @@ pub fn spawn_tray_and_hotkey_thread(
                                         hook.update(fallback_bindings(
                                             &updated,
                                             print_screen_hook.is_some(),
-                                            active_hotkey_id.load(Ordering::SeqCst),
-                                            quick_copy_hotkey_id.load(Ordering::SeqCst),
-                                            quick_translate_hotkey_id.load(Ordering::SeqCst),
-                                            quick_ask_hotkey_id.load(Ordering::SeqCst),
+                                            &slots,
                                         ));
                                     }
                                     let _ = ui_tx.send(UiEvent::ConfigUpdated {
-                                        config: updated,
+                                        config: Box::new(updated),
                                         toast: None,
                                     });
                                     let (ok_msg, warn_prefix) = (
@@ -698,18 +841,39 @@ pub fn spawn_tray_and_hotkey_thread(
                         }
                         WM_TOGGLE_SSH_TUNNEL => {
                             let desired = ssh_tunnel_item.is_checked();
-                            let mut updated = config::load_or_create_at(&config_path)
+                            let precheck = config::load_or_create_at(&config_path)
                                 .unwrap_or_else(|_| latest_config.clone());
-                            let Some(tunnel) = updated.ssh_tunnel.as_mut().filter(|t| t.is_configured()) else {
+                            let Some(tunnel_info) = precheck
+                                .ssh_tunnel
+                                .as_ref()
+                                .filter(|t| t.is_configured())
+                                .map(|t| (t.host.clone(), t.local_port))
+                            else {
                                 ssh_tunnel_item.set_checked(false);
                                 send_toast(&ui_tx, &egui_slot, "SSH Proxy Tunnel", "Add an \"ssh_tunnel\" entry in config.json first (Open config.json from the tray menu).", true);
                                 continue;
                             };
-                            tunnel.enabled = desired;
-                            let (host, local_port) = (tunnel.host.clone(), tunnel.local_port);
-                            let save_err = updated.save_to(&config_path).err();
+                            let (host, local_port) = tunnel_info;
+                            let (updated, save_err) = match config::update_config_file(
+                                &config_path,
+                                &latest_config,
+                                |cfg| {
+                                    if let Some(t) = cfg.ssh_tunnel.as_mut() {
+                                        t.enabled = desired;
+                                    }
+                                },
+                            ) {
+                                Ok(cfg) => (cfg, None),
+                                Err(err) => {
+                                    let mut fallback = precheck;
+                                    if let Some(t) = fallback.ssh_tunnel.as_mut() {
+                                        t.enabled = desired;
+                                    }
+                                    (fallback, Some(err))
+                                }
+                            };
                             latest_config = updated.clone();
-                            let _ = ui_tx.send(UiEvent::ConfigUpdated { config: updated, toast: None });
+                            let _ = ui_tx.send(UiEvent::ConfigUpdated { config: Box::new(updated), toast: None });
                             match save_err {
                                 Some(err) => send_toast(&ui_tx, &egui_slot, "SSH Proxy Tunnel", format!("Toggled tunnel, but could not save config.json: {err}"), true),
                                 None => send_toast(
@@ -730,12 +894,20 @@ pub fn spawn_tray_and_hotkey_thread(
                             let desired = auto_start_item.is_checked();
                             match autostart::set_enabled(desired) {
                                 Ok(()) => {
-                                    let mut updated = config::load_or_create_at(&config_path)
-                                        .unwrap_or_else(|_| latest_config.clone());
-                                    updated.auto_start = desired;
-                                    let save_err = updated.save_to(&config_path).err();
+                                    let (updated, save_err) = match config::update_config_file(
+                                        &config_path,
+                                        &latest_config,
+                                        |cfg| cfg.auto_start = desired,
+                                    ) {
+                                        Ok(cfg) => (cfg, None),
+                                        Err(err) => {
+                                            let mut fallback = latest_config.clone();
+                                            fallback.auto_start = desired;
+                                            (fallback, Some(err))
+                                        }
+                                    };
                                     latest_config = updated.clone();
-                                    let _ = ui_tx.send(UiEvent::ConfigUpdated { config: updated, toast: None });
+                                    let _ = ui_tx.send(UiEvent::ConfigUpdated { config: Box::new(updated), toast: None });
                                     match save_err {
                                         Some(err) => send_toast(&ui_tx, &egui_slot, "Start with Windows", format!("Updated Windows startup, but could not save config.json: {err}"), true),
                                         None => send_toast(
@@ -762,7 +934,8 @@ pub fn spawn_tray_and_hotkey_thread(
                         WM_RELOAD_CONFIG => {
                             match config::load_or_create_at(&config_path) {
                                 Ok(new_cfg) => {
-                                    latest_config = new_cfg.clone();
+                                    let prev_cfg = latest_config.clone();
+                                    let prev_prtsc_active = print_screen_hook.is_some();
                                     let mut warns = Vec::new();
                                     match sync_print_screen_hook(&mut print_screen_hook, new_cfg.override_print_screen) {
                                         Ok(()) => print_screen_item.set_checked(new_cfg.override_print_screen),
@@ -777,23 +950,54 @@ pub fn spawn_tray_and_hotkey_thread(
                                         &tray,
                                         &trigger_item,
                                         &fast_copy_item,
+                                        &record_item,
                                         &quick_ask_item,
-                                        &active_hotkey_id,
-                                        &quick_copy_hotkey_id,
-                                        &quick_translate_hotkey_id,
-                                        &quick_ask_hotkey_id,
+                                        &slots,
                                         print_screen_hook.is_some(),
+                                        recording_active,
+                                        &mut record_hotkey_conflict,
                                     ) {
                                         warns.push(hk_warn);
+                                        // If reload failed to register any primary shortcut while the
+                                        // previous config had a working set, roll back hotkeys so the
+                                        // user isn't left stranded without working shortcuts.
+                                        if slots.active.load(Ordering::SeqCst) == 0
+                                            && !(print_screen_hook.is_some()
+                                                && is_bare_print_screen_spec(&new_cfg.hotkey))
+                                        {
+                                            let _ = sync_print_screen_hook(
+                                                &mut print_screen_hook,
+                                                prev_prtsc_active,
+                                            );
+                                            print_screen_item.set_checked(print_screen_hook.is_some());
+                                            let _ = register_and_report(
+                                                &mut hotkey_reg,
+                                                &prev_cfg,
+                                                &tray,
+                                                &trigger_item,
+                                                &fast_copy_item,
+                                                &record_item,
+                                                &quick_ask_item,
+                                                &slots,
+                                                print_screen_hook.is_some(),
+                                                recording_active,
+                                                &mut record_hotkey_conflict,
+                                            );
+                                            warns.push(
+                                                "Kept previous working shortcuts until conflict is resolved."
+                                                    .to_string(),
+                                            );
+                                        } else {
+                                            latest_config = new_cfg.clone();
+                                        }
+                                    } else {
+                                        latest_config = new_cfg.clone();
                                     }
                                     if let Some(hook) = shortcut_hook.as_mut() {
                                         hook.update(fallback_bindings(
-                                            &new_cfg,
+                                            &latest_config,
                                             print_screen_hook.is_some(),
-                                            active_hotkey_id.load(Ordering::SeqCst),
-                                            quick_copy_hotkey_id.load(Ordering::SeqCst),
-                                            quick_translate_hotkey_id.load(Ordering::SeqCst),
-                                            quick_ask_hotkey_id.load(Ordering::SeqCst),
+                                            &slots,
                                         ));
                                     }
                                     match autostart::sync(new_cfg.auto_start) {
@@ -811,13 +1015,37 @@ pub fn spawn_tray_and_hotkey_thread(
                                     } else {
                                         Some(warns.join("\n"))
                                     };
-                                    let _ = ui_tx.send(UiEvent::ConfigUpdated { config: new_cfg, toast });
+                                    let _ = ui_tx.send(UiEvent::ConfigUpdated { config: Box::new(new_cfg), toast });
                                     wake_ui(&egui_slot);
                                 }
                                 Err(err) => {
                                     log::warn!("Failed to reload config: {err}");
                                     send_toast(&ui_tx, &egui_slot, "Config Error", format!("Could not parse config.json: {err}"), true);
                                 }
+                            }
+                            continue;
+                        }
+                        WM_SET_RECORDING_ACTIVE | WM_SET_RECORDING_IDLE => {
+                            recording_active = msg.message == WM_SET_RECORDING_ACTIVE;
+                            record_item.set_text(format_record_menu_label(
+                                latest_config.record_hotkey.as_deref(),
+                                recording_active,
+                                record_hotkey_conflict,
+                            ));
+                            if recording_active {
+                                let _ = tray.set_tooltip(Some("Reticle — Recording..."));
+                            } else {
+                                let prtsc_for_fast = latest_config
+                                    .quick_copy_hotkey
+                                    .as_deref()
+                                    .is_some_and(is_bare_print_screen_spec);
+                                update_tray_hotkey_labels(
+                                    &tray,
+                                    &trigger_item,
+                                    &latest_config.hotkey,
+                                    slots.active.load(Ordering::SeqCst) != 0,
+                                    print_screen_hook.is_some() && !prtsc_for_fast,
+                                );
                             }
                             continue;
                         }

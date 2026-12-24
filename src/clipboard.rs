@@ -1,22 +1,27 @@
+use std::path::Path;
 use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
+use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 const CLIPBOARD_RETRIES: usize = 3;
 const CLIPBOARD_BACKOFF: Duration = Duration::from_millis(25);
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
+const DROPEFFECT_COPY: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum ClipboardError {
@@ -34,7 +39,7 @@ pub enum ClipboardError {
 struct ClipboardGuard;
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
-        // SAFETY: Always paired with a successful `OpenClipboard(None)`.
+        // SAFETY: Always paired with a successful `OpenClipboard(...)`.
         unsafe {
             let _ = CloseClipboard();
         }
@@ -45,10 +50,16 @@ fn with_open_clipboard<T, F>(mut op: F) -> Result<T, ClipboardError>
 where
     F: FnMut() -> Result<T, String>,
 {
+    // SAFETY: Read-only lookup of our own uniquely titled root viewport HWND.
+    let owner_hwnd = unsafe {
+        FindWindowW(None, w!("Reticle"))
+            .ok()
+            .filter(|h| !h.is_invalid())
+    };
     let mut last_err = None;
     for attempt in 0..CLIPBOARD_RETRIES {
         // SAFETY: Standard Win32 clipboard lock scoped to `ClipboardGuard`.
-        let open_res = unsafe { OpenClipboard(None) };
+        let open_res = unsafe { OpenClipboard(owner_hwnd) };
         match open_res {
             Ok(()) => {
                 let _guard = ClipboardGuard;
@@ -70,10 +81,26 @@ where
     ))
 }
 
-fn set_clipboard_hglobal(format: u32, hmem: HGLOBAL) -> Result<(), String> {
-    // SAFETY: Caller holds open clipboard lock and owns `hmem` until `SetClipboardData` succeeds.
+fn alloc_hglobal_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    // SAFETY: `bytes` is a valid slice and `hmem` is freed on `GlobalLock` failure.
     unsafe {
-        let _ = EmptyClipboard();
+        let hmem =
+            GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| format!("GlobalAlloc: {e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return Err("GlobalLock returned null".to_string());
+        }
+        copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        Ok(hmem)
+    }
+}
+
+fn set_clipboard_data_no_empty(format: u32, hmem: HGLOBAL) -> Result<(), String> {
+    // SAFETY: Caller holds open clipboard lock, already emptied it, and owns `hmem`
+    // until `SetClipboardData` succeeds.
+    unsafe {
         match SetClipboardData(format, Some(HANDLE(hmem.0))) {
             Ok(_) => Ok(()),
             Err(err) => {
@@ -82,6 +109,66 @@ fn set_clipboard_hglobal(format: u32, hmem: HGLOBAL) -> Result<(), String> {
             }
         }
     }
+}
+
+fn set_clipboard_hglobal(format: u32, hmem: HGLOBAL) -> Result<(), String> {
+    // SAFETY: Caller holds open clipboard lock and owns `hmem` until `SetClipboardData` succeeds.
+    unsafe {
+        let _ = EmptyClipboard();
+    }
+    set_clipboard_data_no_empty(format, hmem)
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
+/// so Explorer, Discord, Slack, and other shell targets accept pasted paths cleanly.
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Builds a `CF_HDROP` payload: 20-byte `DROPFILES` header (`pFiles = 20`, `fWide = 1`)
+/// followed by NUL-terminated UTF-16LE paths and a final terminating NUL code unit.
+pub(crate) fn build_dropfiles_bytes(paths: &[&Path]) -> Vec<u8> {
+    const DROPFILES_HEADER_LEN: u32 = 20;
+    let mut out = Vec::with_capacity(DROPFILES_HEADER_LEN as usize + paths.len() * 64 + 2);
+    out.extend_from_slice(&DROPFILES_HEADER_LEN.to_le_bytes()); // pFiles
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    out.extend_from_slice(&0i32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1i32.to_le_bytes()); // fWide (UTF-16LE)
+    for path in paths {
+        let normalized = strip_verbatim_prefix(path);
+        for unit in normalized.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+pub fn copy_file_path(path: &Path) -> Result<(), ClipboardError> {
+    let dropfiles = build_dropfiles_bytes(&[path]);
+    let drop_effect = DROPEFFECT_COPY.to_le_bytes();
+
+    with_open_clipboard(|| unsafe {
+        EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
+        let hdrop = alloc_hglobal_bytes(&dropfiles)?;
+        set_clipboard_data_no_empty(CF_HDROP, hdrop)?;
+
+        let effect_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if effect_fmt != 0 {
+            let heffect = alloc_hglobal_bytes(&drop_effect)?;
+            set_clipboard_data_no_empty(effect_fmt, heffect)?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,5 +514,46 @@ mod tests {
         let (w, h, rgba) = decode_dib_bytes(&buf).expect("valid BI_BITFIELDS DIB");
         assert_eq!((w, h), (1, 1));
         assert_eq!(&rgba, &[200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_normalizes_local_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Videos\clip.mp4")),
+            r"C:\Videos\clip.mp4"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Videos\clip.mp4")),
+            r"C:\Videos\clip.mp4"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\clip.mp4")),
+            r"\\server\share\clip.mp4"
+        );
+    }
+
+    #[test]
+    fn build_dropfiles_bytes_matches_utf16_dropfiles_layout() {
+        let path = Path::new(r"\\?\C:\Clips\demo.mp4");
+        let bytes = build_dropfiles_bytes(&[path]);
+
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
+
+        let mut expected_payload: Vec<u16> = r"C:\Clips\demo.mp4".encode_utf16().collect();
+        expected_payload.push(0); // path terminator
+        expected_payload.push(0); // list terminator (double-NUL)
+
+        let payload_u16: Vec<u16> = bytes[20..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(bytes.len(), 20 + expected_payload.len() * 2);
+        assert_eq!(payload_u16, expected_payload);
     }
 }

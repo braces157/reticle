@@ -2,11 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
+
+/// Serializes cross-thread config read-modify-write cycles (popup UI thread + tray thread).
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
 
 pub const DEFAULT_HOTKEY: &str = "Alt+O";
 pub const DEFAULT_QUICK_COPY_HOTKEY: &str = "PrintScreen";
 pub const DEFAULT_QUICK_ASK_HOTKEY: &str = "Alt+A";
+pub const DEFAULT_RECORD_HOTKEY: &str = "Alt+Shift+R";
 pub const DEFAULT_TARGET_LANGUAGE: &str = "en";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
@@ -102,6 +107,10 @@ fn default_quick_ask_hotkey() -> Option<String> {
     Some(DEFAULT_QUICK_ASK_HOTKEY.to_string())
 }
 
+fn default_record_hotkey() -> Option<String> {
+    Some(DEFAULT_RECORD_HOTKEY.to_string())
+}
+
 fn default_override_print_screen() -> bool {
     true
 }
@@ -167,6 +176,12 @@ pub struct AppConfig {
     /// Global hotkey to summon Quick AI Ask directly. Set to `null` or `""` to disable.
     #[serde(default = "default_quick_ask_hotkey")]
     pub quick_ask_hotkey: Option<String>,
+    /// Global hotkey to start/stop screen recording. Set to `null` or `""` to disable.
+    #[serde(default = "default_record_hotkey")]
+    pub record_hotkey: Option<String>,
+    /// Screen recording preferences (quality, FPS, audio tracks, countdown, auto-copy).
+    #[serde(default)]
+    pub record: crate::record::RecordSettings,
     /// Intercept bare PrintScreen (`VK_SNAPSHOT`) via a low-level Windows keyboard hook
     /// so pressing PrintScreen triggers Reticle even when Windows Snipping Tool claims it.
     #[serde(default = "default_override_print_screen")]
@@ -200,6 +215,8 @@ impl Default for AppConfig {
             quick_copy_hotkey: default_quick_copy_hotkey(),
             quick_translate_hotkey: None,
             quick_ask_hotkey: default_quick_ask_hotkey(),
+            record_hotkey: default_record_hotkey(),
+            record: crate::record::RecordSettings::default(),
             override_print_screen: default_override_print_screen(),
             save_dir: None,
             target_language: DEFAULT_TARGET_LANGUAGE.to_string(),
@@ -264,6 +281,14 @@ impl AppConfig {
         {
             cfg.quick_ask_hotkey = None;
         }
+        if cfg
+            .record_hotkey
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            cfg.record_hotkey = None;
+        }
+        cfg.record.normalize();
         if cfg.save_dir.as_deref().is_some_and(|s| s.trim().is_empty()) {
             cfg.save_dir = None;
         }
@@ -301,6 +326,11 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_to_unlocked(path)
+    }
+
+    fn save_to_unlocked(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
                 path: parent.to_path_buf(),
@@ -311,11 +341,87 @@ impl AppConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        fs::write(path, json).map_err(|source| ConfigError::WriteFailed {
+        atomic_write_string(path, &json).map_err(|source| ConfigError::WriteFailed {
             path: path.to_path_buf(),
             source,
         })
     }
+}
+
+/// Atomically loads the latest `config.json` (falling back to `fallback` ONLY when the file does
+/// not exist yet), applies `mutate`, and persists it via temporary-file write + replace under
+/// `CONFIG_IO_LOCK`.
+///
+/// If an existing `config.json` cannot be read or contains malformed JSON, returns `ReadFailed`
+/// or `ParseFailed` without overwriting the file so custom hotkeys and credentials stay intact.
+pub fn update_config_file(
+    path: &Path,
+    fallback: &AppConfig,
+    mutate: impl FnOnce(&mut AppConfig),
+) -> Result<AppConfig, ConfigError> {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = match fs::read_to_string(path) {
+        Ok(raw) => AppConfig::from_json_str(&raw).map_err(|source| ConfigError::ParseFailed {
+            path: path.to_path_buf(),
+            source,
+        })?,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
+        Err(source) => {
+            return Err(ConfigError::ReadFailed {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    mutate(&mut cfg);
+    cfg.record.normalize();
+    cfg.save_to_unlocked(path)?;
+    Ok(cfg)
+}
+
+fn atomic_write_string(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    if let Err(err) = fs::write(&tmp_path, contents) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let src_w: Vec<u16> = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Both paths are NUL-terminated UTF-16 buffers valid for the duration of MoveFileExW.
+    let res = unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(std::io::Error::other(format!("MoveFileExW failed: {err}")));
+    }
+    Ok(())
 }
 
 pub fn config_dir() -> Result<PathBuf, ConfigError> {
@@ -340,20 +446,8 @@ pub fn load_or_create() -> Result<(AppConfig, PathBuf), ConfigError> {
 
 pub fn load_or_create_at(path: &Path) -> Result<AppConfig, ConfigError> {
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
         let default_cfg = AppConfig::default();
-        let json = default_cfg
-            .to_pretty_json()
-            .expect("default AppConfig serialization cannot fail");
-        fs::write(path, json).map_err(|source| ConfigError::WriteFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        default_cfg.save_to(path)?;
         return Ok(default_cfg);
     }
 
@@ -539,5 +633,57 @@ mod tests {
             cfg.effective_proxy().as_deref(),
             Some("http://127.0.0.1:7890")
         );
+    }
+
+    #[test]
+    fn legacy_json_defaults_record_hotkey_and_settings() {
+        let raw = r#"{ "hotkey": "Alt+O", "target_language": "en" }"#;
+        let cfg = AppConfig::from_json_str(raw).expect("parse legacy json");
+        assert_eq!(cfg.record_hotkey.as_deref(), Some("Alt+Shift+R"));
+        assert_eq!(cfg.record.fps, 30);
+        assert!(cfg.record.system_audio);
+        assert!(!cfg.record.mic);
+        assert_eq!(cfg.record.countdown_secs, 0);
+        assert!(cfg.record.auto_copy);
+    }
+
+    #[test]
+    fn normalizes_blank_record_hotkey_and_invalid_record_settings() {
+        let raw = r#"{
+            "record_hotkey": "",
+            "record": {
+                "fps": 144,
+                "countdown_secs": 99
+            }
+        }"#;
+        let cfg = AppConfig::from_json_str(raw).expect("parse record overrides");
+        assert_eq!(cfg.record_hotkey, None);
+        assert_eq!(cfg.record.fps, 30);
+        assert_eq!(cfg.record.countdown_secs, 10);
+    }
+
+    #[test]
+    fn update_config_file_preserves_malformed_existing_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "reticle_cfg_malformed_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.json");
+        let malformed = "{ \"hotkey\": \"Ctrl+Alt+O\", broken_json";
+        fs::write(&path, malformed).expect("write malformed");
+
+        let res = update_config_file(&path, &AppConfig::default(), |cfg| {
+            cfg.record.fps = 60;
+        });
+        assert!(matches!(res, Err(ConfigError::ParseFailed { .. })));
+        assert_eq!(
+            fs::read_to_string(&path).expect("read original"),
+            malformed,
+            "malformed config file must never be overwritten"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

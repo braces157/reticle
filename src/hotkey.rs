@@ -181,12 +181,22 @@ pub fn fallback_shortcut_from_spec(spec: &str, id: u32) -> Option<FallbackShortc
     vk.map(|vk| FallbackShortcut { id, vk, modifiers })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    Primary,
+    QuickCopy,
+    Secondary,
+    QuickAsk,
+    Record,
+}
+
 pub struct HotkeyRegistration {
     manager: GlobalHotKeyManager,
     active: Option<HotKey>,
     quick_copy: Option<HotKey>,
     secondary: Option<HotKey>,
     quick_ask: Option<HotKey>,
+    record: Option<HotKey>,
 }
 
 impl HotkeyRegistration {
@@ -199,26 +209,99 @@ impl HotkeyRegistration {
             quick_copy: None,
             secondary: None,
             quick_ask: None,
+            record: None,
         })
     }
 
-    pub fn clear_primary(&mut self) {
-        if let Some(prev) = self.active.take() {
+    fn slot_mut(&mut self, slot: HotkeySlot) -> &mut Option<HotKey> {
+        match slot {
+            HotkeySlot::Primary => &mut self.active,
+            HotkeySlot::QuickCopy => &mut self.quick_copy,
+            HotkeySlot::Secondary => &mut self.secondary,
+            HotkeySlot::QuickAsk => &mut self.quick_ask,
+            HotkeySlot::Record => &mut self.record,
+        }
+    }
+
+    fn clear_slot(&mut self, slot: HotkeySlot) {
+        if let Some(prev) = self.slot_mut(slot).take() {
             let _ = self.manager.unregister(prev);
         }
     }
 
+    fn check_conflict(&self, candidate: HotKey, exclude: HotkeySlot) -> Option<&'static str> {
+        let slots = [
+            (HotkeySlot::Primary, self.active, "matches the primary snip hotkey"),
+            (HotkeySlot::QuickCopy, self.quick_copy, "matches the fast copy hotkey"),
+            (HotkeySlot::Secondary, self.secondary, "matches the quick translate hotkey"),
+            (HotkeySlot::QuickAsk, self.quick_ask, "matches the quick ask hotkey"),
+            (HotkeySlot::Record, self.record, "matches the record hotkey"),
+        ];
+        for (slot, existing, reason) in slots {
+            if slot != exclude && existing == Some(candidate) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    fn register_optional_slot(
+        &mut self,
+        slot: HotkeySlot,
+        spec: Option<&str>,
+    ) -> Result<Option<HotKey>, HotkeyError> {
+        self.clear_slot(slot);
+        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let hotkey = parse_hotkey(raw)?;
+        if let Some(reason) = self.check_conflict(hotkey, slot) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+        self.manager
+            .register(hotkey)
+            .map_err(|e| HotkeyError::RegistrationFailed {
+                spec: raw.to_string(),
+                reason: e.to_string(),
+            })?;
+        *self.slot_mut(slot) = Some(hotkey);
+        Ok(Some(hotkey))
+    }
+
+    pub fn clear_primary(&mut self) {
+        self.clear_slot(HotkeySlot::Primary);
+    }
+
     pub fn clear_quick_copy(&mut self) {
-        if let Some(prev) = self.quick_copy.take() {
-            let _ = self.manager.unregister(prev);
+        self.clear_slot(HotkeySlot::QuickCopy);
+    }
+
+    /// Unregisters all currently held hotkey slots so a full reload (including slot swaps like
+    /// primary <-> record) validates cleanly against the new configuration rather than stale slots.
+    pub fn clear_all(&mut self) {
+        for slot in [
+            HotkeySlot::Primary,
+            HotkeySlot::QuickCopy,
+            HotkeySlot::Secondary,
+            HotkeySlot::QuickAsk,
+            HotkeySlot::Record,
+        ] {
+            self.clear_slot(slot);
         }
     }
 
     pub fn register_from_str(&mut self, spec: &str) -> Result<HotKey, HotkeyError> {
         let hotkey = parse_hotkey(spec)?;
-        if let Some(prev) = self.active.take() {
-            let _ = self.manager.unregister(prev);
+        if let Some(reason) = self.check_conflict(hotkey, HotkeySlot::Primary) {
+            return Err(HotkeyError::RegistrationFailed {
+                spec: spec.to_string(),
+                reason: reason.to_string(),
+            });
         }
+        self.clear_slot(HotkeySlot::Primary);
         self.manager
             .register(hotkey)
             .map_err(|e| HotkeyError::RegistrationFailed {
@@ -233,115 +316,41 @@ impl HotkeyRegistration {
         &mut self,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
-        if let Some(prev) = self.quick_copy.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let hotkey = parse_hotkey(raw)?;
-        if self.active.is_some_and(|primary| primary == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the primary snip hotkey".to_string(),
-            });
-        }
-        self.manager
-            .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.quick_copy = Some(hotkey);
-        Ok(Some(hotkey))
+        self.register_optional_slot(HotkeySlot::QuickCopy, spec)
     }
 
     pub fn register_secondary_from_str(
         &mut self,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
-        if let Some(prev) = self.secondary.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let hotkey = parse_hotkey(raw)?;
-        if self.active.is_some_and(|primary| primary == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the primary snip hotkey".to_string(),
-            });
-        }
-        if self.quick_copy.is_some_and(|qc| qc == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the fast copy hotkey".to_string(),
-            });
-        }
-        self.manager
-            .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.secondary = Some(hotkey);
-        Ok(Some(hotkey))
+        self.register_optional_slot(HotkeySlot::Secondary, spec)
     }
 
     pub fn register_quick_ask_from_str(
         &mut self,
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
-        if let Some(prev) = self.quick_ask.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let hotkey = parse_hotkey(raw)?;
-        if self.active.is_some_and(|primary| primary == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the primary snip hotkey".to_string(),
-            });
-        }
-        if self.quick_copy.is_some_and(|qc| qc == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the fast copy hotkey".to_string(),
-            });
-        }
-        if self.secondary.is_some_and(|sec| sec == hotkey) {
-            return Err(HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: "matches the quick translate hotkey".to_string(),
-            });
-        }
-        self.manager
-            .register(hotkey)
-            .map_err(|e| HotkeyError::RegistrationFailed {
-                spec: raw.to_string(),
-                reason: e.to_string(),
-            })?;
-        self.quick_ask = Some(hotkey);
-        Ok(Some(hotkey))
+        self.register_optional_slot(HotkeySlot::QuickAsk, spec)
+    }
+
+    pub fn register_record_from_str(
+        &mut self,
+        spec: Option<&str>,
+    ) -> Result<Option<HotKey>, HotkeyError> {
+        self.register_optional_slot(HotkeySlot::Record, spec)
     }
 }
 
 impl Drop for HotkeyRegistration {
     fn drop(&mut self) {
-        if let Some(prev) = self.active.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        if let Some(prev) = self.quick_copy.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        if let Some(prev) = self.secondary.take() {
-            let _ = self.manager.unregister(prev);
-        }
-        if let Some(prev) = self.quick_ask.take() {
-            let _ = self.manager.unregister(prev);
+        for slot in [
+            HotkeySlot::Primary,
+            HotkeySlot::QuickCopy,
+            HotkeySlot::Secondary,
+            HotkeySlot::QuickAsk,
+            HotkeySlot::Record,
+        ] {
+            self.clear_slot(slot);
         }
     }
 }
@@ -780,5 +789,24 @@ mod tests {
             claim_shortcut_delivery_at(&mut log, 42, t0 + SHORTCUT_DEDUP_WINDOW),
             "subsequent press after dedup window must fire"
         );
+    }
+
+    #[test]
+    fn parses_record_hotkey_and_fallback_shortcut() {
+        let hk = parse_hotkey("Alt+Shift+R").expect("parse Alt+Shift+R");
+        assert_eq!(
+            hk,
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyR)
+        );
+        assert_eq!(
+            parse_hotkey(crate::config::DEFAULT_RECORD_HOTKEY).expect("parse default record hotkey"),
+            hk
+        );
+
+        let fb = fallback_shortcut_from_spec("Alt+Shift+R", 99)
+            .expect("parse Alt+Shift+R fallback shortcut");
+        assert_eq!(fb.id, 99);
+        assert_eq!(fb.vk, u32::from(b'R'));
+        assert_eq!(fb.modifiers, MOD_ALT.0 | MOD_SHIFT.0);
     }
 }
