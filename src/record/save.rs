@@ -143,12 +143,12 @@ pub fn finalize_partial_file(partial_path: &Path, final_path: &Path) -> Result<u
 /// persistence also fails, the returned error warns the user explicitly.
 pub fn discard_partial_file(partial_path: &Path) -> Result<(), String> {
     let ledger = default_discard_ledger_path();
-    discard_partial_file_with_ledger(partial_path, ledger.as_deref())
+    discard_partial_file_with_ledger(partial_path, ledger.as_deref().map_err(String::as_str))
 }
 
 fn discard_partial_file_with_ledger(
     partial_path: &Path,
-    ledger_path: Option<&Path>,
+    ledger_path: Result<&Path, &str>,
 ) -> Result<(), String> {
     let marker = discard_marker_path(partial_path);
     match fs::remove_file(partial_path) {
@@ -172,8 +172,10 @@ fn discard_partial_file_with_ledger(
             let marker_err = fs::write(&marker, b"").err();
             let ledger_err = match (&marker_err, ledger_path) {
                 (None, _) => None,
-                (Some(_), Some(ledger)) => append_discard_ledger_entry(ledger, partial_path).err(),
-                (Some(e), None) => Some(format!("no fallback ledger path ({e})")),
+                (Some(_), Ok(ledger)) => append_discard_ledger_entry(ledger, partial_path).err(),
+                (Some(e), Err(path_err)) => Some(format!(
+                    "marker: {e}; fallback ledger unavailable ({path_err})"
+                )),
             };
             if let Some(persist_err) = ledger_err {
                 return Err(format!(
@@ -195,10 +197,10 @@ fn discard_marker_path(partial_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn default_discard_ledger_path() -> Option<PathBuf> {
+fn default_discard_ledger_path() -> Result<PathBuf, String> {
     crate::config::config_dir()
-        .ok()
         .map(|dir| dir.join("discarded_partials.txt"))
+        .map_err(|err| format!("resolve discard ledger directory: {err}"))
 }
 
 fn normalize_ledger_key(path: &Path) -> String {
@@ -224,10 +226,7 @@ fn append_discard_ledger_entry(ledger_path: &Path, partial_path: &Path) -> Resul
     writeln!(file, "{key}").map_err(|e| format!("write ledger {}: {e}", ledger_path.display()))
 }
 
-fn load_discard_ledger_unlocked(ledger_path: Option<&Path>) -> Result<HashSet<String>, String> {
-    let Some(path) = ledger_path else {
-        return Ok(HashSet::new());
-    };
+fn load_discard_ledger_unlocked(path: &Path) -> Result<HashSet<String>, String> {
     match fs::read_to_string(path) {
         Ok(raw) => Ok(raw
             .lines()
@@ -240,11 +239,11 @@ fn load_discard_ledger_unlocked(ledger_path: Option<&Path>) -> Result<HashSet<St
     }
 }
 
-fn load_discard_ledger(ledger_path: Option<&Path>) -> Result<HashSet<String>, String> {
+fn load_discard_ledger(path: &Path) -> Result<HashSet<String>, String> {
     let _guard = DISCARD_LEDGER_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    load_discard_ledger_unlocked(ledger_path)
+    load_discard_ledger_unlocked(path)
 }
 
 fn prune_discard_ledger_entries(ledger_path: &Path, cleaned_keys: &HashSet<String>) {
@@ -254,7 +253,7 @@ fn prune_discard_ledger_entries(ledger_path: &Path, cleaned_keys: &HashSet<Strin
     let _guard = DISCARD_LEDGER_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut current = match load_discard_ledger_unlocked(Some(ledger_path)) {
+    let mut current = match load_discard_ledger_unlocked(ledger_path) {
         Ok(entries) => entries,
         Err(err) => {
             log::warn!("Skipping discard ledger prune because ledger could not be read: {err}");
@@ -346,14 +345,28 @@ fn collect_orphaned_partial_candidates_in_dir(dir: &Path) -> Vec<PathBuf> {
 ///
 /// Never re-scans the recordings directory, so newly started live recordings cannot be touched.
 pub fn recover_orphaned_candidates(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let ledger = default_discard_ledger_path();
-    recover_orphaned_candidates_with_ledger(candidates, ledger.as_deref())
+    recover_orphaned_candidates_with_ledger(candidates, ledger.as_deref().map_err(String::as_str))
 }
 
 fn recover_orphaned_candidates_with_ledger(
     candidates: Vec<PathBuf>,
-    ledger_path: Option<&Path>,
+    ledger_path: Result<&Path, &str>,
 ) -> Vec<PathBuf> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let ledger_path = match ledger_path {
+        Ok(path) => path,
+        Err(err) => {
+            // Never recover orphans if the discard ledger location cannot be resolved.
+            log::warn!("Deferring orphan recording recovery: {err}");
+            return Vec::new();
+        }
+    };
     let ledger = match load_discard_ledger(ledger_path) {
         Ok(entries) => entries,
         Err(err) => {
@@ -435,9 +448,7 @@ fn recover_orphaned_candidates_with_ledger(
         }
     }
 
-    if let Some(path) = ledger_path {
-        prune_discard_ledger_entries(path, &cleaned_ledger_keys);
-    }
+    prune_discard_ledger_entries(ledger_path, &cleaned_ledger_keys);
 
     recovered
 }
@@ -888,8 +899,9 @@ mod tests {
             .unwrap();
 
         // Case 1: both sibling marker and fallback ledger fail -> explicit manual-delete warning.
-        let both_failed = discard_partial_file_with_ledger(&locked_path, None)
-            .expect_err("must report marker persistence failure when no ledger available");
+        let both_failed =
+            discard_partial_file_with_ledger(&locked_path, Err("APPDATA unavailable"))
+                .expect_err("must report marker persistence failure when no ledger available");
         assert!(
             both_failed.contains("marked discarded") && both_failed.contains("manually"),
             "expected explicit marker-failure warning; got: {both_failed}"
@@ -897,7 +909,7 @@ mod tests {
 
         // Case 2: sibling marker fails, fallback ledger succeeds -> startup recovery honors ledger
         // and cleans up both the unlocked partial and the ledger file.
-        let ledger_err = discard_partial_file_with_ledger(&locked_path, Some(&ledger_path))
+        let ledger_err = discard_partial_file_with_ledger(&locked_path, Ok(&ledger_path))
             .expect_err("locked discard still reports deletion error");
         assert!(
             !ledger_err.contains("marked discarded"),
@@ -907,7 +919,7 @@ mod tests {
         drop(lock_handle);
 
         let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
-        let recovered = recover_orphaned_candidates_with_ledger(candidates, Some(&ledger_path));
+        let recovered = recover_orphaned_candidates_with_ledger(candidates, Ok(&ledger_path));
         assert!(
             recovered.is_empty(),
             "fallback ledger must block startup recovery of discarded recording"
@@ -922,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_ledger_defers_recovery_and_prune_preserves_concurrent_entries() {
+    fn unreadable_or_unresolved_ledger_defers_recovery_and_prune_preserves_concurrent_entries() {
         use std::os::windows::fs::OpenOptionsExt;
 
         let dir = make_temp_dir("discard-ledger-concurrency");
@@ -933,7 +945,20 @@ mod tests {
         fs::write(&new_discard, make_valid_fmp4_bytes()).unwrap();
         append_discard_ledger_entry(&ledger_path, &old_discard).unwrap();
 
-        // Exclusive handle lock (share_mode = 0) prevents reading the ledger -> must defer recovery.
+        // Case 1: unresolved ledger path (e.g. APPDATA unavailable) -> must defer recovery.
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+        let deferred_unresolved =
+            recover_orphaned_candidates_with_ledger(candidates, Err("APPDATA unavailable"));
+        assert!(
+            deferred_unresolved.is_empty(),
+            "unresolved discard ledger path must defer recovery instead of treating ledger as empty"
+        );
+        assert!(old_discard.exists());
+        assert!(new_discard.exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_140000.mp4").exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_150000.mp4").exists());
+
+        // Case 2: exclusive handle lock (share_mode = 0) prevents reading the ledger -> must defer recovery.
         let excl = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -941,7 +966,7 @@ mod tests {
             .open(&ledger_path)
             .unwrap();
         let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
-        let deferred = recover_orphaned_candidates_with_ledger(candidates, Some(&ledger_path));
+        let deferred = recover_orphaned_candidates_with_ledger(candidates, Ok(&ledger_path));
         assert!(
             deferred.is_empty(),
             "unreadable discard ledger must defer recovery instead of treating ledger as empty"
@@ -950,12 +975,12 @@ mod tests {
         assert!(!dir.join("Recovered_Reticle_20260412_140000.mp4").exists());
         drop(excl);
 
-        // Append a concurrent entry and prune ONLY `old_discard`: `new_discard` must survive!
+        // Case 3: append a concurrent entry and prune ONLY `old_discard`: `new_discard` must survive.
         append_discard_ledger_entry(&ledger_path, &new_discard).unwrap();
         let mut cleaned = HashSet::new();
         cleaned.insert(normalize_ledger_key(&old_discard));
         prune_discard_ledger_entries(&ledger_path, &cleaned);
-        let remaining = load_discard_ledger(Some(&ledger_path)).unwrap();
+        let remaining = load_discard_ledger(&ledger_path).unwrap();
         assert!(!remaining.contains(&normalize_ledger_key(&old_discard)));
         assert!(
             remaining.contains(&normalize_ledger_key(&new_discard)),
