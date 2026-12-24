@@ -14,7 +14,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -32,13 +34,17 @@ struct SharedFrameState {
     context: ID3D11DeviceContext,
     latest_texture: Option<ID3D11Texture2D>,
     latest_size: (u32, u32),
+    latest_format: Option<DXGI_FORMAT>,
+    frame_generation: u64,
     pool_size: (u32, u32),
     pending_pool_size: Option<(u32, u32)>,
 }
 
-/// Free-threaded Windows Graphics Capture session delivering the latest BGRA D3D11 texture.
+/// Free-threaded Windows Graphics Capture session delivering the latest D3D11 texture
+/// (`B8G8R8A8` for SDR or `R16G16B16A16Float` scRGB for HDR capture).
 pub struct WgcCapturer {
     winrt_device: IDirect3DDevice,
+    pixel_format: DirectXPixelFormat,
     item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -54,6 +60,7 @@ impl WgcCapturer {
         device: &ID3D11Device,
         target: &RecordTarget,
         capture_cursor: bool,
+        use_hdr_fp16: bool,
     ) -> Result<Self, String> {
         if !is_wgc_supported() {
             return Err("Windows Graphics Capture is not supported on this system".into());
@@ -99,19 +106,27 @@ impl WgcCapturer {
             ));
         }
 
+        let pixel_format = if use_hdr_fp16 {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            pixel_format,
             2,
             initial_size,
         )
-        .map_err(|e| format!("CreateFreeThreaded: {e}"))?;
+        .map_err(|e| format!("CreateFreeThreaded({pixel_format:?}): {e}"))?;
 
         let shared = Arc::new(Mutex::new(SharedFrameState {
             device: device.clone(),
             context,
             latest_texture: None,
             latest_size: (initial_size.Width as u32, initial_size.Height as u32),
+            latest_format: None,
+            frame_generation: 0,
             pool_size: (initial_size.Width as u32, initial_size.Height as u32),
             pending_pool_size: None,
         }));
@@ -173,6 +188,7 @@ impl WgcCapturer {
 
         Ok(Self {
             winrt_device,
+            pixel_format,
             item,
             frame_pool,
             session,
@@ -188,9 +204,47 @@ impl WgcCapturer {
         self.closed.load(Ordering::Acquire)
     }
 
+    pub fn is_hdr_fp16(&self) -> bool {
+        self.pixel_format == DirectXPixelFormat::R16G16B16A16Float
+    }
+
+    /// Dynamically switches the WGC frame pool between `B8G8R8A8UIntNormalized` and
+    /// `R16G16B16A16Float` (e.g. if HDR is toggled or an HDR monitor is connected mid-recording),
+    /// invalidating the cached texture so stale frames from the old format are never reused.
+    pub fn set_hdr_fp16(&mut self, use_hdr_fp16: bool) -> Result<bool, String> {
+        let next_format = if use_hdr_fp16 {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        if self.pixel_format == next_format || self.stopped || self.is_closed() {
+            return Ok(false);
+        }
+
+        let (pool_w, pool_h) = {
+            let state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending_pool_size.unwrap_or(state.pool_size)
+        };
+        let new_size = SizeInt32 {
+            Width: pool_w.max(1) as i32,
+            Height: pool_h.max(1) as i32,
+        };
+        self.frame_pool
+            .Recreate(&self.winrt_device, next_format, 2, new_size)
+            .map_err(|e| format!("Recreate({next_format:?}): {e}"))?;
+
+        self.pixel_format = next_format;
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest_texture = None;
+        state.latest_format = None;
+        state.pool_size = (pool_w.max(1), pool_h.max(1));
+        state.pending_pool_size = None;
+        Ok(true)
+    }
+
     /// Recreates the WGC frame pool if a window resize occurred, and returns a clone of the
-    /// most recently captured D3D11 texture along with its `(width, height)`.
-    pub fn poll_latest_frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32)> {
+    /// most recently captured D3D11 texture along with its `(width, height, generation)`.
+    pub fn poll_latest_frame(&mut self) -> Option<(ID3D11Texture2D, u32, u32, u64)> {
         let (recreate_size, latest) = {
             let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let recreate = if !self.stopped && !self.is_closed() {
@@ -199,10 +253,14 @@ impl WgcCapturer {
                 state.pending_pool_size = None;
                 None
             };
-            let tex = state
-                .latest_texture
-                .as_ref()
-                .map(|t| (t.clone(), state.latest_size.0, state.latest_size.1));
+            let tex = state.latest_texture.as_ref().map(|t| {
+                (
+                    t.clone(),
+                    state.latest_size.0,
+                    state.latest_size.1,
+                    state.frame_generation,
+                )
+            });
             (recreate, tex)
         };
 
@@ -213,7 +271,7 @@ impl WgcCapturer {
             };
             match self.frame_pool.Recreate(
                 &self.winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                self.pixel_format,
                 2,
                 new_size,
             ) {
@@ -294,7 +352,9 @@ fn handle_arrived_frame(
 
     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
 
-    let needs_new_tex = state.latest_texture.is_none() || state.latest_size != (copy_w, copy_h);
+    let needs_new_tex = state.latest_texture.is_none()
+        || state.latest_size != (copy_w, copy_h)
+        || state.latest_format != Some(src_desc.Format);
     if needs_new_tex {
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: copy_w,
@@ -307,7 +367,14 @@ fn handle_arrived_frame(
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            // FP16 frames are sampled by the HLSL tonemap shader (requires SRV bind); BGRA8
+            // frames feed directly into `CreateVideoProcessorInputView` which rejects SRV-only
+            // textures on some GPU drivers and accepts `BindFlags = 0`.
+            BindFlags: if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                D3D11_BIND_SHADER_RESOURCE.0 as u32
+            } else {
+                0
+            },
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -323,6 +390,7 @@ fn handle_arrived_frame(
         }
         state.latest_texture = new_tex;
         state.latest_size = (copy_w, copy_h);
+        state.latest_format = Some(src_desc.Format);
     }
 
     let content_dims = (content_size.Width as u32, content_size.Height as u32);
@@ -357,5 +425,6 @@ fn handle_arrived_frame(
                 );
             }
         }
+        state.frame_generation = state.frame_generation.wrapping_add(1);
     }
 }

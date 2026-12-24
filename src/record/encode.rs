@@ -9,14 +9,16 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_YUV_MATRIX,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
     MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown,
-    MFSTARTUP_NOSOCKET, MFStartup, MFTranscodeContainerType_FMPEG4,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFNominalRange_16_235, MFShutdown, MFSTARTUP_NOSOCKET, MFStartup,
+    MFTranscodeContainerType_FMPEG4, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -92,19 +94,31 @@ impl Mp4Encoder {
             .chain(std::iter::once(0))
             .collect();
 
-        // Prefer fragmented MP4 (crash-safe) with hardware encoding first, then fall back to
-        // software fMP4, then regular MP4 container (hardware, then software).
+        // Prefer fragmented MP4 (crash-safe) with hardware encoding and explicit BT.709 SDR
+        // metadata first, falling back through software / regular MP4 and minimal metadata for
+        // third-party MFT compatibility.
         let attempts = [
-            (true, true),
-            (false, true),
-            (true, false),
-            (false, false),
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+            (false, true, false),
+            (true, false, false),
+            (false, false, false),
         ];
 
         let mut last_err = String::new();
-        for (use_hardware, use_fmp4) in attempts {
+        for (use_hardware, use_fmp4, full_color_metadata) in attempts {
             let device = if use_hardware { d3d_device } else { None };
-            match try_create_writer(&wide_url, cfg, device, use_hardware, use_fmp4) {
+            match try_create_writer(
+                &wide_url,
+                cfg,
+                device,
+                use_hardware,
+                use_fmp4,
+                full_color_metadata,
+            ) {
                 Ok((sink_writer, dxgi_manager, video_stream_index, audio_stream_index)) => {
                     let nv12_min_bytes = (cfg.width as usize)
                         .saturating_mul(cfg.height as usize)
@@ -123,7 +137,7 @@ impl Mp4Encoder {
                 }
                 Err(e) => {
                     log::warn!(
-                        "MP4 encoder init failed (hardware={use_hardware}, fmp4={use_fmp4}): {e}"
+                        "MP4 encoder init failed (hardware={use_hardware}, fmp4={use_fmp4}, color_meta={full_color_metadata}): {e}"
                     );
                     last_err = e;
                     // Remove any partial output created before retrying the next configuration.
@@ -300,6 +314,7 @@ fn try_create_writer(
     d3d_device: Option<&ID3D11Device>,
     use_hardware: bool,
     use_fmp4: bool,
+    full_color_metadata: bool,
 ) -> Result<(IMFSinkWriter, Option<IMFDXGIDeviceManager>, u32, Option<u32>), String> {
     let mut attrs_opt: Option<IMFAttributes> = None;
     // SAFETY: `attrs_opt` is a valid out pointer for `IMFAttributes`.
@@ -354,12 +369,12 @@ fn try_create_writer(
     let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, &attrs) }
         .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
 
-    let video_out = build_video_output_type(cfg)?;
+    let video_out = build_video_output_type(cfg, full_color_metadata)?;
     // SAFETY: `video_out` is a configured H.264 IMFMediaType.
     let video_idx = unsafe { writer.AddStream(&video_out) }
         .map_err(|e| format!("AddStream(H.264) failed: {e}"))?;
 
-    let video_in = build_video_input_type(cfg)?;
+    let video_in = build_video_input_type(cfg, full_color_metadata)?;
     // SAFETY: `video_in` is a configured NV12 IMFMediaType matching `video_idx`.
     unsafe { writer.SetInputMediaType(video_idx, &video_in, None) }
         .map_err(|e| format!("SetInputMediaType(NV12) failed: {e}"))?;
@@ -385,7 +400,10 @@ fn try_create_writer(
     Ok((writer, dxgi_manager, video_idx, audio_idx))
 }
 
-fn build_video_output_type(cfg: EncoderConfig) -> Result<IMFMediaType, String> {
+fn build_video_output_type(
+    cfg: EncoderConfig,
+    full_color_metadata: bool,
+) -> Result<IMFMediaType, String> {
     // SAFETY: Creates a fresh empty IMFMediaType.
     let mt = unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
     let frame_size = pack_u64(cfg.width, cfg.height);
@@ -413,11 +431,26 @@ fn build_video_output_type(cfg: EncoderConfig) -> Result<IMFMediaType, String> {
             .map_err(|e| format!("video out MF_MT_PIXEL_ASPECT_RATIO failed: {e}"))?;
         mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
             .map_err(|e| format!("video out MF_MT_MPEG2_PROFILE failed: {e}"))?;
+        if full_color_metadata {
+            // Tag explicit SDR BT.709 limited-range VUI/colr metadata so players on HDR displays
+            // never misinterpret nominal range or apply HDR/Auto-HDR brightness boosts.
+            mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
+                .map_err(|e| format!("video out MF_MT_VIDEO_PRIMARIES failed: {e}"))?;
+            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+                .map_err(|e| format!("video out MF_MT_TRANSFER_FUNCTION failed: {e}"))?;
+            mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)
+                .map_err(|e| format!("video out MF_MT_YUV_MATRIX failed: {e}"))?;
+            mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+                .map_err(|e| format!("video out MF_MT_VIDEO_NOMINAL_RANGE failed: {e}"))?;
+        }
     }
     Ok(mt)
 }
 
-fn build_video_input_type(cfg: EncoderConfig) -> Result<IMFMediaType, String> {
+fn build_video_input_type(
+    cfg: EncoderConfig,
+    full_color_metadata: bool,
+) -> Result<IMFMediaType, String> {
     // SAFETY: Creates a fresh empty IMFMediaType.
     let mt = unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
     let frame_size = pack_u64(cfg.width, cfg.height);
@@ -445,6 +478,14 @@ fn build_video_input_type(cfg: EncoderConfig) -> Result<IMFMediaType, String> {
             .map_err(|e| format!("video in MF_MT_DEFAULT_STRIDE failed: {e}"))?;
         mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)
             .map_err(|e| format!("video in MF_MT_YUV_MATRIX failed: {e}"))?;
+        if full_color_metadata {
+            mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
+                .map_err(|e| format!("video in MF_MT_VIDEO_PRIMARIES failed: {e}"))?;
+            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+                .map_err(|e| format!("video in MF_MT_TRANSFER_FUNCTION failed: {e}"))?;
+            mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+                .map_err(|e| format!("video in MF_MT_VIDEO_NOMINAL_RANGE failed: {e}"))?;
+        }
     }
     Ok(mt)
 }

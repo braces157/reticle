@@ -1,4 +1,8 @@
+use crate::capture::{
+    HdrTonemapParams, MonitorColorInfo, monitor_handle_for_window, query_monitor_color_infos,
+};
 use crate::clipboard;
+use std::collections::HashMap;
 use crate::record::audio::{AUDIO_SAMPLE_RATE, AudioMixer};
 use crate::record::capture::{WgcCapturer, is_wgc_supported};
 use crate::record::clock::ActiveClock;
@@ -24,6 +28,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const HUD_READY_TIMEOUT: Duration = Duration::from_millis(1500);
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const HDR_COLOR_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const LOW_DISK_STOP_BYTES: u64 = save::MIN_FREE_DISK_BYTES / 2;
 const MAX_AUDIO_CHUNK_FRAMES: usize = 4_800; // 100 ms at 48 kHz
 
@@ -349,6 +354,72 @@ fn drain_audio_until(
     }
 }
 
+struct MonitorColorCache {
+    by_hmonitor: HashMap<isize, MonitorColorInfo>,
+    any_hdr: bool,
+    last_refresh: Instant,
+}
+
+impl MonitorColorCache {
+    fn new() -> Self {
+        let mut cache = Self {
+            by_hmonitor: HashMap::new(),
+            any_hdr: false,
+            last_refresh: Instant::now(),
+        };
+        cache.refresh();
+        cache
+    }
+
+    fn refresh(&mut self) {
+        let infos = query_monitor_color_infos();
+        self.any_hdr = infos.iter().any(|m| m.is_hdr);
+        self.by_hmonitor.clear();
+        for info in infos {
+            self.by_hmonitor.insert(info.hmonitor, info);
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    fn refresh_if_due(&mut self) {
+        if self.last_refresh.elapsed() >= HDR_COLOR_REFRESH_INTERVAL {
+            self.refresh();
+        }
+    }
+
+    fn should_capture_hdr_fp16(&self, target: &RecordTarget) -> bool {
+        match *target {
+            RecordTarget::Area { hmonitor, .. } | RecordTarget::Display { hmonitor, .. } => self
+                .by_hmonitor
+                .get(&hmonitor)
+                .is_some_and(|info| info.is_hdr),
+            // In mixed HDR+SDR setups, capture windows in FP16 so dragging a recorded window
+            // onto or off an HDR monitor dynamically tracks its SDR white level cleanly.
+            RecordTarget::Window { .. } => self.any_hdr,
+        }
+    }
+
+    /// Resolves the target's current tonemapping parameters using a cheap per-frame monitor
+    /// identity check for windows (`GetWindowRect` center -> `MonitorFromPoint`) backed by the
+    /// cached display color map, avoiding up to 500 ms brightness flashes on monitor crossings.
+    fn resolve_target_hdr_params(&mut self, target: &RecordTarget) -> HdrTonemapParams {
+        let hmon = match *target {
+            RecordTarget::Area { hmonitor, .. } | RecordTarget::Display { hmonitor, .. } => {
+                hmonitor
+            }
+            RecordTarget::Window { hwnd, .. } => monitor_handle_for_window(hwnd),
+        };
+        if hmon != 0 && !self.by_hmonitor.contains_key(&hmon) {
+            // New display appeared mid-recording; refresh immediately.
+            self.refresh();
+        }
+        self.by_hmonitor
+            .get(&hmon)
+            .map(HdrTonemapParams::for_video)
+            .unwrap_or_else(|| HdrTonemapParams::exact_sdr(1.0))
+    }
+}
+
 fn run_recording_worker(
     request: RecordRequest,
     hud_ready: Option<Arc<AtomicBool>>,
@@ -401,14 +472,40 @@ fn run_recording_worker(
         }
     }
 
-    let mut capturer =
-        match WgcCapturer::start(pipeline.device(), &request.target, settings.capture_cursor) {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = save::discard_partial_file(&partial_path);
-                return WorkerOutcome::Failed(format!("Could not start capture session: {err}"));
+    let mut color_cache = MonitorColorCache::new();
+    let initial_hdr_fp16 = color_cache.should_capture_hdr_fp16(&request.target);
+    let mut fp16_upgrade_blocked = false;
+
+    let mut capturer = match WgcCapturer::start(
+        pipeline.device(),
+        &request.target,
+        settings.capture_cursor,
+        initial_hdr_fp16,
+    ) {
+        Ok(c) => c,
+        Err(err) if initial_hdr_fp16 => {
+            log::warn!("WGC FP16 HDR capture start failed ({err}); falling back to BGRA8");
+            fp16_upgrade_blocked = true;
+            match WgcCapturer::start(
+                pipeline.device(),
+                &request.target,
+                settings.capture_cursor,
+                false,
+            ) {
+                Ok(c) => c,
+                Err(bgra_err) => {
+                    let _ = save::discard_partial_file(&partial_path);
+                    return WorkerOutcome::Failed(format!(
+                        "Could not start capture session: {bgra_err}"
+                    ));
+                }
             }
-        };
+        }
+        Err(err) => {
+            let _ = save::discard_partial_file(&partial_path);
+            return WorkerOutcome::Failed(format!("Could not start capture session: {err}"));
+        }
+    };
 
     // Optional countdown while WGC warms up; Discard/Stop cancels cleanly.
     if settings.countdown_secs > 0 {
@@ -469,8 +566,11 @@ fn run_recording_worker(
                 "Target window closed before any frame was captured.".to_string(),
             );
         }
-        if let Some(frame) = capturer.poll_latest_frame() {
-            last_frame = Some(frame);
+        if let Some((tex, fw, fh, frame_gen)) = capturer.poll_latest_frame() {
+            let frame_hdr = capturer
+                .is_hdr_fp16()
+                .then(|| color_cache.resolve_target_hdr_params(&request.target));
+            last_frame = Some((tex, fw, fh, frame_gen, frame_hdr));
             break;
         }
         if Instant::now() >= first_frame_deadline {
@@ -483,7 +583,7 @@ fn run_recording_worker(
         thread::sleep(Duration::from_millis(10));
     }
 
-    let (_, initial_w, initial_h) = last_frame.as_ref().expect("checked above");
+    let (_, initial_w, initial_h, _, _) = last_frame.as_ref().expect("checked above");
     let crop = match compute_area_crop(&request.target, *initial_w, *initial_h) {
         Ok(c) => c,
         Err(err) => {
@@ -548,20 +648,29 @@ fn run_recording_worker(
     snapshot.set_mic_muted(false);
     sync_audio_hud(&audio_mixer, &snapshot, egui_slot);
 
-    if let Some(fresh) = capturer.poll_latest_frame() {
-        last_frame = Some(fresh);
+    if let Some((tex, fw, fh, frame_gen)) = capturer.poll_latest_frame() {
+        let frame_hdr = capturer
+            .is_hdr_fp16()
+            .then(|| color_cache.resolve_target_hdr_params(&request.target));
+        last_frame = Some((tex, fw, fh, frame_gen, frame_hdr));
     }
 
     let hardware_transforms_requested = encoder.hardware_transforms_requested();
+    let initial_hdr_scale = last_frame
+        .as_ref()
+        .and_then(|(_, _, _, _, p)| *p)
+        .map_or(1.0, |p| p.sdr_white_scale);
     log::info!(
-        "Recording started: {}x{} @ {}fps ({} bps, hw_req={}, fmp4={}, audio={})",
+        "Recording started: {}x{} @ {}fps ({} bps, hw_req={}, fmp4={}, audio={}, hdr_fp16={}, sdr_scale={:.2})",
         dst_w,
         dst_h,
         fps,
         video_bitrate,
         hardware_transforms_requested,
         encoder.used_fragmented_mp4(),
-        has_audio_stream
+        has_audio_stream,
+        capturer.is_hdr_fp16(),
+        initial_hdr_scale
     );
 
     let mut clock = ActiveClock::new();
@@ -767,11 +876,44 @@ fn run_recording_worker(
             break 'capture;
         }
 
-        if let Some(fresh) = capturer.poll_latest_frame() {
-            last_frame = Some(fresh);
+        // Periodically refresh display HDR state regardless of current capture format so enabling
+        // HDR or connecting an HDR display mid-recording dynamically upgrades WGC to FP16.
+        color_cache.refresh_if_due();
+        let want_hdr_fp16 = !fp16_upgrade_blocked && color_cache.should_capture_hdr_fp16(&request.target);
+        if want_hdr_fp16 != capturer.is_hdr_fp16() {
+            match capturer.set_hdr_fp16(want_hdr_fp16) {
+                Ok(true) => {
+                    log::info!(
+                        "Switched WGC capture format mid-recording (hdr_fp16={want_hdr_fp16})"
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    log::warn!(
+                        "Failed to switch WGC format (hdr_fp16={want_hdr_fp16}): {err}"
+                    );
+                    if want_hdr_fp16 {
+                        fp16_upgrade_blocked = true;
+                    }
+                }
+            }
         }
 
-        if let Some((ref tex, fw, fh)) = last_frame {
+        if let Some((tex, fw, fh, frame_gen)) = capturer.poll_latest_frame() {
+            let is_new_frame = last_frame
+                .as_ref()
+                .is_none_or(|(_, _, _, prev_gen, _)| *prev_gen != frame_gen);
+            if is_new_frame {
+                // Bind tone-map parameters to the newly arrived frame generation so a cached
+                // texture from a previous monitor is never reprocessed with the new monitor's scale.
+                let frame_hdr = capturer
+                    .is_hdr_fp16()
+                    .then(|| color_cache.resolve_target_hdr_params(&request.target));
+                last_frame = Some((tex, fw, fh, frame_gen, frame_hdr));
+            }
+        }
+
+        if let Some((ref tex, fw, fh, _, frame_hdr)) = last_frame {
             let frame_crop = match compute_area_crop(&request.target, fw, fh) {
                 Ok(c) => c,
                 Err(msg) => {
@@ -779,9 +921,16 @@ fn run_recording_worker(
                     break 'capture;
                 }
             };
-            if let Err(err) =
-                pipeline.convert_to_nv12(tex, fw, fh, frame_crop, dst_w, dst_h, &mut nv12_buf)
-            {
+            if let Err(err) = pipeline.convert_to_nv12(
+                tex,
+                fw,
+                fh,
+                frame_crop,
+                dst_w,
+                dst_h,
+                frame_hdr,
+                &mut nv12_buf,
+            ) {
                 fatal_err = Some(format!("Frame conversion error: {err}"));
                 break 'capture;
             }
@@ -1083,6 +1232,9 @@ mod tests {
                 let poster = artifact.poster.as_ref().expect("first-frame poster thumb");
                 assert_eq!((poster.width, poster.height), (80, 80));
                 assert_eq!(poster.rgba.len(), 80 * 80 * 4);
+                for px in poster.rgba.chunks_exact(4) {
+                    assert_eq!(px[3], 255, "poster pixel must be opaque");
+                }
                 assert!(
                     artifact.duration >= Duration::from_millis(700)
                         && artifact.duration <= Duration::from_millis(1500),
