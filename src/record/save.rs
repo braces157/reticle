@@ -4,9 +4,14 @@ use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
+
+/// Serializes read/append/prune access to the fallback discard ledger across background
+/// startup recovery and active recording discard operations.
+static DISCARD_LEDGER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Minimum free disk space required before starting a new recording (100 MiB).
 pub const MIN_FREE_DISK_BYTES: u64 = 100 * 1024 * 1024;
@@ -201,6 +206,9 @@ fn normalize_ledger_key(path: &Path) -> String {
 }
 
 fn append_discard_ledger_entry(ledger_path: &Path, partial_path: &Path) -> Result<(), String> {
+    let _guard = DISCARD_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = ledger_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -216,30 +224,64 @@ fn append_discard_ledger_entry(ledger_path: &Path, partial_path: &Path) -> Resul
     writeln!(file, "{key}").map_err(|e| format!("write ledger {}: {e}", ledger_path.display()))
 }
 
-fn load_discard_ledger(ledger_path: Option<&Path>) -> HashSet<String> {
+fn load_discard_ledger_unlocked(ledger_path: Option<&Path>) -> Result<HashSet<String>, String> {
     let Some(path) = ledger_path else {
-        return HashSet::new();
+        return Ok(HashSet::new());
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashSet::new();
-    };
-    raw.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(err) => Err(format!("read discard ledger {}: {err}", path.display())),
+    }
 }
 
-fn save_discard_ledger(ledger_path: &Path, entries: &HashSet<String>) {
-    if entries.is_empty() {
+fn load_discard_ledger(ledger_path: Option<&Path>) -> Result<HashSet<String>, String> {
+    let _guard = DISCARD_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    load_discard_ledger_unlocked(ledger_path)
+}
+
+fn prune_discard_ledger_entries(ledger_path: &Path, cleaned_keys: &HashSet<String>) {
+    if cleaned_keys.is_empty() {
+        return;
+    }
+    let _guard = DISCARD_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut current = match load_discard_ledger_unlocked(Some(ledger_path)) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("Skipping discard ledger prune because ledger could not be read: {err}");
+            return;
+        }
+    };
+    let mut changed = false;
+    for key in cleaned_keys {
+        changed |= current.remove(key);
+    }
+    if !changed {
+        return;
+    }
+    if current.is_empty() {
         let _ = fs::remove_file(ledger_path);
         return;
     }
-    let mut sorted: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let mut sorted: Vec<&str> = current.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     let mut body = sorted.join("\n");
     body.push('\n');
-    let _ = fs::write(ledger_path, body);
+    if let Err(err) = crate::config::atomic_write_string(ledger_path, &body) {
+        log::warn!(
+            "Failed to rewrite discard ledger {}: {err}",
+            ledger_path.display()
+        );
+    }
 }
 
 fn quarantine_partial_file(partial_path: &Path) -> Option<PathBuf> {
@@ -312,8 +354,15 @@ fn recover_orphaned_candidates_with_ledger(
     candidates: Vec<PathBuf>,
     ledger_path: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut ledger = load_discard_ledger(ledger_path);
-    let mut ledger_dirty = false;
+    let ledger = match load_discard_ledger(ledger_path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            // Never recover orphans if discard status cannot be determined.
+            log::warn!("Deferring orphan recording recovery: {err}");
+            return Vec::new();
+        }
+    };
+    let mut cleaned_ledger_keys = HashSet::new();
     let mut recovered = Vec::new();
     for path in candidates {
         let Some(dir) = path.parent() else {
@@ -341,8 +390,7 @@ fn recover_orphaned_candidates_with_ledger(
                     let _ = fs::remove_file(&marker);
                 }
                 if in_ledger {
-                    ledger.remove(&key);
-                    ledger_dirty = true;
+                    cleaned_ledger_keys.insert(key);
                 }
             }
             continue;
@@ -387,8 +435,8 @@ fn recover_orphaned_candidates_with_ledger(
         }
     }
 
-    if ledger_dirty && let Some(path) = ledger_path {
-        save_discard_ledger(path, &ledger);
+    if let Some(path) = ledger_path {
+        prune_discard_ledger_entries(path, &cleaned_ledger_keys);
     }
 
     recovered
@@ -868,6 +916,50 @@ mod tests {
         assert!(
             !ledger_path.exists(),
             "ledger file should be removed once all entries are cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_ledger_defers_recovery_and_prune_preserves_concurrent_entries() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = make_temp_dir("discard-ledger-concurrency");
+        let ledger_path = dir.join("discarded_partials.txt");
+        let old_discard = dir.join("Reticle_20260412_140000.mp4.part");
+        let new_discard = dir.join("Reticle_20260412_150000.mp4.part");
+        fs::write(&old_discard, make_valid_fmp4_bytes()).unwrap();
+        fs::write(&new_discard, make_valid_fmp4_bytes()).unwrap();
+        append_discard_ledger_entry(&ledger_path, &old_discard).unwrap();
+
+        // Exclusive handle lock (share_mode = 0) prevents reading the ledger -> must defer recovery.
+        let excl = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&ledger_path)
+            .unwrap();
+        let candidates = collect_orphaned_partial_candidates_in_dir(&dir);
+        let deferred = recover_orphaned_candidates_with_ledger(candidates, Some(&ledger_path));
+        assert!(
+            deferred.is_empty(),
+            "unreadable discard ledger must defer recovery instead of treating ledger as empty"
+        );
+        assert!(old_discard.exists());
+        assert!(!dir.join("Recovered_Reticle_20260412_140000.mp4").exists());
+        drop(excl);
+
+        // Append a concurrent entry and prune ONLY `old_discard`: `new_discard` must survive!
+        append_discard_ledger_entry(&ledger_path, &new_discard).unwrap();
+        let mut cleaned = HashSet::new();
+        cleaned.insert(normalize_ledger_key(&old_discard));
+        prune_discard_ledger_entries(&ledger_path, &cleaned);
+        let remaining = load_discard_ledger(Some(&ledger_path)).unwrap();
+        assert!(!remaining.contains(&normalize_ledger_key(&old_discard)));
+        assert!(
+            remaining.contains(&normalize_ledger_key(&new_discard)),
+            "pruning cleaned entries must preserve concurrently appended ledger entries"
         );
 
         let _ = fs::remove_dir_all(&dir);

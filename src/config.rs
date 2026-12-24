@@ -354,7 +354,7 @@ pub fn update_config_file_with_mtime(
     Ok((cfg, mtime))
 }
 
-fn atomic_write_string(
+pub(crate) fn atomic_write_string(
     path: &Path,
     contents: &str,
 ) -> std::io::Result<Option<std::time::SystemTime>> {
