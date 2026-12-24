@@ -1501,7 +1501,7 @@ mod tests {
                 height: mon.rect.height.min(64),
             };
             let cropped = cap.crop_to_rgba(sample).expect("crop monitor sample");
-            for px in cropped.rgba.chunks_exact(4) {
+            for px in cropped.rgba.as_chunks::<4>().0 {
                 assert_eq!(px[3], 255, "cropped monitor pixel must be opaque");
             }
             if mon.is_hdr {

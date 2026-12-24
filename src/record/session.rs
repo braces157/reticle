@@ -1232,7 +1232,7 @@ mod tests {
                 let poster = artifact.poster.as_ref().expect("first-frame poster thumb");
                 assert_eq!((poster.width, poster.height), (80, 80));
                 assert_eq!(poster.rgba.len(), 80 * 80 * 4);
-                for px in poster.rgba.chunks_exact(4) {
+                for px in poster.rgba.as_chunks::<4>().0 {
                     assert_eq!(px[3], 255, "poster pixel must be opaque");
                 }
                 assert!(
