@@ -22,7 +22,7 @@ pub(super) struct Settings {
     page: Page,
     listening: Option<usize>,
     error: Option<String>,
-    position: Pos2,
+    bounds: Rect,
     focus: bool,
 }
 
@@ -41,7 +41,7 @@ impl SnipPopupApp {
             page: Page::General,
             listening: None,
             error: None,
-            position: window::compute_center_pos(ctx, SIZE),
+            bounds: window::settings_rect(ctx, SIZE),
             focus: true,
         });
         settings.focus = true;
@@ -62,8 +62,8 @@ impl SnipPopupApp {
         };
         let builder = egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size(SIZE)
-            .with_position(settings.position)
+            .with_inner_size(settings.bounds.size())
+            .with_position(settings.bounds.min)
             .with_decorations(false)
             .with_resizable(false);
         let action =
@@ -79,19 +79,18 @@ impl SnipPopupApp {
                     .show(ui, |ui| settings.draw(ui))
                     .inner
             });
+        if action.is_some() {
+            settings.listening = None;
+        }
+        self.tray_controller
+            .capture_shortcut(settings.listening.is_some());
         match action {
             Some(Action::Close) => self.settings = None,
             Some(Action::OpenFile) => self.open_config(),
             Some(Action::Save) => {
-                if let Err(message) = settings.validate() {
-                    settings.error = Some(message);
-                    return;
-                }
-                match config::update_config_file_with_mtime(
-                    &self.config_path,
-                    &self.config,
-                    |latest| settings.merge(latest),
-                ) {
+                match config::try_update_config_file(&self.config_path, &self.config, |latest| {
+                    settings.merge(latest)
+                }) {
                     Ok((latest, mtime)) => {
                         self.settings = None;
                         self.apply_merged_config(latest, mtime);
@@ -107,7 +106,7 @@ impl SnipPopupApp {
 }
 
 impl Settings {
-    fn merge(&self, latest: &mut AppConfig) {
+    fn merge(&self, latest: &mut AppConfig) -> Result<(), String> {
         // A capture, tray action or external edit may have updated other fields since opening.
         macro_rules! apply {
             ($($field:ident).+) => {
@@ -126,21 +125,46 @@ impl Settings {
         apply!(quick_translate_hotkey);
         apply!(quick_ask_hotkey);
         apply!(record_hotkey);
-        apply!(ai_provider);
         apply!(speculative_prefetch);
-        if let (Some(old), Some(new), Some(current)) = (
-            &self.initial.ssh_tunnel,
-            &self.draft.ssh_tunnel,
-            &mut latest.ssh_tunnel,
-        ) && old.enabled != new.enabled
-            && old.host == current.host
-        {
-            current.enabled = new.enabled;
+        let old = &self.initial.ai_provider;
+        let new = &self.draft.ai_provider;
+        let current = &latest.ai_provider;
+        if old != new {
+            let changed_endpoint = |other: &AiProviderConfig| {
+                other.provider != old.provider || other.base_url != old.base_url
+            };
+            let conflicts = |before: &str, draft: &str, saved: &str| {
+                draft != before && saved != before && draft != saved
+            };
+            if current != old
+                && current != new
+                && (changed_endpoint(current)
+                    || changed_endpoint(new)
+                    || conflicts(&old.api_key, &new.api_key, &current.api_key)
+                    || conflicts(&old.model, &new.model, &current.model))
+            {
+                return Err("AI settings changed elsewhere. Reopen Settings and review the provider and key.".into());
+            }
+            // Switching endpoints must replace the credentials as a unit.
+            if changed_endpoint(new) {
+                latest.ai_provider = new.clone();
+            } else {
+                apply!(ai_provider.api_key);
+                apply!(ai_provider.model);
+            }
         }
+        if let (Some(old), Some(new)) = (&self.initial.ssh_tunnel, &self.draft.ssh_tunnel)
+            && old.enabled != new.enabled
+        {
+            if latest.ssh_tunnel.as_ref() != Some(old) && latest.ssh_tunnel.as_ref() != Some(new) {
+                return Err("SSH tunnel changed elsewhere. Reopen Settings to review it.".into());
+            }
+            latest.ssh_tunnel = Some(new.clone());
+        }
+        Self::validate(latest)
     }
 
-    fn validate(&self) -> Result<(), String> {
-        let cfg = &self.draft;
+    fn validate(cfg: &AppConfig) -> Result<(), String> {
         let mut seen = Vec::new();
         for (index, spec) in shortcuts(cfg).iter().enumerate() {
             if spec.is_empty() && index != 0 {
@@ -169,6 +193,9 @@ impl Settings {
         if ui.input(|i| i.viewport().close_requested()) {
             return Some(Action::Close);
         }
+        if !ui.input(|i| i.focused) {
+            self.listening = None;
+        }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.listening.take().is_none() && !egui::Popup::is_any_open(ui.ctx()) {
                 return Some(Action::Close);
@@ -178,10 +205,12 @@ impl Settings {
         }
         let rect = ui.max_rect();
         let at = |x, y| rect.min + vec2(x, y);
+        let width = rect.width();
+        let footer = rect.height() - 54.;
         let p = ui.painter().clone();
         let line = Stroke::new(1., theme::BORDER_HAIRLINE);
-        p.line_segment([at(0., 44.), at(600., 44.)], line);
-        p.line_segment([at(148., 44.), at(148., 398.)], line);
+        p.line_segment([at(0., 44.), at(width, 44.)], line);
+        p.line_segment([at(148., 44.), at(148., rect.height())], line);
         let mark = crate::ui::brand::header_mark_texture(ui.ctx());
         egui::Image::new(&mark).paint_at(ui, Rect::from_min_size(at(16., 14.), Vec2::splat(16.)));
         p.text(
@@ -193,7 +222,7 @@ impl Settings {
         );
         if ui
             .interact(
-                Rect::from_min_max(at(0., 0.), at(550., 44.)),
+                Rect::from_min_max(at(0., 0.), at(width - 50., 44.)),
                 ui.scope_id().with("drag"),
                 Sense::drag(),
             )
@@ -201,7 +230,7 @@ impl Settings {
         {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        let close = Rect::from_min_size(at(562., 8.), Vec2::splat(28.));
+        let close = Rect::from_min_size(at(width - 38., 8.), Vec2::splat(28.));
         let resp = ui.interact(close, ui.scope_id().with("close"), Sense::click());
         if resp.hovered() || resp.has_focus() {
             p.rect_filled(close, 7, theme::BG_PILL_HOVER);
@@ -250,51 +279,69 @@ impl Settings {
         }
         let mut body = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(at(166., 50.), at(582., 343.)))
+                .max_rect(Rect::from_min_max(
+                    at(166., 50.),
+                    at(width - 18., footer - 1.),
+                ))
                 .layout(Layout::top_down(Align::Min)),
         );
-        body.spacing_mut().item_spacing.y = 0.;
-        match self.page {
-            Page::General => general(&mut body, &mut self.draft),
-            Page::Shortcuts => self.shortcut_page(&mut body),
-            Page::Ai => ai(&mut body, &mut self.draft, &self.initial.ai_provider),
-            Page::Advanced => {
-                let ssh = self.draft.ssh_tunnel.as_mut().filter(|t| t.is_configured());
-                let note = if ssh.is_some() {
-                    "Send requests through your own server."
-                } else {
-                    "Set up ssh_tunnel in config.json first."
-                };
-                row(&mut body, "SSH tunnel", note, 60., 40., |ui| {
-                    if let Some(tunnel) = ssh {
-                        switch(ui, &mut tunnel.enabled);
-                    } else {
-                        ui.add_enabled_ui(false, |ui| switch(ui, &mut false));
+        let action = egui::ScrollArea::both()
+            .id_salt(("settings-body", self.page as u8))
+            .auto_shrink([false, false])
+            .show(&mut body, |body| {
+                body.set_min_width(416.);
+                body.set_max_width(416.);
+                body.spacing_mut().item_spacing.y = 0.;
+                match self.page {
+                    Page::General => general(body, &mut self.draft),
+                    Page::Shortcuts => self.shortcut_page(body),
+                    Page::Ai => ai(body, &mut self.draft, &self.initial.ai_provider),
+                    Page::Advanced => {
+                        let ssh = self.draft.ssh_tunnel.as_mut().filter(|t| t.is_configured());
+                        let note = if ssh.is_some() {
+                            "Send requests through your own server."
+                        } else {
+                            "Set up ssh_tunnel in config.json first."
+                        };
+                        row(body, "SSH tunnel", note, 60., 40., |ui| {
+                            if let Some(tunnel) = ssh {
+                                switch(ui, &mut tunnel.enabled);
+                            } else {
+                                ui.add_enabled_ui(false, |ui| switch(ui, &mut false));
+                            }
+                        });
+                        if row(
+                            body,
+                            "Settings file",
+                            "Edit advanced options in config.json.",
+                            60.,
+                            134.,
+                            |ui| ui.button("Open config.json").clicked(),
+                        ) {
+                            return Some(Action::OpenFile);
+                        }
                     }
-                });
-                if row(
-                    &mut body,
-                    "Settings file",
-                    "Edit advanced options in config.json.",
-                    60.,
-                    134.,
-                    |ui| ui.button("Open config.json").clicked(),
-                ) {
-                    return Some(Action::OpenFile);
                 }
-            }
+                None
+            })
+            .inner;
+        if action.is_some() {
+            return action;
         }
-        p.line_segment([at(166., 344.), at(582., 344.)], line);
+        p.line_segment([at(166., footer), at(width - 18., footer)], line);
         if let Some(error) = &self.error {
             ui.put(
-                Rect::from_min_max(at(166., 350.), at(406., 392.)),
+                Rect::from_min_max(
+                    at(166., footer + 6.),
+                    at((width - 194.).max(166.), footer + 48.),
+                ),
                 egui::Label::new(RichText::new(error).size(12.).color(theme::WARN_TEXT)).truncate(),
             )
             .on_hover_text(error);
         }
         if ui
             .put(
-                Rect::from_min_size(at(428., 356.), vec2(72., 30.)),
+                Rect::from_min_size(at(width - 172., footer + 12.), vec2(72., 30.)),
                 egui::Button::new("Cancel").corner_radius(8),
             )
             .clicked()
@@ -303,7 +350,7 @@ impl Settings {
         }
         if ui
             .put(
-                Rect::from_min_size(at(510., 356.), vec2(72., 30.)),
+                Rect::from_min_size(at(width - 90., footer + 12.), vec2(72., 30.)),
                 egui::Button::new(RichText::new("Save").color(theme::CTA_INK))
                     .fill(theme::CTA_FILL)
                     .corner_radius(8),
@@ -529,20 +576,65 @@ impl Settings {
     }
 
     fn listen(&mut self, ui: &Ui, index: usize) {
-        let Some((key, mods)) = ui.input(|i| {
-            i.events.iter().find_map(|event| match event {
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } => Some((*key, *modifiers)),
-                _ => None,
-            })
+        let Some((key, mods, win)) = ui.input_mut(|i| {
+            let (pos, key, mods) =
+                i.events
+                    .iter()
+                    .enumerate()
+                    .find_map(|(pos, event)| match event {
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if !matches!(
+                            key,
+                            Key::SuperLeft
+                                | Key::SuperRight
+                                | Key::ControlLeft
+                                | Key::ControlRight
+                                | Key::AltLeft
+                                | Key::AltRight
+                                | Key::ShiftLeft
+                                | Key::ShiftRight
+                        ) =>
+                        {
+                            Some((pos, *key, *modifiers))
+                        }
+                        _ => None,
+                    })?;
+            // keys_down describes the end of the frame. Undo later Super
+            // transitions to recover the modifier at the selected key event.
+            let win = [Key::SuperLeft, Key::SuperRight].iter().any(|super_key| {
+                i.events[pos + 1..]
+                    .iter()
+                    .find_map(|event| match event {
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            repeat: false,
+                            ..
+                        } if key == super_key => Some(!pressed),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| i.key_down(*super_key))
+            });
+            i.events.remove(pos);
+            Some((key, mods, win))
         }) else {
             return;
         };
+        self.assign_shortcut(index, key, mods, win);
+    }
+
+    pub(super) fn capture_print_screen(&mut self) {
+        if let Some(index) = self.listening {
+            self.assign_shortcut(index, Key::PrintScreen, Modifiers::NONE, false);
+        }
+    }
+
+    fn assign_shortcut(&mut self, index: usize, key: Key, mods: Modifiers, win: bool) {
         let mut spec = String::new();
         if mods.ctrl {
             spec.push_str("Ctrl+");
@@ -553,7 +645,7 @@ impl Settings {
         if mods.shift {
             spec.push_str("Shift+");
         }
-        if mods.mac_cmd {
+        if win {
             spec.push_str("Win+");
         }
         if key == Key::Backspace && spec.is_empty() {
@@ -578,7 +670,7 @@ impl Settings {
             _ => cfg.quick_translate_hotkey = optional,
         }
         self.listening = None;
-        self.error = self.validate().err();
+        self.error = Self::validate(&self.draft).err();
     }
 }
 
@@ -700,7 +792,7 @@ mod tests {
             page,
             listening: None,
             error: None,
-            position: Pos2::ZERO,
+            bounds: Rect::from_min_size(Pos2::ZERO, SIZE),
             focus: false,
         }
     }
@@ -708,22 +800,139 @@ mod tests {
     #[test]
     fn edits_preserve_unrelated_changes_and_detect_equivalent_shortcuts() {
         let mut state = settings(Page::Shortcuts);
-        assert!(state.validate().is_ok());
+        assert!(Settings::validate(&state.draft).is_ok());
         state.draft.quick_ask_hotkey = Some("alt + o".into());
-        assert!(state.validate().is_err());
+        assert!(Settings::validate(&state.draft).is_err());
         state.draft.quick_ask_hotkey = Some("Ctrl+Shift+K".into());
-        assert!(state.validate().is_ok());
+        assert!(Settings::validate(&state.draft).is_ok());
         let mut latest = AppConfig {
             target_language: "th".into(),
             ..AppConfig::default()
         };
         latest.record.fps = 60;
         state.draft.record.auto_copy = !state.initial.record.auto_copy;
-        state.merge(&mut latest);
+        state.merge(&mut latest).unwrap();
         assert_eq!(latest.quick_ask_hotkey.as_deref(), Some("Ctrl+Shift+K"));
         assert_eq!(latest.target_language, "th");
         assert_eq!(latest.record.fps, 60);
         assert_eq!(latest.record.auto_copy, state.draft.record.auto_copy);
+    }
+
+    #[test]
+    fn settings_rejects_duplicate_on_disk_without_writing() {
+        let mut state = settings(Page::Shortcuts);
+        state.draft.quick_ask_hotkey = Some("Ctrl+Shift+K".into());
+        let mut external = state.initial.clone();
+        external.record_hotkey = Some("Shift+Ctrl+K".into());
+        let path =
+            std::env::temp_dir().join(format!("reticle-conflict-{}.json", std::process::id()));
+        external.save_to(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let result =
+            config::try_update_config_file(&path, &state.initial, |latest| state.merge(latest));
+        assert!(matches!(result, Err(config::ConfigError::InvalidChange(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_key_rotation_survives_model_edit_but_endpoint_change_conflicts() {
+        let mut state = settings(Page::Ai);
+        state.initial.ai_provider.api_key = "old".into();
+        state.draft = state.initial.clone();
+        state.draft.ai_provider.model = "new-model".into();
+        let mut latest = state.initial.clone();
+        latest.ai_provider.api_key = "rotated".into();
+        state.merge(&mut latest).unwrap();
+        assert_eq!(latest.ai_provider.api_key, "rotated");
+        assert_eq!(latest.ai_provider.model, "new-model");
+        latest.ai_provider.base_url = Some("https://example.org/v1".into());
+        assert!(state.merge(&mut latest).is_err());
+        assert_eq!(latest.ai_provider.api_key, "rotated");
+    }
+
+    #[test]
+    fn ssh_toggle_requires_the_reviewed_tunnel() {
+        let mut state = settings(Page::Advanced);
+        state.initial.ssh_tunnel = Some(config::SshTunnelConfig {
+            host: "example.org".into(),
+            ..Default::default()
+        });
+        state.draft = state.initial.clone();
+        state.draft.ssh_tunnel.as_mut().unwrap().enabled = true;
+        let mut latest = state.initial.clone();
+        latest.ssh_tunnel.as_mut().unwrap().port = 2222;
+        assert!(state.merge(&mut latest).is_err());
+        assert!(!latest.ssh_tunnel.as_ref().unwrap().enabled);
+        latest.ssh_tunnel = None;
+        assert!(state.merge(&mut latest).is_err());
+    }
+
+    #[test]
+    fn captures_super_even_when_released_in_same_frame() {
+        let ctx = egui::Context::default();
+        let mut state = settings(Page::Shortcuts);
+        state.listening = Some(0);
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let raw = egui::RawInput {
+            events: vec![
+                key(Key::SuperLeft, true),
+                key(Key::F8, true),
+                key(Key::SuperLeft, false),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| state.listen(ui, 0));
+        out.textures_delta.clear();
+        assert_eq!(state.draft.hotkey, "Win+F8");
+        assert!(state.listening.is_none());
+    }
+
+    fn scaled_input(screen: Rect, scale: f32) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        input
+    }
+
+    #[test]
+    fn small_logical_viewport_keeps_footer_outside_the_scroll_area() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 316.));
+        let mut state = settings(Page::Ai);
+        let mut out = ctx.run_ui(scaled_input(screen, 2.), |ui| {
+            assert_eq!(ui.ctx().pixels_per_point(), 2.);
+            state.draw(ui);
+        });
+        out.textures_delta.clear();
+        for label in ["Cancel", "Save"] {
+            let (clip, bounds) = out
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                        Some((item.clip_rect, Rect::from_min_size(t.pos, t.galley.size())))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(screen.contains_rect(bounds) && clip.contains_rect(bounds));
+            assert!(bounds.top() > screen.bottom() - 54.);
+        }
     }
 
     #[test]
@@ -748,19 +957,14 @@ mod tests {
         for scale in [1., 1.25, 1.5, 2.] {
             let ctx = egui::Context::default();
             theme::apply_theme(&ctx);
-            ctx.set_pixels_per_point(scale);
+
             let screen = Rect::from_min_size(Pos2::ZERO, SIZE);
             for page in [Page::General, Page::Ai, Page::Shortcuts, Page::Advanced] {
                 let mut state = settings(page);
-                let mut out = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        assert!(state.draw(ui).is_none());
-                    },
-                );
+                let mut out = ctx.run_ui(scaled_input(screen, scale), |ui| {
+                    assert_eq!(ui.ctx().pixels_per_point(), scale);
+                    assert!(state.draw(ui).is_none());
+                });
                 out.textures_delta.clear();
                 let mut labels = std::collections::HashMap::new();
                 for item in &out.shapes {
@@ -768,7 +972,7 @@ mod tests {
                         let bounds = Rect::from_min_size(t.pos, t.galley.size());
                         assert!(
                             screen.expand(1.).contains_rect(bounds),
-                            "{} out of bounds at {scale}",
+                            "{} {bounds:?} out of {screen:?} at {scale}",
                             t.galley.text()
                         );
                         labels.insert(t.galley.text(), bounds);

@@ -1091,3 +1091,66 @@ fn quick_ask_panel_renders_right_aligned_user_bubble_and_starter_chips() {
         bubble_rect.width()
     );
 }
+
+#[test]
+fn explain_answers_render_in_chronological_order_after_streaming_and_on_failure() {
+    use crate::providers::{AskRole, AskTurn};
+    let ctx = egui::Context::default();
+    let (mut app, _) = test_popup_with_error(&ctx);
+    app.active_action = SnipAction::ExplainCode;
+    app.explain_history = vec![
+        AskTurn {
+            role: AskRole::Assistant,
+            text: "Original answer".into(),
+            attachment: None,
+        },
+        AskTurn {
+            role: AskRole::User,
+            text: "Next question".into(),
+            attachment: None,
+        },
+    ];
+    for (streaming, answer, warning) in [
+        (true, "Partial", None),
+        (false, "Final answer", None),
+        (false, "", Some("Network failure".into())),
+    ] {
+        app.content = PopupContent::Result {
+            output: SnipOutput {
+                primary_text: answer.into(),
+                provider_label: "Gemini".into(),
+                original_text: None,
+                detected_language: None,
+                warning,
+                is_markdown: true,
+            },
+            is_streaming: streaming,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(448., 520.))),
+                ..Default::default()
+            },
+            |ui| render_popup(&mut app, ui, &ctx),
+        );
+        out.textures_delta.clear();
+        let y = |label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos.y),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert!(y("Original answer") < y("Next question"));
+        assert!(
+            y("Next question")
+                < y(if answer.is_empty() {
+                    "Retry follow-up"
+                } else {
+                    answer
+                })
+        );
+    }
+}

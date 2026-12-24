@@ -465,6 +465,31 @@ pub fn compute_actions_bar_below_pos(
     Pos2::new(x, y)
 }
 
+/// Separate the actual painted controls after the monitor edge has limited horizontal placement.
+pub fn avoid_draw_rail(
+    mut pos: Pos2,
+    size: Vec2,
+    rail: Rect,
+    monitor: Rect,
+    chrome: OverlayChrome,
+) -> Pos2 {
+    if !rail.expand(4.).intersects(Rect::from_min_size(pos, size)) {
+        return pos;
+    }
+    let above = rail.top() - 8. - size.y;
+    let below = rail.bottom() + 8.;
+    if below + size.y <= chrome.max && (above < chrome.min || pos.y >= rail.center().y) {
+        pos.y = below;
+    } else if above >= chrome.min {
+        pos.y = above;
+    } else if rail.left() - size.x - 8. >= monitor.left() + 8. {
+        pos.x = rail.left() - size.x - 8.;
+    } else if rail.right() + 8. + size.x <= monitor.right() - 8. {
+        pos.x = rail.right() + 8.;
+    }
+    pos
+}
+
 /// Computes left vertical annotation rail position (or horizontal flat fallback when space is tight).
 /// Returns `(pos, flat)`.
 pub fn compute_draw_rail_pos(
@@ -488,7 +513,8 @@ pub fn compute_draw_rail_pos(
     let x = if left_outside >= monitor_logical.left() + 8.0 {
         left_outside
     } else {
-        (sel_logical.left() + 10.0).min(
+        (sel_logical.left() + 10.0).clamp(
+            monitor_logical.left() + 8.0,
             (monitor_logical.right() - vertical_size.x - 8.0).max(monitor_logical.left() + 8.0),
         )
     };
@@ -852,5 +878,28 @@ mod tests {
         let chrome_bot = compute_overlay_chrome(Some(bottom_sel), mon);
         let pos_bot = compute_actions_bar_below_pos(bottom_sel, bar, mon, chrome_bot, None);
         assert_eq!(pos_bot.y, bottom_sel.top() - 36.0 - bar.y);
+    }
+
+    #[test]
+    fn edge_actions_and_cross_monitor_rail_stay_visible() {
+        let mon = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        let sel = Rect::from_min_size(Pos2::new(1860., 400.), Vec2::new(60., 100.));
+        let chrome = compute_overlay_chrome(Some(sel), mon);
+        let vertical = Vec2::new(40., 334.);
+        let flat = Vec2::new(334., 40.);
+        let rail = Rect::from_min_size(
+            compute_draw_rail_pos(sel, vertical, flat, mon, chrome).0,
+            vertical,
+        );
+        let size = Vec2::new(512., 40.);
+        let pos = compute_actions_bar_below_pos(sel, size, mon, chrome, Some(rail.right() + 8.));
+        let actions = Rect::from_min_size(avoid_draw_rail(pos, size, rail, mon, chrome), size);
+        assert!(!rail.expand(4.).intersects(actions));
+        assert!(mon.contains_rect(actions));
+        let second = mon.translate(mon.size());
+        let spanning = Rect::from_min_max(Pos2::new(1800., 900.), Pos2::new(2300., 1600.));
+        let chrome = compute_overlay_chrome(Some(spanning), second);
+        let (pos, flat_layout) = compute_draw_rail_pos(spanning, vertical, flat, second, chrome);
+        assert!(!flat_layout && second.contains_rect(Rect::from_min_size(pos, vertical)));
     }
 }

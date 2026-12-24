@@ -178,6 +178,10 @@ impl SnipOverlaySession {
 
     /// Returns the updated `RecordSettings` (and clears the dirty flag) whenever the user
     /// modified any recording toggle inside the overlay bar or settings popover.
+    pub(crate) fn sync_record_settings(&mut self, settings: &RecordSettings) {
+        self.record_settings.clone_from(settings);
+    }
+
     pub fn take_updated_record_settings(&mut self) -> Option<RecordSettings> {
         if self.record_settings_dirty {
             self.record_settings_dirty = false;

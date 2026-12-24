@@ -119,10 +119,9 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
 
     let show =
         hovered || ctx.egui_wants_keyboard_input() || ctx.input(|i| i.key_pressed(egui::Key::Tab));
-    let extra =
-        matches!(kind, ToastKind::RecordingDone { artifact, .. } if !artifact.copied_to_clipboard);
+    let recording = matches!(kind, ToastKind::RecordingDone { .. });
     let right = rect.right()
-        - if extra {
+        - if recording {
             122.
         } else if media {
             94.
@@ -224,9 +223,7 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
             if icon_button(&mut actions, "Open video", paint_play_icon) {
                 return Some(Action::OpenRecording);
             }
-            if !artifact.copied_to_clipboard
-                && icon_button(&mut actions, "Copy file", paint_copy_icon)
-            {
+            if icon_button(&mut actions, "Copy file", paint_copy_icon) {
                 return Some(Action::CopyRecording);
             }
         }
@@ -329,4 +326,53 @@ fn paint_folder_icon(p: &egui::Painter, c: Pos2, color: Color32) {
         pts.map(|(x, y)| c + Vec2::new(x, y)).to_vec(),
         Stroke::new(1.3, color),
     ));
+}
+
+#[test]
+fn recording_can_be_copied_again_after_auto_copy() {
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx);
+    let kind = ToastKind::RecordingDone {
+        thumb: None,
+        artifact: crate::record::RecordArtifact {
+            path: "test.mp4".into(),
+            duration: std::time::Duration::from_secs(3),
+            size_bytes: 2048,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            had_audio: false,
+            hardware_transforms_requested: false,
+            copied_to_clipboard: true,
+            warning: None,
+            poster: None,
+        },
+    };
+    let screen = Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(
+            crate::ui::popup::TOAST_WIDTH,
+            crate::ui::popup::TOAST_HEIGHT,
+        ),
+    );
+    let pos = Pos2::new(screen.right() - 10. - 3.5 * 28., screen.center().y);
+    let mut action = None;
+    for press in [None, Some(true), Some(false)] {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(pos));
+        if let Some(pressed) = press {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut out = ctx.run_ui(input, |ui| action = draw_card(ui, &kind, true));
+        out.textures_delta.clear();
+    }
+    assert!(matches!(action, Some(Action::CopyRecording)));
 }

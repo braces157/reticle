@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_APP,
 };
 
+const WM_SHORTCUT_CAPTURE: u32 = WM_APP + 8;
 const WM_RELOAD_CONFIG: u32 = WM_APP + 1;
 const WM_SHUTDOWN_TRAY: u32 = WM_APP + 2;
 const WM_TOGGLE_AUTOSTART: u32 = WM_APP + 3;
@@ -74,6 +75,7 @@ fn primary_uses_print_screen_label(
 
 #[derive(Default)]
 struct HotkeySlots {
+    listening: AtomicBool,
     primary: AtomicU32,
     copy: AtomicU32,
     translate: AtomicU32,
@@ -83,7 +85,7 @@ struct HotkeySlots {
 
 impl HotkeySlots {
     fn event_for_id(&self, id: u32) -> Option<UiEvent> {
-        if id == 0 {
+        if self.listening.load(Ordering::SeqCst) || id == 0 {
             None
         } else if id == self.primary.load(Ordering::SeqCst) {
             Some(UiEvent::TriggerSnip(SnipMode::Interactive))
@@ -215,10 +217,19 @@ fn post_tray_msg(tid: u32, msg: u32) {
 
 #[derive(Clone)]
 pub struct TrayController {
+    slots: Arc<HotkeySlots>,
     thread_id: Arc<AtomicU32>,
 }
 
 impl TrayController {
+    pub(super) fn capture_shortcut(&self, active: bool) {
+        // Gate both callbacks immediately, including events already queued
+        // while the tray thread unregisters the native shortcuts.
+        if self.slots.listening.swap(active, Ordering::SeqCst) != active {
+            post_tray_msg(self.thread_id.load(Ordering::SeqCst), WM_SHORTCUT_CAPTURE);
+        }
+    }
+
     pub(super) fn reload_config(&self) {
         post_tray_msg(self.thread_id.load(Ordering::SeqCst), WM_RELOAD_CONFIG);
     }
@@ -240,6 +251,7 @@ impl TrayController {
     pub(crate) fn noop() -> Self {
         Self {
             thread_id: Arc::new(AtomicU32::new(0)),
+            slots: Arc::default(),
         }
     }
 }
@@ -252,6 +264,8 @@ pub fn spawn_tray_and_hotkey_thread(
 ) -> TrayController {
     let thread_id = Arc::new(AtomicU32::new(0));
     let tid_writer = Arc::clone(&thread_id);
+    let slots = Arc::new(HotkeySlots::default());
+    let tray_slots = Arc::clone(&slots);
 
     std::thread::Builder::new()
         .name("tray-hotkey-loop".to_string())
@@ -264,13 +278,14 @@ pub fn spawn_tray_and_hotkey_thread(
                 tx: ui_tx,
                 slot: egui_slot,
             };
-            if let Some(mut runtime) = TrayRuntime::new(initial_config, config_path, ui) {
+            if let Some(mut runtime) = TrayRuntime::new(initial_config, config_path, ui, tray_slots)
+            {
                 runtime.run(current_tid);
             }
         })
         .expect("spawn tray-hotkey-loop thread");
 
-    TrayController { thread_id }
+    TrayController { thread_id, slots }
 }
 
 struct TrayMenu {
@@ -430,7 +445,7 @@ struct TrayRuntime {
 }
 
 impl TrayRuntime {
-    fn new(cfg: AppConfig, path: PathBuf, ui: UiSender) -> Option<Self> {
+    fn new(cfg: AppConfig, path: PathBuf, ui: UiSender, slots: Arc<HotkeySlots>) -> Option<Self> {
         let copy = print_screen_copies(&cfg);
         let applied_shortcuts = ShortcutSnapshot::from_config(&cfg);
         let label = format_hotkey_label(
@@ -466,7 +481,7 @@ impl TrayRuntime {
         Some(Self {
             print_screen: None,
             fallback: None,
-            slots: Arc::default(),
+            slots,
             print_screen_fast_copy: Arc::new(AtomicBool::new(copy)),
             recording_active: false,
             record_hotkey_conflict: false,
@@ -486,7 +501,12 @@ impl TrayRuntime {
         } else if self.print_screen.is_none() {
             let ui = self.ui.clone();
             let copy = self.print_screen_fast_copy.clone();
+            let slots = self.slots.clone();
             self.print_screen = Some(PrintScreenHook::install(move || {
+                if slots.listening.load(Ordering::SeqCst) {
+                    ui.send(UiEvent::CapturePrintScreen);
+                    return;
+                }
                 let mode = if copy.load(Ordering::SeqCst) {
                     SnipMode::QuickCopy
                 } else {
@@ -622,6 +642,28 @@ impl TrayRuntime {
         }
         if self.recording_active {
             let _ = self.icon.set_tooltip(Some("Reticle — Recording..."));
+        }
+    }
+
+    fn sync_shortcut_capture(&mut self) {
+        if self.slots.listening.load(Ordering::SeqCst) {
+            if let Some(manager) = &mut self.registration {
+                manager.clear_all();
+            }
+            if let Some(hook) = &mut self.fallback {
+                hook.update(Vec::new());
+            }
+        } else {
+            let mut warnings = Vec::new();
+            self.register_hotkeys_from(&self.applied_shortcuts.clone(), &mut warnings);
+            self.update_fallback_hook();
+            if !warnings.is_empty() {
+                self.ui.send(UiEvent::ShowBackgroundToast {
+                    title: "Shortcut unavailable".into(),
+                    message: warnings.join("\n"),
+                    is_warning: true,
+                });
+            }
         }
     }
 
@@ -920,6 +962,7 @@ impl TrayRuntime {
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 match msg.message {
+                    WM_SHORTCUT_CAPTURE => self.sync_shortcut_capture(),
                     WM_TOGGLE_PRINT_SCREEN => self.handle_toggle_print_screen(),
                     WM_TOGGLE_SSH_TUNNEL => self.handle_toggle_ssh_tunnel(),
                     WM_TOGGLE_AUTOSTART => self.handle_toggle_autostart(),
@@ -975,11 +1018,28 @@ mod tests {
 
     fn slots() -> HotkeySlots {
         HotkeySlots {
+            listening: AtomicBool::new(false),
             primary: AtomicU32::new(1),
             copy: AtomicU32::new(2),
             translate: AtomicU32::new(3),
             ask: AtomicU32::new(4),
             record: AtomicU32::new(5),
+        }
+    }
+
+    #[test]
+    fn shortcut_capture_blocks_both_dispatch_paths_until_restored() {
+        let tray = TrayController {
+            thread_id: Arc::default(),
+            slots: Arc::new(slots()),
+        };
+        tray.capture_shortcut(true);
+        for id in 1..=5 {
+            assert!(tray.slots.event_for_id(id).is_none());
+        }
+        tray.capture_shortcut(false);
+        for id in 1..=5 {
+            assert!(tray.slots.event_for_id(id).is_some());
         }
     }
 

@@ -726,6 +726,7 @@ fn render_result(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
     let mut chosen_lang = None;
     let mut swap = false;
     let mut submit_followup = false;
+    let mut retry_question = None;
     let mut clicked_chip: Option<&'static str> = None;
 
     let total_h = if is_explain {
@@ -772,6 +773,18 @@ fn render_result(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
                         });
                     } else {
                         render_output(ui, output, true);
+                        if !*is_streaming
+                            && output.primary_text.is_empty()
+                            && output.warning.is_some()
+                            && let Some(question) = app
+                                .explain_history
+                                .last()
+                                .filter(|turn| turn.role == AskRole::User)
+                            && widgets::action_btn(ui, "Retry follow-up", false, true, None)
+                                .clicked()
+                        {
+                            retry_question = Some(question.text.clone());
+                        }
                     }
                 });
 
@@ -828,7 +841,11 @@ fn render_result(app: &mut SnipPopupApp, ui: &mut egui::Ui, ctx: &egui::Context)
         app.followup_input = prompt.to_string();
         submit_followup = true;
     }
-    if submit_followup {
+    if let Some(question) = retry_question {
+        let draft = std::mem::replace(&mut app.followup_input, question);
+        app.submit_explain_followup(ctx);
+        app.followup_input = draft;
+    } else if submit_followup {
         app.submit_explain_followup(ctx);
     }
 

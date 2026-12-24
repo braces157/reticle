@@ -185,11 +185,12 @@ pub struct SnipPopupApp {
     recorder: RecordController,
     record_hud: RecordHudViewport,
     settings: Option<settings::Settings>,
-    record_settings_dirty: bool,
+    unsaved_record_base: Option<crate::record::RecordSettings>,
     quit_pending: bool,
     overlay_vp_registered: bool,
     pending_capture: Option<(SnipMode, Instant)>,
     pending_background_toast: Option<(String, String, bool)>,
+    pending_config_warning: Option<(String, String)>,
     visible: bool,
     needs_initial_hide: bool,
     dwm_styled: bool,
@@ -314,11 +315,12 @@ impl SnipPopupApp {
             recorder,
             record_hud,
             settings: None,
-            record_settings_dirty: false,
+            unsaved_record_base: None,
             quit_pending: false,
             overlay_vp_registered: false,
             pending_capture: None,
             pending_background_toast: None,
+            pending_config_warning: None,
             visible: false,
             needs_initial_hide: true,
             dwm_styled: false,
@@ -366,7 +368,9 @@ impl SnipPopupApp {
         window::set_popup_cloaked(true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         window::restore_foreground_window(self.prev_foreground_hwnd.take());
-        if self.pending_background_toast.is_some() && !self.quit_pending {
+        if (self.pending_background_toast.is_some() || self.pending_config_warning.is_some())
+            && !self.quit_pending
+        {
             ctx.request_repaint();
         }
     }
@@ -500,11 +504,48 @@ impl SnipPopupApp {
                 }
             };
         }
-        self.config = latest;
+        self.adopt_config(latest);
         self.config_mtime = mtime;
         if proxy_changed || ai_changed {
             self.prefetch.cancel_all();
         }
+    }
+
+    fn adopt_config(&mut self, config: AppConfig) {
+        let old = &self.config.ai_provider;
+        let new = &config.ai_provider;
+        if old.provider != new.provider
+            || old.base_url != new.base_url
+            || old.api_key != new.api_key
+        {
+            // Never replay a conversation or its attached image to a new
+            // recipient. Stale stream callbacks are fenced by request_id.
+            if self.active_action == SnipAction::ExplainCode
+                && matches!(
+                    self.content,
+                    PopupContent::Result { .. } | PopupContent::Loading { .. }
+                )
+            {
+                self.abort_active_ask();
+                self.explain_history.clear();
+                self.followup_input.clear();
+                self.content = PopupContent::Error {
+                    title:"AI provider changed".into(),
+                    message:"The previous conversation ended. Retry to send only the selection to the updated provider.".into(),
+                };
+            } else if matches!(&self.content, PopupContent::QuickAsk(state) if !state.turns.is_empty() || state.is_streaming)
+            {
+                self.abort_active_ask();
+                let mut fresh = QuickAskState::new(None, None);
+                fresh.error = Some("AI provider changed. Start a new conversation.".into());
+                self.content = PopupContent::QuickAsk(fresh);
+            }
+        }
+        if let Some(overlay) = &mut self.snip_overlay {
+            overlay.sync_record_settings(&config.record);
+        }
+        self.unsaved_record_base = None;
+        self.config = config;
     }
 
     fn reload_config_if_modified(&mut self) {
@@ -601,10 +642,13 @@ impl SnipPopupApp {
     }
 
     fn flush_pending_background_toast(&mut self, ctx: &egui::Context) {
-        if self.can_show_background_toast_now()
-            && let Some((title, message, is_warning)) = self.pending_background_toast.take()
-        {
-            self.show_toast(ctx, title, message, is_warning, None);
+        if self.can_show_background_toast_now() {
+            if let Some((title, message)) = self.pending_config_warning.take() {
+                self.show_toast(ctx, title, message, true, None);
+            } else if let Some((title, message, is_warning)) = self.pending_background_toast.take()
+            {
+                self.show_toast(ctx, title, message, is_warning, None);
+            }
         }
     }
 
@@ -810,7 +854,7 @@ impl SnipPopupApp {
                 log::warn!("Failed to persist updated target_language: {err}");
             }
         }
-        if self.last_crop.is_some() {
+        if self.last_crop.is_some() && !matches!(self.content, PopupContent::Error { .. }) {
             self.dispatch_processing(ctx, self.active_action, false);
         }
     }
@@ -1004,6 +1048,11 @@ impl SnipPopupApp {
                     ScreenshotSaved { cropped, path } => {
                         self.show_screenshot(ctx, cropped, Some(path))
                     }
+                    CapturePrintScreen => {
+                        if let Some(settings) = &mut self.settings {
+                            settings.capture_print_screen();
+                        }
+                    }
                     OpenSettings => self.open_settings(ctx),
                     OpenConfigRequested(path) => window::open_path_in_shell(&path),
                     OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
@@ -1087,6 +1136,26 @@ impl SnipPopupApp {
                     self.show_or_resize_popup(ctx, anchor, height, true);
                 }
             }
+            Err(err)
+                if action == SnipAction::ExplainCode
+                    && self
+                        .explain_history
+                        .last()
+                        .is_some_and(|turn| turn.role == crate::providers::AskRole::User) =>
+            {
+                // Discard partial output, but leave the original answer and
+                // failed question in the transcript until the user retries.
+                if let PopupContent::Result {
+                    output,
+                    is_streaming,
+                } = &mut self.content
+                {
+                    *is_streaming = false;
+                    output.primary_text.clear();
+                    output.warning = Some(format!("Couldn’t answer the follow-up. {err}"));
+                    ctx.request_repaint();
+                }
+            }
             Err(SnipError::NoTextDetected) => {
                 self.show_toast(
                     ctx,
@@ -1142,11 +1211,14 @@ impl SnipPopupApp {
                 warnings.push(format!("Proxy error: {err}"));
             }
         }
-        self.config = config;
+        self.adopt_config(config);
         self.config_mtime = pre_mtime;
         self.invalidate_pending_ocr();
         self.prefetch.cancel_all();
 
+        if reloaded {
+            self.pending_config_warning = None;
+        }
         if !warnings.is_empty() {
             let msg = warnings.join("\n");
             let lower = msg.to_ascii_lowercase();
@@ -1155,7 +1227,8 @@ impl SnipPopupApp {
             } else {
                 "Some settings didn’t load"
             };
-            self.show_or_defer_background_toast(ctx, title.into(), msg, true);
+            self.pending_config_warning = Some((title.into(), msg));
+            self.flush_pending_background_toast(ctx);
         } else if reloaded && self.can_show_background_toast_now() {
             self.show_toast(ctx, "Settings reloaded", "", false, None);
         }
@@ -1558,6 +1631,7 @@ mod tests {
         );
 
         let mut external = initial;
+        external.record.auto_copy = false;
         external.proxy = Some("http://127.0.0.1:7890".into());
         external.save_to(&cfg_path).unwrap();
 
@@ -1566,12 +1640,19 @@ mod tests {
         app.persist_record_settings(next_rec);
 
         assert_eq!(app.config.record.fps, 60);
+        assert!(!app.settings_for_recording().auto_copy);
+        assert!(
+            !config::load_or_create_at(&cfg_path)
+                .unwrap()
+                .record
+                .auto_copy
+        );
         assert_eq!(app.config.proxy.as_deref(), Some("http://127.0.0.1:7890"));
         assert!(
             app.http.has_http_proxy("127.0.0.1:7890"),
             "live HttpClient must be rebuilt when merged config contains a proxy change"
         );
-        assert!(!app.record_settings_dirty);
+        assert!(app.unsaved_record_base.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1977,6 +2058,12 @@ mod tests {
         );
         assert!(app.pending_background_toast.is_some());
 
+        app.update_config(&ctx, app.config.clone(), Some("Hotkey conflict".into()));
+        assert!(app.pending_config_warning.is_some());
+        app.update_config(&ctx, app.config.clone(), Some("Settings reloaded".into()));
+        assert!(app.pending_config_warning.is_none());
+        assert!(app.pending_background_toast.is_some());
+
         // Closing Quick Ask and running the next frame flushes the deferred recovery toast.
         app.hide_popup(&ctx);
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
@@ -1990,5 +2077,52 @@ mod tests {
                 ..
             } if title == "Recovered Recording"
         ));
+    }
+
+    #[test]
+    fn explain_followup_failure_keeps_turns_and_provider_change_resets_them() {
+        use crate::providers::{AskRole, AskTurn};
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            AppConfig::default(),
+            PathBuf::new(),
+            tx,
+            rx,
+            Arc::default(),
+            TrayController::noop(),
+        );
+        app.active_action = SnipAction::ExplainCode;
+        app.explain_history = vec![
+            AskTurn {
+                role: AskRole::Assistant,
+                text: "Original answer".into(),
+                attachment: None,
+            },
+            AskTurn {
+                role: AskRole::User,
+                text: "Question".into(),
+                attachment: None,
+            },
+        ];
+        app.set_stream_result(SnipAction::ExplainCode, "Gemini".into(), "partial".into());
+        app.processing_finished(
+            &ctx,
+            SnipAction::ExplainCode,
+            Err(SnipError::ProviderFailed("try again".into())),
+        );
+        assert!(
+            matches!(&app.content,PopupContent::Result{output,is_streaming:false} if output.primary_text.is_empty() && output.warning.is_some())
+        );
+        assert_eq!(app.explain_history.len(), 2);
+        let mut next = app.config.clone();
+        next.ai_provider.base_url = Some("https://example.org/v1".into());
+        let old_request = app.request_id;
+        app.adopt_config(next);
+        assert!(app.explain_history.is_empty() && app.request_id != old_request);
+        assert!(
+            matches!(&app.content,PopupContent::Error{title,..} if title=="AI provider changed")
+        );
     }
 }

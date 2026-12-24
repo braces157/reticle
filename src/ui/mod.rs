@@ -103,6 +103,7 @@ pub enum UiEvent {
         cropped: Arc<crate::capture::CroppedImage>,
         path: PathBuf,
     },
+    CapturePrintScreen,
     OpenSettings,
     OpenConfigRequested(PathBuf),
     OpenScreenshotsFolder,

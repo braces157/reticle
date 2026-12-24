@@ -47,8 +47,9 @@ struct HudRuntimeState {
     shown_at: Option<Instant>,
     discard_confirm_until: Option<Instant>,
     initial_pos: Pos2,
-    anchor: Option<(ScreenRect, ScreenRect, f32)>,
+    anchor: Option<(ScreenRect, ScreenRect)>,
     last_size: Vec2,
+    last_scale: f32,
 }
 
 /// Floating, capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) recording HUD deferred viewport.
@@ -82,6 +83,7 @@ impl RecordHudViewport {
                 initial_pos: Pos2::new(24.0, 24.0),
                 anchor: None,
                 last_size: DEFAULT_HUD_SIZE,
+                last_scale: 0.,
             })),
         }
     }
@@ -107,8 +109,9 @@ impl RecordHudViewport {
             st.shown_at = Some(Instant::now());
             st.discard_confirm_until = None;
             st.initial_pos = initial_pos;
-            st.anchor = Some((target_bounds, monitor_bounds, ppp));
+            st.anchor = Some((target_bounds, monitor_bounds));
             st.last_size = DEFAULT_HUD_SIZE;
+            st.last_scale = 0.;
         }
         self.pending_controls
             .lock()
@@ -421,13 +424,28 @@ impl RecordHudViewport {
                     .max(HUD_CONTROL_HEIGHT + frame_overhead.y)
                     .ceil(),
             );
-            if (desired.x - st.last_size.x).abs() >= 1.0
+            let scale = vp_ctx.pixels_per_point();
+            if (scale - st.last_scale).abs() > 0.001
+                || (desired.x - st.last_size.x).abs() >= 1.0
                 || (desired.y - st.last_size.y).abs() >= 1.0
             {
-                if let Some((target, monitor, scale)) = st.anchor {
-                    st.initial_pos = compute_hud_initial_pos(target, monitor, desired, scale);
-                    vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(st.initial_pos));
+                let positioned = if let Some((target, monitor)) = st.anchor {
+                    Some(compute_hud_initial_pos(target, monitor, desired, scale))
+                } else {
+                    vp_ctx.input(|i| i.viewport().outer_rect).and_then(|r| {
+                        let point = r.center() * scale;
+                        let (work, _) = window::work_area_at(windows::Win32::Foundation::POINT {
+                            x: point.x.round() as i32,
+                            y: point.y.round() as i32,
+                        })?;
+                        Some(clamp_dragged_hud(r.min, desired, work / scale))
+                    })
+                };
+                if let Some(position) = positioned {
+                    st.initial_pos = position;
+                    vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
                 }
+                st.last_scale = scale;
                 st.last_size = desired;
                 vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));
             }
@@ -680,6 +698,28 @@ fn hud_stop_btn(ui: &mut egui::Ui) -> bool {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp.on_hover_text("Stop and save").clicked()
+}
+
+fn clamp_dragged_hud(position: Pos2, size: Vec2, work: Rect) -> Pos2 {
+    let area = work.shrink(8.);
+    position.clamp(area.min, (area.max - size).max(area.min))
+}
+
+#[test]
+fn dragged_hud_stays_in_work_area_when_pause_or_discard_expands_it() {
+    let work = Rect::from_min_size(Pos2::new(-1920., 0.), Vec2::new(1920., 1040.)) / 1.5;
+    for width in [352., 390.] {
+        let size = Vec2::new(width, 40.);
+        let pos = clamp_dragged_hud(Pos2::new(-309., 665.), size, work);
+        assert!(
+            work.shrink(7.)
+                .contains_rect(Rect::from_min_size(pos, size))
+        );
+        assert_eq!(
+            clamp_dragged_hud(Pos2::new(-650., 70.), size, work),
+            Pos2::new(-650., 70.)
+        );
+    }
 }
 
 /// Computes the initial logical position of the floating HUD:

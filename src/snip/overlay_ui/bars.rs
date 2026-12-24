@@ -1,9 +1,9 @@
 use super::paint::paint_record_hint_pill;
 use super::{KeyOutcome, SnipOverlaySession};
 use crate::snip::state::{
-    OverlayIntent, OverlayStage, SnipCommand, active_monitor_for, compute_actions_bar_below_pos,
-    compute_draw_rail_pos, compute_mode_bar_pos_for_chrome, compute_overlay_chrome,
-    phys_rect_to_logical,
+    OverlayIntent, OverlayStage, SnipCommand, active_monitor_for, avoid_draw_rail,
+    compute_actions_bar_below_pos, compute_draw_rail_pos, compute_mode_bar_pos_for_chrome,
+    compute_overlay_chrome, phys_rect_to_logical,
 };
 use crate::snip::toolbar::{
     ActionsBarEvent, DrawBarEvent, DrawBarViewState, ModeBarEvent, RecordBarEvent,
@@ -206,21 +206,20 @@ impl SnipOverlaySession {
         } else {
             Some(draw_rect.right() + 8.0)
         };
-        let mut actions_pos = compute_actions_bar_below_pos(
+        let actions_pos = compute_actions_bar_below_pos(
             selection,
             self.actions_bar.size,
             monitor,
             chrome,
             actions_min_x,
         );
-        // In compact mode both bars can dock inside a full-height selection.
-        if flat
-            && draw_rect
-                .expand(4.)
-                .intersects(Rect::from_min_size(actions_pos, self.actions_bar.size))
-        {
-            actions_pos.y = (draw_rect.top() - 8. - self.actions_bar.size.y).max(chrome.min);
-        }
+        let actions_pos = avoid_draw_rail(
+            actions_pos,
+            self.actions_bar.size,
+            draw_rect,
+            monitor,
+            chrome,
+        );
         let (_, actions_ev) =
             self.actions_bar
                 .show(ctx, Order::Foreground, actions_pos, render_actions_bar);

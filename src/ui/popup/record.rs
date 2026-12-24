@@ -82,23 +82,37 @@ impl SnipPopupApp {
     }
 
     pub(super) fn persist_record_settings(&mut self, updated: RecordSettings) {
-        if self.config.record == updated && !self.record_settings_dirty {
+        let previous = self
+            .unsaved_record_base
+            .as_ref()
+            .unwrap_or(&self.config.record);
+        if previous == &updated && self.unsaved_record_base.is_none() {
             return;
         }
-        let fallback = {
-            let mut cfg = self.config.clone();
-            cfg.record = updated.clone();
-            cfg
-        };
-        self.record_settings_dirty = true;
-        match config::update_config_file_with_mtime(&self.config_path, &fallback, |cfg| {
-            cfg.record = updated.clone();
+        match config::update_config_file_with_mtime(&self.config_path, &self.config, |cfg| {
+            // Persist only the controls changed in this frame. A newer Settings
+            // save or config-file edit owns every other field.
+            macro_rules! apply {
+                ($field:ident) => {
+                    if previous.$field != updated.$field {
+                        cfg.record.$field = updated.$field;
+                    }
+                };
+            }
+            apply!(quality);
+            apply!(fps);
+            apply!(system_audio);
+            apply!(mic);
+            apply!(countdown_secs);
+            apply!(auto_copy);
+            apply!(capture_cursor);
         }) {
             Ok((merged, mtime)) => {
-                self.record_settings_dirty = false;
                 self.apply_merged_config(merged, mtime);
             }
             Err(err) => {
+                self.unsaved_record_base
+                    .get_or_insert_with(|| self.config.record.clone());
                 self.config.record = updated;
                 log::warn!("Failed to persist updated record settings (will retry): {err}");
             }
@@ -133,8 +147,19 @@ impl SnipPopupApp {
         }
     }
 
-    pub(super) fn start_recording(&mut self, ctx: &egui::Context, request: RecordRequest) {
-        self.persist_record_settings(request.settings.clone());
+    pub(super) fn settings_for_recording(&mut self) -> RecordSettings {
+        if self.unsaved_record_base.is_some() {
+            self.persist_record_settings(self.config.record.clone());
+        } else {
+            self.reload_config_if_modified();
+        }
+        self.config.record.clone()
+    }
+
+    pub(super) fn start_recording(&mut self, ctx: &egui::Context, mut request: RecordRequest) {
+        // Overlay controls are saved as they change. Never reapply an old
+        // snapshot at Start, especially after the user opted out of copying.
+        request.settings = self.settings_for_recording();
         let target_bounds = request.target.bounds_phys();
         let monitor_bounds = request.target.monitor_rect_phys();
         let hud_ready = self.record_hud.show(ctx, target_bounds, monitor_bounds);

@@ -188,6 +188,33 @@ impl QuickAskState {
     }
 }
 
+fn archive_followup(turns: &mut Vec<AskTurn>, answer: &str, question: &str) -> String {
+    if answer.is_empty() && turns.last().is_some_and(|turn| turn.role == AskRole::User) {
+        // A retry replaces the unanswered question instead of duplicating it.
+        turns.pop();
+    } else {
+        turns.push(AskTurn {
+            role: AskRole::Assistant,
+            text: answer.into(),
+            attachment: None,
+        });
+    }
+    let previous = turns
+        .iter()
+        .map(|turn| match turn.role {
+            AskRole::User => format!("Question: {}", turn.text),
+            AskRole::Assistant => format!("Answer: {}", turn.text),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    turns.push(AskTurn {
+        role: AskRole::User,
+        text: question.into(),
+        attachment: None,
+    });
+    previous
+}
+
 impl SnipPopupApp {
     pub(crate) fn abort_active_ask(&mut self) {
         if let Some(handle) = self.active_ask_abort.take() {
@@ -282,26 +309,9 @@ impl SnipPopupApp {
         let PopupContent::Result { output, .. } = &self.content else {
             return;
         };
+        let label = output.provider_label.clone();
         self.followup_input.clear();
-        self.explain_history.push(AskTurn {
-            role: AskRole::Assistant,
-            text: output.primary_text.clone(),
-            attachment: None,
-        });
-        let previous = self
-            .explain_history
-            .iter()
-            .map(|turn| match turn.role {
-                AskRole::User => format!("Question: {}", turn.text),
-                AskRole::Assistant => format!("Answer: {}", turn.text),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.explain_history.push(AskTurn {
-            role: AskRole::User,
-            text: question.clone(),
-            attachment: None,
-        });
+        let previous = archive_followup(&mut self.explain_history, &output.primary_text, &question);
         let target_lang = self.config.normalized_target_language();
         let prompt = format!(
             "You are a sharp senior software engineer answering a follow-up question in `{target_lang}` using concise GitHub-flavored Markdown about this code screenshot.\n\n\
@@ -309,7 +319,6 @@ impl SnipPopupApp {
              Follow-up question: {question}\n\n\
              Answer directly and concisely with inline `code` and short bullets or code snippets as needed."
         );
-        let label = output.provider_label.clone();
         self.abort_active_ask();
         let req_id = self.request_id;
         self.active_action = SnipAction::ExplainCode;
@@ -522,4 +531,14 @@ mod tests {
         );
         assert_eq!(stream.append("d", start + Duration::from_millis(31)), None);
     }
+}
+
+#[test]
+fn retry_reuses_failed_question_without_duplicating_turns() {
+    let mut turns = Vec::new();
+    archive_followup(&mut turns, "original", "first?");
+    let first = archive_followup(&mut turns, "answer", "second?");
+    assert_eq!(first, "Answer: original\nQuestion: first?\nAnswer: answer");
+    assert_eq!(archive_followup(&mut turns, "", "second?"), first);
+    assert_eq!(turns.len(), 4);
 }

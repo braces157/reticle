@@ -309,7 +309,7 @@ fn build_inline_md_job(text: &str, max_width: f32, base_color: Color32) -> Layou
     while !rest.is_empty() {
         let next_tick = rest.find('`');
         let next_bold = rest.find("**");
-        let next_italic = find_single_star(rest);
+        let next_italic = find_emphasis_star(rest, true);
 
         let earliest = [
             next_tick.map(|i| (i, 0u8)),
@@ -353,7 +353,7 @@ fn build_inline_md_job(text: &str, max_width: f32, base_color: Color32) -> Layou
                     job.append(&rest[..idx], 0.0, base_fmt.clone());
                 }
                 let after = &rest[idx + 1..];
-                if let Some(end) = find_single_star(after)
+                if let Some(end) = find_emphasis_star(after, false)
                     && end > 0
                 {
                     job.append(&after[..end], 0.0, italic_fmt.clone());
@@ -373,18 +373,32 @@ fn build_inline_md_job(text: &str, max_width: f32, base_color: Color32) -> Layou
     job
 }
 
-fn find_single_star(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'*' {
-            let prev_star = i > 0 && bytes[i - 1] == b'*';
-            let next_star = i + 1 < bytes.len() && bytes[i + 1] == b'*';
-            if !prev_star && !next_star {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
+fn find_emphasis_star(s: &str, opening: bool) -> Option<usize> {
+    s.match_indices('*').find_map(|(i, _)| {
+        let left = s[..i].chars().next_back();
+        let right = s[i + 1..].chars().next();
+        let (inside, outside) = if opening {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        (inside.is_some_and(|c| !c.is_whitespace() && c != '*')
+            && outside.is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '*'))
+        .then_some(i)
+    })
+}
+
+#[test]
+fn emphasis_preserves_arithmetic_and_intraword_stars() {
+    let job = build_inline_md_job(
+        "Compute 2 * 3 * 4 and a*b*c. (*exhaustive*)",
+        400.,
+        Color32::WHITE,
+    );
+    assert_eq!(job.text, "Compute 2 * 3 * 4 and a*b*c. (exhaustive)");
+    let italic = job.sections.iter().find(|s| s.format.italics).unwrap();
+    assert_eq!(
+        &job.text[italic.byte_range.start.0..italic.byte_range.end.0],
+        "exhaustive"
+    );
 }
