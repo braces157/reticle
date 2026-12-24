@@ -472,9 +472,16 @@ mod tests {
         };
         let got = ink(&mut out
             .rgba
-            .chunks_exact(W * 4)
+            .as_chunks::<{ W * 4 }>()
+            .0
+            .iter()
             .map(|row| row.iter().step_by(4).copied().collect()));
-        let want = ink(&mut page.content.chunks_exact(W).map(<[u8]>::to_vec));
+        let want = ink(&mut page
+            .content
+            .as_chunks::<W>()
+            .0
+            .iter()
+            .map(|row| row.to_vec()));
         assert_eq!(got.len(), want.len());
         assert!(got == want);
     }
