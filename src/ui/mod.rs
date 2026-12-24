@@ -4,11 +4,12 @@ pub mod popup;
 mod popup_view;
 pub mod theme;
 pub mod tray;
-mod window;
+pub(crate) mod window;
 
 use crate::capture::ScreenRect;
 use crate::config::AppConfig;
 use crate::providers::{SnipAction, SnipError, SnipOutput};
+use crate::record::RecordArtifact;
 use crate::snip::SnipMode;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, mpsc::Sender};
@@ -50,7 +51,10 @@ impl UiSender {
 #[derive(Debug)]
 pub enum UiEvent {
     TriggerSnip(SnipMode),
+    ToggleRecord,
     TriggerQuickAsk,
+    RecordingFinished(Result<RecordArtifact, String>),
+    RecordingDiscarded,
     OcrCopyFinished {
         request_id: u64,
         screen_rect: ScreenRect,
@@ -78,7 +82,7 @@ pub enum UiEvent {
         result: Result<String, SnipError>,
     },
     ConfigUpdated {
-        config: AppConfig,
+        config: Box<AppConfig>,
         toast: Option<String>,
     },
     ShowReadyToast {
@@ -92,6 +96,7 @@ pub enum UiEvent {
     },
     OpenConfigRequested(PathBuf),
     OpenScreenshotsFolder,
+    OpenRecordingsFolder,
     CloseAllPins,
     Quit,
 }

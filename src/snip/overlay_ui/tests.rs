@@ -1,4 +1,6 @@
+use super::paint::clamped_handle_center;
 use super::*;
+use crate::snip::state::ResizeHandle;
 use crate::snip::toolbar::render_capture_mode_bar;
 use crate::snip::win32::{compute_overlay_window_styles, is_gl_canvas_synced};
 use egui::{Modifiers, ViewportCommand};
@@ -97,7 +99,10 @@ fn floating_controls_follow_selection_and_draft_state() {
     assert!(session.draw_bar.rect.is_some());
     assert!(session.color_popover.rect.is_some());
     session.begin_tool_at(AnnotationTool::Rect, ScreenPt { x: 40, y: 60 });
-    session.render_adjusting_toolbars(&ctx, Rect::NOTHING);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        session.render_adjusting_toolbars(&ctx, Rect::NOTHING, ui.painter());
+    });
+    out.textures_delta.clear();
     assert!(session.actions_bar.rect.is_none());
     assert!(session.draw_bar.rect.is_none());
     assert!(session.color_popover.rect.is_none());
@@ -214,7 +219,15 @@ fn make_test_session(
         height: bounds.height,
         bgra: vec![0u8; (bounds.width * bounds.height * 4) as usize],
     };
-    let mut session = SnipOverlaySession::new(ctx, capture, mode);
+    let mut session = SnipOverlaySession::new(ctx, capture, mode, RecordSettings::default());
+    session.monitor_infos = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, &rect)| MonitorInfo {
+            rect,
+            hmonitor: (i + 1) as isize,
+        })
+        .collect();
     session.monitors = monitors;
     session.windows = windows;
     session.window.bounds = bounds;
@@ -249,12 +262,16 @@ fn corner_drag_uses_press_and_release_positions_when_events_share_a_frame() {
             events,
             ..Default::default()
         };
-        let mut command = None;
+        let mut outcome = None;
         let mut out = ctx.run_ui(raw, |ui| {
             let response = ui.allocate_rect(canvas, Sense::click_and_drag());
-            command = session.handle_pointer(ui.ctx(), &response, canvas, bounds, None);
+            outcome = session.handle_pointer(ui.ctx(), &response, canvas, bounds, None);
         });
         out.textures_delta.clear();
+        let command = match outcome {
+            Some(KeyOutcome::Command(c)) => Some(c),
+            _ => None,
+        };
         if start == end {
             assert_eq!(command, None);
             assert_eq!(session.stage, OverlayStage::Idle);
@@ -279,7 +296,19 @@ fn press_key(
     key: Key,
     modifiers: Modifiers,
 ) -> Option<SnipCommand> {
-    let mut cmd = None;
+    match press_key_raw(ctx, session, key, modifiers) {
+        Some(KeyOutcome::Command(c)) => Some(c),
+        _ => None,
+    }
+}
+
+fn press_key_raw(
+    ctx: &egui::Context,
+    session: &mut SnipOverlaySession,
+    key: Key,
+    modifiers: Modifiers,
+) -> Option<KeyOutcome> {
+    let mut outcome = None;
     let raw = egui::RawInput {
         events: vec![
             egui::Event::ModifiersChanged(modifiers),
@@ -294,11 +323,18 @@ fn press_key(
         ..Default::default()
     };
     let mut out = ctx.run_ui(raw, |ui| {
-        cmd = session.handle_keyboard(ui.ctx());
-        let _ = render_capture_mode_bar(ui, session.capture_shape, session.monitors.len().max(1));
+        outcome = session.handle_keyboard(ui.ctx());
+        let _ = render_capture_mode_bar(
+            ui,
+            session.intent,
+            session.capture_shape,
+            session.monitors.len().max(1),
+            &session.record_settings,
+            session.record_settings_open,
+        );
     });
     out.textures_delta.clear();
-    cmd
+    outcome
 }
 
 #[test]
@@ -372,6 +408,7 @@ fn tab_includes_all_displays_on_multi_monitor_and_enter_captures_window() {
         height: 180,
     };
     let win = WindowCandidate {
+        hwnd: 101,
         rect: ScreenRect {
             x: 20,
             y: 20,
@@ -444,7 +481,7 @@ fn double_click_inside_selection_across_frames_copies_image() {
         modifiers: Modifiers::NONE,
     };
 
-    let mut last_cmd = None;
+    let mut last_outcome = None;
     for (frame_idx, pressed) in [true, false, true, false].into_iter().enumerate() {
         let raw = egui::RawInput {
             time: Some(frame_idx as f64 * 0.05),
@@ -453,11 +490,14 @@ fn double_click_inside_selection_across_frames_copies_image() {
         };
         let mut out = ctx.run_ui(raw, |ui| {
             let response = ui.allocate_rect(canvas, Sense::click_and_drag());
-            last_cmd = session.handle_pointer(ui.ctx(), &response, canvas, bounds, Some(pos));
+            last_outcome = session.handle_pointer(ui.ctx(), &response, canvas, bounds, Some(pos));
         });
         out.textures_delta.clear();
     }
-    assert_eq!(last_cmd, Some(SnipCommand::CopyImage));
+    assert!(matches!(
+        last_outcome,
+        Some(KeyOutcome::Command(SnipCommand::CopyImage))
+    ));
 }
 
 #[test]
@@ -493,4 +533,264 @@ fn noop_undo_and_redo_do_not_bump_doc_revision() {
         !session.doc.can_redo(),
         "resetting selection must clear stale redo history"
     );
+}
+
+#[test]
+fn switching_between_still_and_record_preserves_selection_and_clears_tools() {
+    let ctx = egui::Context::default();
+    let mon1 = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 180,
+    };
+    let mon2 = ScreenRect {
+        x: 160,
+        y: 0,
+        width: 160,
+        height: 180,
+    };
+    let bounds = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 180,
+    };
+    let mut session = make_test_session(&ctx, vec![mon1, mon2], vec![], SnipMode::Interactive);
+    session.capture_shape = CaptureShape::AllDisplays;
+    session.active_tool = Some(AnnotationTool::Arrow);
+    let sel = ScreenRect {
+        x: 40,
+        y: 30,
+        width: 150,
+        height: 90,
+    };
+    session.stage = OverlayStage::Adjusting {
+        rect: sel,
+        drag: None,
+    };
+    assert!(session.settled_selection().is_some());
+
+    // Press R in Still Adjusting -> switches to Record, clears tool, converts AllDisplays -> FullScreen, clamps to mon1
+    assert!(press_key_raw(&ctx, &mut session, Key::R, Modifiers::NONE).is_none());
+    assert!(session.is_record_intent());
+    assert_eq!(session.active_tool, None);
+    assert_eq!(session.capture_shape, CaptureShape::FullScreen);
+    assert_eq!(
+        session.stage.selection_rect(),
+        Some(ScreenRect {
+            x: 40,
+            y: 30,
+            width: 120,
+            height: 90,
+        })
+    );
+    assert_eq!(
+        session.settled_selection(),
+        None,
+        "image prefetch must be disabled in Record intent"
+    );
+
+    // Switching back to Still preserves the selection
+    session.set_intent(OverlayIntent::Still, bounds);
+    assert!(!session.is_record_intent());
+    assert_eq!(
+        session.stage.selection_rect(),
+        Some(ScreenRect {
+            x: 40,
+            y: 30,
+            width: 120,
+            height: 90,
+        })
+    );
+}
+
+#[test]
+fn tab_in_record_intent_skips_all_displays_on_multi_monitor() {
+    let ctx = egui::Context::default();
+    let mon1 = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 180,
+    };
+    let mon2 = ScreenRect {
+        x: 160,
+        y: 0,
+        width: 160,
+        height: 180,
+    };
+    let mut session = make_test_session(&ctx, vec![mon1, mon2], vec![], SnipMode::Record);
+    assert!(session.is_record_intent());
+    assert_eq!(session.capture_shape, CaptureShape::Area);
+
+    assert_eq!(
+        press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE),
+        None
+    );
+    assert_eq!(session.capture_shape, CaptureShape::Window);
+    assert_eq!(
+        press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE),
+        None
+    );
+    assert_eq!(session.capture_shape, CaptureShape::FullScreen);
+    assert_eq!(
+        press_key(&ctx, &mut session, Key::Tab, Modifiers::NONE),
+        None
+    );
+    assert_eq!(session.capture_shape, CaptureShape::Area);
+}
+
+#[test]
+fn record_window_click_never_falls_back_to_monitor_and_builds_targets() {
+    let ctx = egui::Context::default();
+    let mon = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 180,
+    };
+    let win = WindowCandidate {
+        hwnd: 777,
+        rect: ScreenRect {
+            x: 20,
+            y: 20,
+            width: 120,
+            height: 90,
+        },
+        title: "Demo App".to_string(),
+    };
+    let mut session = make_test_session(&ctx, vec![mon], vec![win.clone()], SnipMode::Record);
+    session.capture_shape = CaptureShape::Window;
+
+    // Cursor outside any window -> must NOT lock monitor!
+    session.last_cursor_phys = ScreenPt { x: 250, y: 150 };
+    assert!(
+        session
+            .try_click_shape_target(session.last_cursor_phys, mon)
+            .is_none()
+    );
+    assert_eq!(session.stage, OverlayStage::Idle);
+    assert!(session.record_hint.is_some());
+
+    // Cursor inside window -> locks window and builds RecordTarget::Window
+    session.last_cursor_phys = ScreenPt { x: 50, y: 50 };
+    assert!(
+        session
+            .try_click_shape_target(session.last_cursor_phys, mon)
+            .is_none()
+    );
+    assert_eq!(session.stage.selection_rect(), Some(win.rect));
+    let req = session
+        .build_record_request(mon)
+        .expect("window record request");
+    assert_eq!(
+        req.target,
+        RecordTarget::Window {
+            hwnd: 777,
+            title: "Demo App".to_string(),
+            initial_rect: win.rect,
+            monitor_rect: mon,
+        }
+    );
+
+    // Switching Record -> Still -> Record without editing geometry preserves Window target (A8)
+    session.set_intent(OverlayIntent::Still, mon);
+    session.set_intent(OverlayIntent::Record, mon);
+    let req_after_toggle = session
+        .build_record_request(mon)
+        .expect("preserved window target");
+    assert_eq!(
+        req_after_toggle.target,
+        RecordTarget::Window {
+            hwnd: 777,
+            title: "Demo App".to_string(),
+            initial_rect: win.rect,
+            monitor_rect: mon,
+        }
+    );
+
+    // Clicking empty desktop while window is locked does NOT silently turn Window into Area (A8)
+    assert!(
+        session
+            .try_click_shape_target(ScreenPt { x: 280, y: 150 }, mon)
+            .is_none()
+    );
+    let req_after_miss = session
+        .build_record_request(mon)
+        .expect("still window target");
+    assert!(matches!(
+        req_after_miss.target,
+        RecordTarget::Window { hwnd: 777, .. }
+    ));
+
+    // Too-small area (< 64px) is rejected rather than silently expanding beyond selection
+    let too_small = ScreenRect {
+        x: 10,
+        y: 10,
+        width: 101,
+        height: 31,
+    };
+    assert!(session.build_record_target(too_small, mon).is_none());
+
+    // Valid odd-dimension area floors to even dimensions on the target monitor
+    let odd_area = ScreenRect {
+        x: 10,
+        y: 10,
+        width: 101,
+        height: 75,
+    };
+    let target = session
+        .build_record_target(odd_area, mon)
+        .expect("area record target");
+    assert_eq!(
+        target,
+        RecordTarget::Area {
+            hmonitor: 1,
+            monitor_rect: mon,
+            crop_phys: ScreenRect {
+                x: 10,
+                y: 10,
+                width: 100,
+                height: 74,
+            },
+        }
+    );
+
+    // Fullscreen click locks Display target
+    session.stage = OverlayStage::Idle;
+    session.capture_shape = CaptureShape::FullScreen;
+    assert!(
+        session
+            .try_click_shape_target(ScreenPt { x: 50, y: 50 }, mon)
+            .is_none()
+    );
+    let mon_req = session
+        .build_record_request(mon)
+        .expect("display record request");
+    assert_eq!(
+        mon_req.target,
+        RecordTarget::Display {
+            hmonitor: 1,
+            monitor_rect: mon,
+        }
+    );
+}
+
+#[test]
+fn clamped_handle_center_keeps_full_monitor_handles_off_second_monitor() {
+    let mon1 = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1080.0));
+    let half_w = 5.9;
+    let half_h = 5.9;
+    for handle in [ResizeHandle::Ne, ResizeHandle::E, ResizeHandle::Se] {
+        let c = clamped_handle_center(handle, mon1, mon1, half_w, half_h);
+        assert!(
+            c.x + half_w <= mon1.right() + 0.01,
+            "handle {handle:?} bled past mon1 right edge: x={}, right={}",
+            c.x,
+            mon1.right()
+        );
+        assert!(c.y - half_h >= mon1.top() - 0.01);
+        assert!(c.y + half_h <= mon1.bottom() + 0.01);
+    }
 }

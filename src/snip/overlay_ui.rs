@@ -9,8 +9,10 @@ mod tests;
 use super::win32::{OverlayWindow, initial_cursor_state};
 pub use super::win32::{hide_overlay_viewport, prepare_overlay_window_cloaked};
 use crate::capture::{
-    CroppedImage, ScreenRect, VirtualScreenCapture, WindowCandidate, monitor_rects, visible_windows,
+    CroppedImage, MonitorInfo, ScreenRect, VirtualScreenCapture, WindowCandidate, monitors,
+    visible_windows,
 };
+use crate::record::{MIN_RECORD_SIZE, RecordRequest, RecordSettings, RecordTarget};
 use crate::snip::annotate::{
     AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation, PALETTE, StrokeSize,
     phys_pt_to_logical, rgba_to_c32,
@@ -18,10 +20,10 @@ use crate::snip::annotate::{
 use crate::snip::raster::composite_annotations;
 use crate::snip::spotlight::SEL_ACCENT;
 use crate::snip::state::{
-    CaptureShape, OverlayStage, ScreenPt, SnipCommand, SnipMode, logical_to_phys,
-    monitor_under_point, window_under_point,
+    CaptureShape, OverlayIntent, OverlayStage, ScreenPt, SnipCommand, SnipMode, active_monitor_for,
+    logical_to_phys, monitor_under_point, window_under_point,
 };
-use crate::snip::toolbar::ModeBarEvent;
+use crate::snip::toolbar::{ModeBarEvent, RecordSettingsPopoverEvent};
 use bars::FloatingBar;
 use egui::{
     Area, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Order, Pos2, Rect, Sense, Stroke,
@@ -42,11 +44,17 @@ pub enum SnipOverlayResult {
         command: SnipCommand,
         doc_revision: u64,
     },
+    RecordRequested(RecordRequest),
     DelayedRecapture {
         delay_secs: u8,
         mode: SnipMode,
     },
     Cancelled,
+}
+
+pub(super) enum KeyOutcome {
+    Command(SnipCommand),
+    Record(RecordRequest),
 }
 
 struct PendingText {
@@ -57,10 +65,12 @@ struct PendingText {
 
 pub struct SnipOverlaySession {
     capture: VirtualScreenCapture,
+    monitor_infos: Vec<MonitorInfo>,
     monitors: Vec<ScreenRect>,
     windows: Vec<WindowCandidate>,
     texture: TextureHandle,
     stage: OverlayStage,
+    intent: OverlayIntent,
     capture_shape: CaptureShape,
     mode: SnipMode,
     window: OverlayWindow,
@@ -70,9 +80,18 @@ pub struct SnipOverlaySession {
     actions_bar: FloatingBar,
     draw_bar: FloatingBar,
     color_popover: FloatingBar,
+    record_settings_popover: FloatingBar,
+    record_confirm_bar: FloatingBar,
     text_area_id: Id,
     text_edit_id: Id,
     text_box_rect: Option<Rect>,
+
+    record_settings: RecordSettings,
+    record_settings_dirty: bool,
+    record_settings_open: bool,
+    locked_window: Option<WindowCandidate>,
+    locked_monitor: Option<MonitorInfo>,
+    record_hint: Option<String>,
 
     doc: AnnotationDoc,
     doc_revision: u64,
@@ -85,43 +104,64 @@ pub struct SnipOverlaySession {
 }
 
 impl SnipOverlaySession {
-    pub fn new(ctx: &egui::Context, capture: VirtualScreenCapture, mode: SnipMode) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        capture: VirtualScreenCapture,
+        mode: SnipMode,
+        record_settings: RecordSettings,
+    ) -> Self {
         let initial_bounds = capture.bounds();
-        let (color_image, (monitors, windows)) = std::thread::scope(|s| {
+        let (color_image, (monitor_infos, windows)) = std::thread::scope(|s| {
             let win_handle = std::thread::Builder::new()
-                .spawn_scoped(s, || (monitor_rects(), visible_windows(initial_bounds)))
+                .spawn_scoped(s, || (monitors(), visible_windows(initial_bounds)))
                 .ok();
             let img = capture.to_color_image();
             let env = match win_handle {
                 Some(handle) => handle
                     .join()
                     .unwrap_or_else(|_| (Vec::new(), Vec::new())),
-                None => (monitor_rects(), visible_windows(initial_bounds)),
+                None => (monitors(), visible_windows(initial_bounds)),
             };
             (img, env)
         });
+        let monitors: Vec<ScreenRect> = monitor_infos.iter().map(|m| m.rect).collect();
         let texture = ctx.load_texture("snip-frozen-desktop", color_image, TextureOptions::NEAREST);
         let (last_cursor_phys, active_idle_monitor) =
             initial_cursor_state(&monitors, initial_bounds);
+        let intent = if mode == SnipMode::Record {
+            OverlayIntent::Record
+        } else {
+            OverlayIntent::Still
+        };
 
         Self {
             capture,
+            monitor_infos,
             monitors,
             windows,
             texture,
             stage: OverlayStage::Idle,
+            intent,
             capture_shape: CaptureShape::Area,
             mode,
             window: OverlayWindow::new(initial_bounds),
             active_idle_monitor,
             last_cursor_phys,
-            mode_bar: FloatingBar::new("snip-capture-mode-bar", 260.0, 48.0),
-            actions_bar: FloatingBar::new("snip-actions-bar", 504.0, 48.0),
+            mode_bar: FloatingBar::new("snip-capture-mode-bar", 340.0, 48.0),
+            actions_bar: FloatingBar::new("snip-actions-bar", 540.0, 48.0),
             draw_bar: FloatingBar::new("snip-draw-tools-bar", 386.0, 48.0),
             color_popover: FloatingBar::new("snip-color-size-popover", 256.0, 40.0),
+            record_settings_popover: FloatingBar::new("snip-record-settings-popover", 240.0, 128.0),
+            record_confirm_bar: FloatingBar::new("snip-record-confirm-bar", 420.0, 48.0),
             text_area_id: Id::unique("snip-inline-text-area"),
             text_edit_id: Id::unique("snip-inline-text-edit"),
             text_box_rect: None,
+            record_settings,
+            record_settings_dirty: false,
+            record_settings_open: false,
+            locked_window: None,
+            locked_monitor: None,
+            record_hint: None,
             doc: AnnotationDoc::default(),
             doc_revision: 0,
             active_tool: None,
@@ -133,7 +173,26 @@ impl SnipOverlaySession {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_record_intent(&self) -> bool {
+        self.intent == OverlayIntent::Record
+    }
+
+    /// Returns the updated `RecordSettings` (and clears the dirty flag) whenever the user
+    /// modified any recording toggle inside the overlay bar or settings popover.
+    pub fn take_updated_record_settings(&mut self) -> Option<RecordSettings> {
+        if self.record_settings_dirty {
+            self.record_settings_dirty = false;
+            Some(self.record_settings.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn settled_selection(&self) -> Option<(ScreenRect, u64)> {
+        if self.intent == OverlayIntent::Record {
+            return None;
+        }
         if let OverlayStage::Adjusting { rect, drag: None } = self.stage
             && self.in_progress.is_none()
             && self.pending_text.is_none()
@@ -181,8 +240,8 @@ impl SnipOverlaySession {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<SnipOverlayResult> {
         self.window
             .sync(ui.ctx(), ui.max_rect(), self.capture.bounds());
-        if let Some(command) = self.handle_keyboard(ui.ctx()) {
-            return Some(self.finalize_command(command));
+        if let Some(outcome) = self.handle_keyboard(ui.ctx()) {
+            return Some(self.finalize_outcome(outcome));
         }
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -206,11 +265,12 @@ impl SnipOverlaySession {
                 .or(hover)
                 .is_some_and(|pos| rect.is_some_and(|r| r.expand(3.0).contains(pos)))
         };
-        let over_mode_bar = over(self.mode_bar.rect);
+        let over_mode_bar = over(self.mode_bar.rect) || over(self.record_settings_popover.rect);
         let over_ui = over_mode_bar
             || over(self.actions_bar.rect)
             || over(self.draw_bar.rect)
             || over(self.color_popover.rect)
+            || over(self.record_confirm_bar.rect)
             || over(self.text_box_rect);
 
         if self.stage == OverlayStage::Idle
@@ -221,9 +281,23 @@ impl SnipOverlaySession {
             self.last_cursor_phys = pt;
             self.active_idle_monitor = monitor_under_point(pt, &self.monitors, bounds).1;
         }
-        let mut command = None;
-        if !over_ui {
-            command = self.handle_pointer(ctx, &response, canvas, bounds, hover);
+        if self.record_settings_open
+            && !over_mode_bar
+            && ctx.input(|i| i.pointer.primary_pressed())
+        {
+            self.record_settings_open = false;
+        }
+
+        let mut triggered_cmd: Option<SnipCommand> = None;
+        let mut record_request: Option<RecordRequest> = None;
+        let mut delay_recapture: Option<u8> = None;
+        if !over_ui
+            && let Some(outcome) = self.handle_pointer(ctx, &response, canvas, bounds, hover)
+        {
+            match outcome {
+                KeyOutcome::Command(cmd) => triggered_cmd = Some(cmd),
+                KeyOutcome::Record(req) => record_request = Some(req),
+            }
         }
 
         if let Some(rect) = self.stage.selection_rect() {
@@ -231,39 +305,287 @@ impl SnipOverlaySession {
         } else {
             self.text_box_rect = None;
             self.render_idle_preview(&painter, canvas, hover, over_mode_bar);
-            let event = self.render_mode_bar(ctx, canvas);
-            command = match event {
-                Some(ModeBarEvent::SelectShape(shape)) => {
-                    self.activate_capture_shape(shape, bounds)
+            if let Some(event) = self.render_mode_bar(ctx, canvas, &painter) {
+                match event {
+                    ModeBarEvent::SetIntent(next) => self.set_intent(next, bounds),
+                    ModeBarEvent::SelectShape(shape) => {
+                        self.record_hint = None;
+                        if let Some(cmd) = self.activate_capture_shape(shape, bounds) {
+                            triggered_cmd = Some(cmd);
+                        }
+                    }
+                    ModeBarEvent::CaptureAllDisplays => {
+                        if self.intent == OverlayIntent::Still
+                            && let Some(cmd) = self.lock_selection(bounds, bounds)
+                        {
+                            triggered_cmd = Some(cmd);
+                        }
+                    }
+                    ModeBarEvent::DelayRecapture => {
+                        delay_recapture = Some(3);
+                    }
+                    ModeBarEvent::ToggleSystemAudio => {
+                        self.apply_record_settings_change(|s| s.system_audio = !s.system_audio);
+                    }
+                    ModeBarEvent::ToggleMic => {
+                        self.apply_record_settings_change(|s| s.mic = !s.mic);
+                    }
+                    ModeBarEvent::CycleRecordCountdown => {
+                        self.apply_record_settings_change(RecordSettings::cycle_countdown);
+                    }
+                    ModeBarEvent::ToggleRecordSettingsPopover => {
+                        self.record_settings_open = !self.record_settings_open;
+                    }
+                    ModeBarEvent::Cancel => {
+                        triggered_cmd = Some(SnipCommand::Cancel);
+                    }
                 }
-                Some(ModeBarEvent::CaptureAllDisplays) => self.lock_selection(bounds, bounds),
-                Some(ModeBarEvent::Cancel) => Some(SnipCommand::Cancel),
-                Some(ModeBarEvent::DelayRecapture) => {
-                    self.hide_adjusting_toolbars();
-                    return Some(SnipOverlayResult::DelayedRecapture {
-                        delay_secs: 3,
-                        mode: self.mode,
-                    });
-                }
-                None => None,
             }
-            .or(command);
         }
-        self.render_adjusting_toolbars(ctx, canvas)
-            .or(command)
-            .map(|cmd| self.finalize_command(cmd))
+        if let Some(outcome) = self.render_adjusting_toolbars(ctx, canvas, &painter) {
+            match outcome {
+                KeyOutcome::Command(cmd) => triggered_cmd = Some(cmd),
+                KeyOutcome::Record(req) => record_request = Some(req),
+            }
+        }
+
+        if let Some(req) = record_request {
+            return Some(SnipOverlayResult::RecordRequested(req));
+        }
+        if let Some(secs) = delay_recapture {
+            let next_mode = if self.intent == OverlayIntent::Record {
+                SnipMode::Record
+            } else if self.mode == SnipMode::Record {
+                SnipMode::Interactive
+            } else {
+                self.mode
+            };
+            return Some(SnipOverlayResult::DelayedRecapture {
+                delay_secs: secs,
+                mode: next_mode,
+            });
+        }
+        triggered_cmd.map(|cmd| self.finalize_command(cmd))
+    }
+
+    fn finalize_outcome(&mut self, outcome: KeyOutcome) -> SnipOverlayResult {
+        match outcome {
+            KeyOutcome::Command(cmd) => self.finalize_command(cmd),
+            KeyOutcome::Record(req) => SnipOverlayResult::RecordRequested(req),
+        }
+    }
+
+    pub(super) fn set_intent(&mut self, next: OverlayIntent, bounds: ScreenRect) {
+        if self.intent == next {
+            return;
+        }
+        self.intent = next;
+        self.record_hint = None;
+
+        match next {
+            OverlayIntent::Record => {
+                self.commit_pending_text();
+                self.active_tool = None;
+                self.color_popover_open = false;
+                self.in_progress = None;
+                self.actions_bar.rect = None;
+                self.draw_bar.rect = None;
+                self.color_popover.rect = None;
+                if self.capture_shape == CaptureShape::AllDisplays {
+                    self.capture_shape = CaptureShape::FullScreen;
+                }
+                if let OverlayStage::Adjusting { rect, drag } = self.stage {
+                    // Preserve an unchanged locked window (which may legitimately span two
+                    // monitors) without clamping its rectangle and breaking Window targeting.
+                    let preserves_locked_window =
+                        self.locked_window.as_ref().is_some_and(|w| w.rect == rect);
+                    if !preserves_locked_window {
+                        let mon = active_monitor_for(rect, &self.monitors, bounds);
+                        let clamped = rect.clamp_to(mon);
+                        if clamped.is_valid_snip() {
+                            self.stage = OverlayStage::Adjusting {
+                                rect: clamped,
+                                drag,
+                            };
+                        } else {
+                            self.stage = OverlayStage::Idle;
+                        }
+                    }
+                }
+            }
+            OverlayIntent::Still => {
+                self.record_settings_open = false;
+                self.record_settings_popover.rect = None;
+                self.record_confirm_bar.rect = None;
+                // Preserve `locked_window`/`locked_monitor` so toggling Still <-> Record without
+                // editing geometry does not silently downgrade Window/Display capture to Area.
+            }
+        }
+    }
+
+    pub(super) fn apply_record_settings_change(&mut self, f: impl FnOnce(&mut RecordSettings)) {
+        f(&mut self.record_settings);
+        self.record_settings.normalize();
+        self.record_settings_dirty = true;
+    }
+
+    pub(super) fn apply_record_settings_popover_event(&mut self, ev: RecordSettingsPopoverEvent) {
+        self.apply_record_settings_change(|s| match ev {
+            RecordSettingsPopoverEvent::Quality => s.toggle_quality(),
+            RecordSettingsPopoverEvent::Fps => s.toggle_fps(),
+            RecordSettingsPopoverEvent::AutoCopy => s.auto_copy = !s.auto_copy,
+            RecordSettingsPopoverEvent::Cursor => s.capture_cursor = !s.capture_cursor,
+        });
+    }
+
+    fn monitor_info_for_point(&self, pt: ScreenPt, fallback: ScreenRect) -> MonitorInfo {
+        self.monitor_infos
+            .iter()
+            .copied()
+            .find(|m| m.rect.contains_point(pt.x, pt.y))
+            .or_else(|| self.monitor_infos.first().copied())
+            .unwrap_or(MonitorInfo {
+                rect: fallback,
+                hmonitor: 0,
+            })
+    }
+
+    pub(super) fn build_record_target(
+        &self,
+        sel_rect: ScreenRect,
+        bounds: ScreenRect,
+    ) -> Option<RecordTarget> {
+        if let Some(ref win) = self.locked_window
+            && sel_rect == win.rect
+        {
+            let monitor_rect = active_monitor_for(win.rect, &self.monitors, bounds);
+            return Some(RecordTarget::Window {
+                hwnd: win.hwnd,
+                title: win.title.clone(),
+                initial_rect: win.rect,
+                monitor_rect,
+            });
+        }
+        if let Some(mon) = self.locked_monitor
+            && sel_rect == mon.rect
+        {
+            return Some(RecordTarget::Display {
+                hmonitor: mon.hmonitor,
+                monitor_rect: mon.rect,
+            });
+        }
+        if let Some(target) =
+            crate::record::target::resolve_area_target(sel_rect, &self.monitor_infos)
+        {
+            return Some(target);
+        }
+        let crop_phys = crate::record::target::clamp_area_to_monitor(sel_rect, bounds)?;
+        Some(RecordTarget::Area {
+            hmonitor: 0,
+            monitor_rect: bounds,
+            crop_phys,
+        })
+    }
+
+    pub(super) fn build_record_request(&mut self, bounds: ScreenRect) -> Option<RecordRequest> {
+        let sel_rect = self.stage.selection_rect()?;
+        let Some(target) = self.build_record_target(sel_rect, bounds) else {
+            self.record_hint = Some(format!(
+                "Selection too small (minimum {MIN_RECORD_SIZE}×{MIN_RECORD_SIZE})"
+            ));
+            return None;
+        };
+        self.record_hint = None;
+        Some(RecordRequest {
+            target,
+            settings: self.record_settings.clone(),
+        })
+    }
+
+    pub(super) fn try_click_shape_target(
+        &mut self,
+        pt: ScreenPt,
+        bounds: ScreenRect,
+    ) -> Option<SnipCommand> {
+        if self.intent == OverlayIntent::Record {
+            match self.capture_shape {
+                CaptureShape::Area => None,
+                CaptureShape::Window => {
+                    if let Some(win) = window_under_point(pt, &self.windows).cloned() {
+                        self.record_hint = None;
+                        self.locked_window = Some(win.clone());
+                        self.locked_monitor = None;
+                        self.lock_record_selection(win.rect, bounds);
+                    } else {
+                        // Preserve any existing lock & selection if the user clicks empty desktop;
+                        // never clear `locked_window` while leaving an adjusting rect behind.
+                        self.record_hint = Some("No window under cursor".to_string());
+                    }
+                    None
+                }
+                CaptureShape::FullScreen => {
+                    let mon = self.monitor_info_for_point(pt, bounds);
+                    self.record_hint = None;
+                    self.locked_window = None;
+                    self.locked_monitor = Some(mon);
+                    self.lock_record_selection(mon.rect, bounds);
+                    None
+                }
+                CaptureShape::AllDisplays => {
+                    self.capture_shape = CaptureShape::FullScreen;
+                    None
+                }
+            }
+        } else {
+            self.locked_window = None;
+            self.locked_monitor = None;
+            let target = self.shape_click_target(pt, bounds)?;
+            self.lock_selection(target, bounds)
+        }
+    }
+
+    fn lock_record_selection(&mut self, rect: ScreenRect, bounds: ScreenRect) {
+        let clamped = rect.clamp_to(bounds);
+        if !clamped.is_valid_snip() {
+            return;
+        }
+        self.doc = AnnotationDoc::default();
+        self.doc_revision = self.doc_revision.wrapping_add(1);
+        self.active_tool = None;
+        self.color_popover_open = false;
+        self.in_progress = None;
+        self.pending_text = None;
+        self.text_box_rect = None;
+        self.record_settings_open = false;
+        self.record_settings_popover.rect = None;
+        self.stage = OverlayStage::Adjusting {
+            rect: clamped,
+            drag: None,
+        };
     }
 
     fn shape_click_target(&self, pt: ScreenPt, bounds: ScreenRect) -> Option<ScreenRect> {
         match self.capture_shape {
             CaptureShape::Area => None,
-            CaptureShape::Window => Some(
-                window_under_point(pt, &self.windows)
-                    .map(|w| w.rect)
-                    .unwrap_or_else(|| monitor_under_point(pt, &self.monitors, bounds).1),
-            ),
+            CaptureShape::Window => {
+                if self.intent == OverlayIntent::Record {
+                    window_under_point(pt, &self.windows).map(|w| w.rect)
+                } else {
+                    Some(
+                        window_under_point(pt, &self.windows)
+                            .map(|w| w.rect)
+                            .unwrap_or_else(|| monitor_under_point(pt, &self.monitors, bounds).1),
+                    )
+                }
+            }
             CaptureShape::FullScreen => Some(monitor_under_point(pt, &self.monitors, bounds).1),
-            CaptureShape::AllDisplays => Some(bounds),
+            CaptureShape::AllDisplays => {
+                if self.intent == OverlayIntent::Record {
+                    None
+                } else {
+                    Some(bounds)
+                }
+            }
         }
     }
 
@@ -279,6 +601,8 @@ impl SnipOverlaySession {
         self.in_progress = None;
         self.pending_text = None;
         self.text_box_rect = None;
+        self.locked_window = None;
+        self.locked_monitor = None;
         self.finish_selection(clamped)
     }
 
@@ -287,7 +611,7 @@ impl SnipOverlaySession {
         match self.mode {
             SnipMode::QuickCopy => Some(SnipCommand::CopyImage),
             SnipMode::QuickTranslate => Some(SnipCommand::Translate),
-            SnipMode::Interactive => None,
+            SnipMode::Interactive | SnipMode::Record => None,
         }
     }
 
@@ -297,11 +621,24 @@ impl SnipOverlaySession {
         bounds: ScreenRect,
     ) -> Option<SnipCommand> {
         self.capture_shape = shape;
-        if shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {
+        if self.intent == OverlayIntent::Still
+            && shape == CaptureShape::FullScreen
+            && self.monitors.len() <= 1
+        {
             let mon = self.monitors.first().copied().unwrap_or(bounds);
             return self.lock_selection(mon, bounds);
         }
         None
+    }
+
+    pub(super) fn clear_annotation_doc(&mut self) {
+        let had_ops = !self.doc.is_empty();
+        if had_ops || self.doc.can_redo() {
+            self.doc = AnnotationDoc::default();
+            if had_ops {
+                self.doc_revision = self.doc_revision.wrapping_add(1);
+            }
+        }
     }
 
     fn toggle_tool(&mut self, tool: AnnotationTool) {

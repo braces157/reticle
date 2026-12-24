@@ -143,14 +143,16 @@ enum HotkeySlot {
     QuickCopy = 1,
     QuickTranslate = 2,
     QuickAsk = 3,
+    Record = 4,
 }
 
 impl HotkeySlot {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Primary,
         Self::QuickCopy,
         Self::QuickTranslate,
         Self::QuickAsk,
+        Self::Record,
     ];
 
     fn label(self) -> &'static str {
@@ -159,13 +161,14 @@ impl HotkeySlot {
             Self::QuickCopy => "fast copy",
             Self::QuickTranslate => "quick translate",
             Self::QuickAsk => "quick ask",
+            Self::Record => "record",
         }
     }
 }
 
 pub struct HotkeyRegistration {
     manager: GlobalHotKeyManager,
-    slots: [Option<HotKey>; 4],
+    slots: [Option<HotKey>; 5],
 }
 
 impl HotkeyRegistration {
@@ -174,7 +177,7 @@ impl HotkeyRegistration {
             GlobalHotKeyManager::new().map_err(|e| HotkeyError::ManagerInit(e.to_string()))?;
         Ok(Self {
             manager,
-            slots: [None; 4],
+            slots: [None; 5],
         })
     }
 
@@ -253,6 +256,13 @@ impl HotkeyRegistration {
         spec: Option<&str>,
     ) -> Result<Option<HotKey>, HotkeyError> {
         self.register_slot(HotkeySlot::QuickAsk, spec)
+    }
+
+    pub fn register_record_from_str(
+        &mut self,
+        spec: Option<&str>,
+    ) -> Result<Option<HotKey>, HotkeyError> {
+        self.register_slot(HotkeySlot::Record, spec)
     }
 }
 
@@ -751,5 +761,25 @@ mod tests {
             claim_shortcut_delivery_at(&mut log, 42, t0 + SHORTCUT_DEDUP_WINDOW),
             "subsequent press after dedup window must fire"
         );
+    }
+
+    #[test]
+    fn parses_record_hotkey_and_fallback_shortcut() {
+        let hk = parse_hotkey("Alt+Shift+R").expect("parse Alt+Shift+R");
+        assert_eq!(
+            hk,
+            HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyR)
+        );
+        assert_eq!(
+            parse_hotkey(crate::config::DEFAULT_RECORD_HOTKEY)
+                .expect("parse default record hotkey"),
+            hk
+        );
+
+        let fb = fallback_shortcut_from_spec("Alt+Shift+R", 99)
+            .expect("parse Alt+Shift+R fallback shortcut");
+        assert_eq!(fb.id, 99);
+        assert_eq!(fb.vk, u32::from(b'R'));
+        assert_eq!(fb.modifiers, MOD_ALT.0 | MOD_SHIFT.0);
     }
 }

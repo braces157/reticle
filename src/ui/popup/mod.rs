@@ -1,5 +1,6 @@
 mod ocr;
 mod quick_ask;
+mod record;
 mod thumbnails;
 
 use crate::capture::{CroppedImage, ScreenRect, capture_virtual_screen};
@@ -10,6 +11,9 @@ use crate::pin::PinManager;
 use crate::prefetch::{ActionAttach, ActionSubscriber, PrefetchManager};
 use crate::providers::{
     SnipAction, SnipError, SnipOutput, build_http_client, try_build_http_client,
+};
+use crate::record::{
+    RecordArtifact, RecordController, RecordHudViewport, recover_orphaned_recordings,
 };
 use crate::snip::save;
 use crate::snip::{
@@ -54,6 +58,10 @@ pub(crate) enum ToastKind {
     CopiedImage {
         cropped: Arc<CroppedImage>,
         thumb: egui::TextureHandle,
+    },
+    RecordingDone {
+        artifact: RecordArtifact,
+        thumb: Option<egui::TextureHandle>,
     },
     Notice {
         title: String,
@@ -167,6 +175,10 @@ pub struct SnipPopupApp {
     snip_overlay: Option<SnipOverlaySession>,
     pins: PinManager,
     prefetch: PrefetchManager,
+    recorder: RecordController,
+    record_hud: RecordHudViewport,
+    record_settings_dirty: bool,
+    quit_pending: bool,
     overlay_vp_registered: bool,
     pending_capture: Option<(SnipMode, Instant)>,
     visible: bool,
@@ -200,6 +212,22 @@ impl SnipPopupApp {
         egui_slot: EguiContextSlot,
         tray_controller: TrayController,
     ) -> Self {
+        // Run orphaned recording recovery ONLY in production startup (never in unit tests).
+        let recovered = recover_orphaned_recordings(config.record.save_dir.as_deref());
+        if !recovered.is_empty() {
+            log::info!(
+                "Recovered {} orphaned recording(s) at startup",
+                recovered.len()
+            );
+            let _ = ui_tx.send(UiEvent::ShowToast {
+                title: "Recovered Recording".to_string(),
+                message: format!(
+                    "Recovered {} interrupted recording(s) in your Recordings folder.",
+                    recovered.len()
+                ),
+                is_warning: false,
+            });
+        }
         Self::with_context(
             &cc.egui_ctx,
             config,
@@ -239,6 +267,8 @@ impl SnipPopupApp {
         let config_mtime = std::fs::metadata(&config_path)
             .ok()
             .and_then(|m| m.modified().ok());
+        let recorder = RecordController::new();
+        let record_hud = RecordHudViewport::new(recorder.snapshot());
 
         Self {
             config,
@@ -255,6 +285,10 @@ impl SnipPopupApp {
             snip_overlay: None,
             pins: PinManager::default(),
             prefetch: PrefetchManager::new(),
+            recorder,
+            record_hud,
+            record_settings_dirty: false,
+            quit_pending: false,
             overlay_vp_registered: false,
             pending_capture: None,
             visible: false,
@@ -371,7 +405,11 @@ impl SnipPopupApp {
         window::open_path_in_shell(&self.config_path);
     }
 
-    fn request_snip(&mut self, ctx: &egui::Context, mode: SnipMode) {
+    pub(super) fn request_snip(&mut self, ctx: &egui::Context, mode: SnipMode) {
+        if self.quit_pending || self.recorder.is_active() {
+            log::info!("Recording or shutdown active; ignoring snip overlay request ({mode:?})");
+            return;
+        }
         if self.snip_overlay.is_some() || self.pending_capture.is_some() {
             log::info!("Snip overlay already active or pending; ignoring duplicate trigger");
             return;
@@ -442,7 +480,7 @@ impl SnipPopupApp {
                 // never flashes white and mixed-DPI winit logical commands never shift Monitor 2
                 // onto Monitor 1.
                 prepare_overlay_window_cloaked(b);
-                let session = SnipOverlaySession::new(ctx, capture, mode);
+                let session = SnipOverlaySession::new(ctx, capture, mode, self.config.record.clone());
                 self.snip_overlay = Some(session);
                 let vp = overlay_viewport_id();
                 ctx.send_viewport_cmd_to(vp, ViewportCommand::Visible(true));
@@ -560,6 +598,10 @@ impl SnipPopupApp {
                 self.pending_capture = Some((mode, Instant::now() + delay));
                 ctx.request_repaint_after(delay);
             }
+            SnipOverlayResult::RecordRequested(request) => {
+                self.prefetch.cancel_all();
+                self.start_recording(ctx, request);
+            }
             SnipOverlayResult::Completed {
                 cropped,
                 command,
@@ -633,10 +675,19 @@ impl SnipPopupApp {
     fn render_overlay_viewport(&mut self, ctx: &egui::Context) {
         self.overlay_vp_registered = true;
 
-        if let Some(overlay) = &mut self.snip_overlay {
-            let builder = overlay.viewport_builder();
-            let outcome =
-                ctx.show_viewport_immediate(overlay_viewport_id(), builder, |ui, _| overlay.ui(ui));
+        if self.snip_overlay.is_some() {
+            let (outcome, updated_rec) = {
+                let overlay = self.snip_overlay.as_mut().unwrap();
+                let builder = overlay.viewport_builder();
+                let outcome = ctx.show_viewport_immediate(overlay_viewport_id(), builder, |ui, _| {
+                    overlay.ui(ui)
+                });
+                let updated_rec = overlay.take_updated_record_settings();
+                (outcome, updated_rec)
+            };
+            if let Some(updated_rec) = updated_rec {
+                self.persist_record_settings(updated_rec);
+            }
             if let Some(result) = outcome {
                 self.snip_overlay = None;
                 hide_overlay_viewport(ctx);
@@ -671,9 +722,20 @@ impl SnipPopupApp {
         if self.config.target_language.eq_ignore_ascii_case(new_lang) {
             return;
         }
-        self.config.target_language = new_lang.to_string();
-        if let Err(err) = self.config.save_to(&self.config_path) {
-            log::warn!("Failed to persist updated target_language: {err}");
+        let next_lang = new_lang.to_string();
+        self.config.target_language = next_lang.clone();
+        match config::update_config_file(&self.config_path, &self.config, |cfg| {
+            cfg.target_language = next_lang;
+        }) {
+            Ok(merged) => {
+                self.config = merged;
+                self.config_mtime = std::fs::metadata(&self.config_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+            }
+            Err(err) => {
+                log::warn!("Failed to persist updated target_language: {err}");
+            }
         }
         if self.last_crop.is_some() {
             self.dispatch_processing(ctx, self.active_action, false);
@@ -772,7 +834,18 @@ impl SnipPopupApp {
                     continue;
                 }
                 TriggerSnip(mode) => self.request_snip(ctx, mode),
+                ToggleRecord => self.handle_toggle_record(ctx),
                 TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
+                RecordingFinished(result) => {
+                    if self.handle_recording_finished(ctx, result) {
+                        return;
+                    }
+                }
+                RecordingDiscarded => {
+                    if self.handle_recording_discarded(ctx) {
+                        return;
+                    }
+                }
                 AskDelta {
                     provider_label,
                     text,
@@ -801,7 +874,7 @@ impl SnipPopupApp {
                 ProcessingFinished { action, result, .. } => {
                     self.processing_finished(ctx, action, result)
                 }
-                ConfigUpdated { config, toast } => self.update_config(ctx, config, toast),
+                ConfigUpdated { config, toast } => self.update_config(ctx, *config, toast),
                 ShowReadyToast {
                     hotkey,
                     override_print_screen,
@@ -822,13 +895,9 @@ impl SnipPopupApp {
                 } => self.show_toast(ctx, title, message, is_warning, None),
                 OpenConfigRequested(path) => window::open_path_in_shell(&path),
                 OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
+                OpenRecordingsFolder => self.open_recordings_folder(ctx),
                 CloseAllPins => self.pins.close_all(ctx),
-                Quit => {
-                    self.ssh_tunnel.stop();
-                    self.pins.close_all(ctx);
-                    self.tray_controller.request_shutdown();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
+                Quit => self.request_quit(ctx),
             }
         }
     }
@@ -914,6 +983,12 @@ impl SnipPopupApp {
     }
 
     fn update_config(&mut self, ctx: &egui::Context, config: AppConfig, toast: Option<String>) {
+        // Prefer the latest valid on-disk config so a delayed tray ConfigUpdated
+        // snapshot can never revert newer UI-saved recording/language preferences.
+        let config = std::fs::read_to_string(&self.config_path)
+            .ok()
+            .and_then(|raw| AppConfig::from_json_str(&raw).ok())
+            .unwrap_or(config);
         let mut warnings: Vec<_> = toast.into_iter().collect();
         if let Err(err) = self.ssh_tunnel.sync(config.ssh_tunnel.as_ref()) {
             log::warn!("SSH tunnel sync failed: {err}");
@@ -993,6 +1068,25 @@ impl eframe::App for SnipPopupApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
         self.poll_pending_capture(ctx);
+        if self.recorder.poll_finished_worker() {
+            // Re-drain events after reaping the worker so a just-queued RecordingFinished(Err)
+            // clears `quit_pending` and stays visible before shutdown proceeds.
+            self.process_events(ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.recorder.is_active() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.request_quit(ctx);
+        }
+        if self.quit_pending {
+            if self.recorder.is_active() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.process_events(ctx);
+                if self.quit_pending && !self.recorder.is_active() {
+                    self.complete_shutdown(ctx);
+                }
+            }
+        }
         let pin_events = self.pins.drain_pending_events(ctx);
         for ev in pin_events {
             self.execute_cropped_command(ctx, ev.cropped, ev.command, PIN_REVISION_BIT | ev.pin_id);
@@ -1009,7 +1103,16 @@ impl SnipPopupApp {
         let ctx = ui.ctx().clone();
         self.process_events(&ctx);
         self.poll_pending_capture(&ctx);
+        self.recorder.poll_finished_worker();
         self.render_overlay_viewport(&ctx);
+
+        // Render capture-excluded recording HUD before `!self.visible` early return so the HUD
+        // stays live and interactive while the root popup window remains hidden.
+        if self.record_hud.is_active() {
+            for ctrl in self.record_hud.render_and_drain(&ctx) {
+                self.recorder.send_control(ctrl);
+            }
+        }
 
         let pin_events = self.pins.render_all(&ctx);
         for ev in pin_events {

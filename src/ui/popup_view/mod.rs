@@ -7,7 +7,7 @@ mod toast;
 use crate::providers::{AskAttachment, AskRole, SnipAction, SnipOutput};
 use crate::snip::toolbar::{
     paint_area_icon, paint_close_icon, paint_copy_icon, paint_download_icon,
-    paint_highlight_tool_icon, paint_pin_icon,
+    paint_highlight_tool_icon, paint_pin_icon, paint_play_icon, paint_video_icon,
 };
 use crate::ui::ocr_highlight;
 use crate::ui::popup::{

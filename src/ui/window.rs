@@ -12,16 +12,19 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SM_CXSCREEN,
     SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::w;
+use windows::core::{HSTRING, w};
 
 const POPUP_HEIGHT_MIN_RESULT: f32 = 136.0;
 
@@ -33,78 +36,13 @@ pub(crate) fn compute_popup_window_ex_style(cur_ex_style: u32) -> u32 {
 }
 
 pub fn apply_popup_dwm_styling() -> bool {
-    // SAFETY: Finds our own top-level viewport window and sets standard Windows 11 DWM attributes.
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("Reticle"))
-            && !hwnd.is_invalid()
-        {
-            let corner = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner).cast(),
-                std::mem::size_of_val(&corner) as u32,
-            );
-            let dark_mode: i32 = 1;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark_mode).cast(),
-                std::mem::size_of_val(&dark_mode) as u32,
-            );
-            // Disable DWM show/hide fade-in transitions that can reveal an unswapped frame
-            let disable_transitions: i32 = 1;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                (&raw const disable_transitions).cast(),
-                std::mem::size_of_val(&disable_transitions) as u32,
-            );
-
-            let border_color: u32 = 0x00292424;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&raw const border_color).cast(),
-                std::mem::size_of_val(&border_color) as u32,
-            );
-            let cur_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let new_ex_style = compute_popup_window_ex_style(cur_ex_style);
-            if new_ex_style != cur_ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-            return true;
-        }
-    }
-    false
+    apply_tool_window_dwm_styling("Reticle")
 }
 
 /// Cloaks or uncloaks the root Reticle popup/toast HWND via `DWMWA_CLOAK` so `ShowWindow` +
 /// initial OpenGL swapchain resize never flashes a white frame before dark obsidian pixels swap.
 pub fn set_popup_cloaked(cloaked: bool) {
-    let flag: i32 = i32::from(cloaked);
-    // SAFETY: Standard DWM cloak attribute on our own uniquely titled root viewport HWND.
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("Reticle"))
-            && !hwnd.is_invalid()
-        {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAK,
-                (&raw const flag).cast(),
-                std::mem::size_of_val(&flag) as u32,
-            );
-        }
-    }
+    set_window_cloaked("Reticle", cloaked);
 }
 
 pub fn capture_foreground_window() -> Option<isize> {
@@ -401,6 +339,118 @@ pub fn open_path_in_shell(path: &Path) {
         .spawn()
     {
         log::warn!("Failed to open path {}: {err}", path.display());
+    }
+}
+
+/// Reveals `path` in Windows Explorer with the file pre-selected.
+pub fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let path_str = crate::clipboard::strip_verbatim_prefix(path);
+    if let Err(err) = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{path_str}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        log::warn!("Failed to reveal path {}: {err}", path.display());
+    }
+}
+
+fn find_own_window_by_title(title: &str) -> Option<HWND> {
+    let title_w = HSTRING::from(title);
+    // SAFETY: Read-only Win32 window lookup + process ownership check so we only ever modify our own HWND.
+    unsafe {
+        let hwnd = FindWindowW(None, &title_w).ok()?;
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != GetCurrentProcessId() {
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+/// Cloaks or uncloaks any uniquely titled top-level viewport HWND owned by this process.
+pub fn set_window_cloaked(title: &str, cloaked: bool) {
+    let flag: i32 = i32::from(cloaked);
+    if let Some(hwnd) = find_own_window_by_title(title) {
+        // SAFETY: Standard DWM cloak attribute on our own verified viewport HWND.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&raw const flag).cast(),
+                std::mem::size_of_val(&flag) as u32,
+            );
+        }
+    }
+}
+
+/// Excludes a uniquely titled top-level viewport HWND owned by this process from capture APIs.
+pub fn exclude_window_from_capture(title: &str) -> bool {
+    if let Some(hwnd) = find_own_window_by_title(title) {
+        // SAFETY: Applies `WDA_EXCLUDEFROMCAPTURE` to our own verified viewport HWND.
+        return unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() };
+    }
+    false
+}
+
+/// Applies Reticle's rounded obsidian DWM styling and `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
+/// extended style (clearing `WS_EX_APPWINDOW`) to our own uniquely titled viewport HWND.
+pub fn apply_tool_window_dwm_styling(title: &str) -> bool {
+    let Some(hwnd) = find_own_window_by_title(title) else {
+        return false;
+    };
+    // SAFETY: Verified top-level viewport HWND owned by this process; sets standard Win11 DWM attributes.
+    unsafe {
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_mode).cast(),
+            std::mem::size_of_val(&dark_mode) as u32,
+        );
+        let disable_transitions: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable_transitions).cast(),
+            std::mem::size_of_val(&disable_transitions) as u32,
+        );
+        // Razor-thin obsidian rim RGB(36, 36, 41) -> COLORREF 0x00292424
+        let border_color: u32 = 0x00292424;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_color).cast(),
+            std::mem::size_of_val(&border_color) as u32,
+        );
+        let cur_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex_style = compute_popup_window_ex_style(cur_ex_style);
+        if new_ex_style != cur_ex_style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        true
     }
 }
 

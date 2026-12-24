@@ -373,3 +373,136 @@ pub(super) fn paint_redo_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     p.line_segment([c + Vec2::new(-5.2, 3.5), c + Vec2::new(-2.2, 5.2)], s);
     p.line_segment([c + Vec2::new(-2.2, 5.2), c + Vec2::new(0.5, 5.2)], s);
 }
+
+pub(crate) fn paint_camera_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    let body = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(14.0, 9.5));
+    p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
+    p.line_segment(
+        [
+            Pos2::new(c.x - 3.6, body.top()),
+            Pos2::new(c.x - 2.3, body.top() - 2.4),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 2.3, body.top() - 2.4),
+            Pos2::new(c.x + 2.3, body.top() - 2.4),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x + 2.3, body.top() - 2.4),
+            Pos2::new(c.x + 3.6, body.top()),
+        ],
+        s,
+    );
+    p.circle_stroke(body.center(), 2.6, s);
+}
+
+pub(crate) fn paint_video_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    let body = Rect::from_center_size(c + Vec2::new(-2.0, 0.0), Vec2::new(9.5, 8.8));
+    p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
+    let tip_top = Pos2::new(body.right() + 4.2, c.y - 3.2);
+    let tip_bot = Pos2::new(body.right() + 4.2, c.y + 3.2);
+    p.line_segment([Pos2::new(body.right(), c.y - 1.5), tip_top], s);
+    p.line_segment([tip_top, tip_bot], s);
+    p.line_segment([tip_bot, Pos2::new(body.right(), c.y + 1.5)], s);
+}
+
+pub(crate) fn paint_speaker_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    let pts = [
+        c + Vec2::new(-6.0, -2.2),
+        c + Vec2::new(-3.2, -2.2),
+        c + Vec2::new(0.2, -5.0),
+        c + Vec2::new(0.2, 5.0),
+        c + Vec2::new(-3.2, 2.2),
+        c + Vec2::new(-6.0, 2.2),
+    ];
+    for i in 0..pts.len() {
+        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+    }
+    for (r, dy) in [(3.0f32, 2.4f32), (5.5f32, 4.4f32)] {
+        let a = c + Vec2::new(r * 0.85, -dy);
+        let m = c + Vec2::new(r * 1.15, 0.0);
+        let b = c + Vec2::new(r * 0.85, dy);
+        p.line_segment([a, m], s);
+        p.line_segment([m, b], s);
+    }
+}
+
+pub(crate) fn paint_speaker_muted_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    let pts = [
+        c + Vec2::new(-6.0, -2.2),
+        c + Vec2::new(-3.2, -2.2),
+        c + Vec2::new(0.2, -5.0),
+        c + Vec2::new(0.2, 5.0),
+        c + Vec2::new(-3.2, 2.2),
+        c + Vec2::new(-6.0, 2.2),
+    ];
+    for i in 0..pts.len() {
+        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+    }
+    p.line_segment([c + Vec2::new(2.4, -2.2), c + Vec2::new(6.2, 2.2)], s);
+    p.line_segment([c + Vec2::new(6.2, -2.2), c + Vec2::new(2.4, 2.2)], s);
+}
+
+pub(crate) fn paint_mic_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    let capsule = Rect::from_center_size(c + Vec2::new(0.0, -2.2), Vec2::new(4.8, 7.6));
+    p.rect_stroke(capsule, CornerRadius::same(3), s, StrokeKind::Middle);
+    let cradle_l = c + Vec2::new(-4.8, -1.0);
+    let cradle_bl = c + Vec2::new(-4.4, 2.2);
+    let cradle_bm = c + Vec2::new(0.0, 3.8);
+    let cradle_br = c + Vec2::new(4.4, 2.2);
+    let cradle_r = c + Vec2::new(4.8, -1.0);
+    p.line_segment([cradle_l, cradle_bl], s);
+    p.line_segment([cradle_bl, cradle_bm], s);
+    p.line_segment([cradle_bm, cradle_br], s);
+    p.line_segment([cradle_br, cradle_r], s);
+    p.line_segment([cradle_bm, c + Vec2::new(0.0, 6.2)], s);
+    p.line_segment([c + Vec2::new(-2.8, 6.2), c + Vec2::new(2.8, 6.2)], s);
+}
+
+pub(crate) fn paint_mic_muted_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    paint_mic_icon(p, c, fg);
+    let slash = Stroke::new(1.6, fg);
+    p.line_segment([c + Vec2::new(-5.8, -5.8), c + Vec2::new(5.8, 5.8)], slash);
+}
+
+pub(crate) fn paint_gear_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = Stroke::new(1.5, fg);
+    p.circle_stroke(c, 4.4, s);
+    p.circle_stroke(c, 1.8, s);
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(angle.cos(), angle.sin());
+        p.line_segment([c + dir * 4.4, c + dir * 6.5], s);
+    }
+}
+
+pub(crate) fn paint_pause_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let left = Rect::from_center_size(c + Vec2::new(-2.8, 0.0), Vec2::new(2.6, 10.0));
+    let right = Rect::from_center_size(c + Vec2::new(2.8, 0.0), Vec2::new(2.6, 10.0));
+    p.rect_filled(left, CornerRadius::same(1), fg);
+    p.rect_filled(right, CornerRadius::same(1), fg);
+}
+
+pub(crate) fn paint_play_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let pts = vec![
+        c + Vec2::new(-3.2, -5.0),
+        c + Vec2::new(4.8, 0.0),
+        c + Vec2::new(-3.2, 5.0),
+    ];
+    p.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+}
+
+pub(crate) fn paint_stop_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let b = Rect::from_center_size(c, Vec2::splat(8.5));
+    p.rect_filled(b, CornerRadius::same(2), fg);
+}

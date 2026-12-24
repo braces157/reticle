@@ -1,9 +1,10 @@
-use super::{HANDLE_HIT_RADIUS, SnipOverlaySession};
+use super::{HANDLE_HIT_RADIUS, KeyOutcome, SnipOverlaySession};
 use crate::capture::ScreenRect;
-use crate::snip::annotate::{AnnotationDoc, AnnotationTool, DraftAnnotation};
+use crate::snip::annotate::{AnnotationTool, DraftAnnotation};
 use crate::snip::state::{
-    CaptureShape, DragMode, OverlayStage, ResizeHandle, ScreenPt, SnipCommand, apply_drag,
-    hit_test_handle, logical_to_phys, phys_rect_to_logical,
+    CaptureShape, DragMode, OverlayIntent, OverlayStage, ResizeHandle, ScreenPt, SnipCommand,
+    active_monitor_for, apply_drag, hit_test_handle, logical_to_phys, monitor_under_point,
+    phys_rect_to_logical,
 };
 use egui::{CursorIcon, Pos2, Rect};
 
@@ -15,7 +16,7 @@ impl SnipOverlaySession {
         canvas: Rect,
         bounds: ScreenRect,
         hover_pos: Option<Pos2>,
-    ) -> Option<SnipCommand> {
+    ) -> Option<KeyOutcome> {
         ctx.set_cursor_icon(self.cursor_icon_for_stage(canvas, bounds, hover_pos));
         let (interact_pos, down, pressed, released, secondary) = ctx.input(|i| {
             let pointer = &i.pointer;
@@ -28,7 +29,7 @@ impl SnipOverlaySession {
             )
         });
         if secondary {
-            return self.handle_secondary_click();
+            return self.handle_secondary_click().map(KeyOutcome::Command);
         }
         let done = released || !down;
         let physical = |pos| logical_to_phys(pos, canvas, bounds);
@@ -44,12 +45,33 @@ impl SnipOverlaySession {
                 && response.double_clicked()
                 && interact_pos.is_some_and(|pos| selection.contains(pos))
             {
-                return Some(SnipCommand::CopyImage);
+                self.stage = OverlayStage::Adjusting { rect, drag: None };
+                if self.intent == OverlayIntent::Record {
+                    return self.build_record_request(bounds).map(KeyOutcome::Record);
+                }
+                return Some(KeyOutcome::Command(SnipCommand::CopyImage));
             }
             if let Some(drag) = drag {
-                let rect = interact_pos.map_or(rect, |pos| apply_drag(drag, physical(pos), bounds));
+                let next_rect = interact_pos.map_or(rect, |pos| {
+                    let clamp_bounds = if self.intent == OverlayIntent::Record {
+                        let orig = match drag {
+                            DragMode::Move { original, .. } | DragMode::Resize { original, .. } => {
+                                original
+                            }
+                        };
+                        active_monitor_for(orig, &self.monitors, bounds)
+                    } else {
+                        bounds
+                    };
+                    apply_drag(drag, physical(pos), clamp_bounds)
+                });
+                if next_rect != rect {
+                    self.locked_window = None;
+                    self.locked_monitor = None;
+                    self.record_hint = None;
+                }
                 self.stage = OverlayStage::Adjusting {
-                    rect,
+                    rect: next_rect,
                     drag: (!done).then_some(drag),
                 };
                 return None;
@@ -71,14 +93,19 @@ impl SnipOverlaySession {
         bounds: ScreenRect,
         interact_pos: Option<Pos2>,
         down: bool,
-    ) -> Option<SnipCommand> {
+    ) -> Option<KeyOutcome> {
         let physical = |pos| logical_to_phys(pos, canvas, bounds);
         let (press, release) = primary_events(ctx, self.stage == OverlayStage::Idle);
         if let Some(press) = press {
             let anchor = physical(press);
-            if let Some(target) = self.shape_click_target(anchor, bounds) {
-                return self.lock_selection(target, bounds);
+            if self.capture_shape != CaptureShape::Area {
+                return self
+                    .try_click_shape_target(anchor, bounds)
+                    .map(KeyOutcome::Command);
             }
+            self.locked_window = None;
+            self.locked_monitor = None;
+            self.record_hint = None;
             self.stage = OverlayStage::Selecting {
                 anchor,
                 current: anchor,
@@ -86,11 +113,20 @@ impl SnipOverlaySession {
         }
         if let OverlayStage::Selecting { anchor, current } = self.stage {
             let current = release.or(interact_pos).map_or(current, physical);
+            let clamp_bounds = if self.intent == OverlayIntent::Record {
+                monitor_under_point(anchor, &self.monitors, bounds).1
+            } else {
+                bounds
+            };
             if release.is_some() || !down {
                 let rect = ScreenRect::from_points(anchor.x, anchor.y, current.x, current.y)
-                    .clamp_to(bounds);
+                    .clamp_to(clamp_bounds);
                 if rect.is_valid_snip() {
-                    return self.finish_selection(rect);
+                    if self.intent == OverlayIntent::Record {
+                        self.stage = OverlayStage::Adjusting { rect, drag: None };
+                        return None;
+                    }
+                    return self.finish_selection(rect).map(KeyOutcome::Command);
                 }
                 self.stage = OverlayStage::Idle;
             } else {
@@ -107,19 +143,24 @@ impl SnipOverlaySession {
         pos: Pos2,
         pt: ScreenPt,
         bounds: ScreenRect,
-    ) -> Option<SnipCommand> {
+    ) -> Option<KeyOutcome> {
         self.color_popover_open = false;
         self.commit_pending_text();
         if let Some(handle) = hit_test_handle(pos, sel_log, HANDLE_HIT_RADIUS) {
+            let anchor = handle.phys_anchor(rect);
             self.stage = OverlayStage::Adjusting {
                 rect,
                 drag: Some(DragMode::Resize {
                     handle,
                     original: rect,
+                    offset_x: anchor.x - pt.x,
+                    offset_y: anchor.y - pt.y,
                 }),
             };
         } else if sel_log.contains(pos) {
-            if let Some(tool) = self.active_tool {
+            if self.intent == OverlayIntent::Still
+                && let Some(tool) = self.active_tool
+            {
                 self.begin_tool_at(tool, pt);
             } else {
                 self.stage = OverlayStage::Adjusting {
@@ -132,16 +173,15 @@ impl SnipOverlaySession {
                 };
             }
         } else if self.active_tool.is_none() {
-            if let Some(target) = self.shape_click_target(pt, bounds) {
-                return self.lock_selection(target, bounds);
+            if self.capture_shape != CaptureShape::Area {
+                return self
+                    .try_click_shape_target(pt, bounds)
+                    .map(KeyOutcome::Command);
             }
-            let had_ops = !self.doc.is_empty();
-            if had_ops || self.doc.can_redo() {
-                self.doc = AnnotationDoc::default();
-                if had_ops {
-                    self.doc_revision = self.doc_revision.wrapping_add(1);
-                }
-            }
+            self.clear_annotation_doc();
+            self.locked_window = None;
+            self.locked_monitor = None;
+            self.record_hint = None;
             self.stage = OverlayStage::Selecting {
                 anchor: pt,
                 current: pt,
@@ -172,15 +212,15 @@ impl SnipOverlaySession {
         } else if self.stage == OverlayStage::Idle {
             return Some(SnipCommand::Cancel);
         } else {
-            let had_ops = !self.doc.is_empty();
-            if had_ops || self.doc.can_redo() {
-                self.doc = AnnotationDoc::default();
-                if had_ops {
-                    self.doc_revision = self.doc_revision.wrapping_add(1);
-                }
-            }
+            self.clear_annotation_doc();
+            self.locked_window = None;
+            self.locked_monitor = None;
+            self.record_hint = None;
             self.stage = OverlayStage::Idle;
-            if self.capture_shape == CaptureShape::FullScreen && self.monitors.len() <= 1 {
+            if self.intent == OverlayIntent::Still
+                && self.capture_shape == CaptureShape::FullScreen
+                && self.monitors.len() <= 1
+            {
                 self.capture_shape = CaptureShape::Area;
             }
         }

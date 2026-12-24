@@ -17,15 +17,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-pub fn monitor_rects() -> Vec<ScreenRect> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub rect: ScreenRect,
+    pub hmonitor: isize,
+}
+
+/// Enumerates all active display monitors in physical virtual-screen coordinates with their `HMONITOR`.
+pub fn monitors() -> Vec<MonitorInfo> {
     unsafe extern "system" fn enum_proc(
         monitor: HMONITOR,
         _dc: HDC,
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        // SAFETY: `data` points to a valid `Vec<ScreenRect>` alive for the duration of EnumDisplayMonitors.
-        let out = unsafe { &mut *(data.0 as *mut Vec<ScreenRect>) };
+        // SAFETY: `data` points to a valid `Vec<MonitorInfo>` alive for the duration of EnumDisplayMonitors.
+        let out = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -36,32 +43,41 @@ pub fn monitor_rects() -> Vec<ScreenRect> {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             if w > 0 && h > 0 {
-                out.push(ScreenRect {
-                    x: r.left,
-                    y: r.top,
-                    width: w,
-                    height: h,
+                out.push(MonitorInfo {
+                    rect: ScreenRect {
+                        x: r.left,
+                        y: r.top,
+                        width: w,
+                        height: h,
+                    },
+                    hmonitor: monitor.0 as isize,
                 });
             }
         }
         BOOL(1)
     }
 
-    let mut rects = Vec::new();
+    let mut list = Vec::new();
     // SAFETY: Standard read-only Win32 monitor enumeration with a stack-owned Vec pointer.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
             None,
             Some(enum_proc),
-            LPARAM((&raw mut rects) as isize),
+            LPARAM((&raw mut list) as isize),
         );
     }
-    rects
+    list
+}
+
+/// Enumerates all active display monitors in physical virtual-screen coordinates.
+pub fn monitor_rects() -> Vec<ScreenRect> {
+    monitors().into_iter().map(|m| m.rect).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowCandidate {
+    pub hwnd: isize,
     pub rect: ScreenRect,
     pub title: String,
 }
@@ -139,8 +155,11 @@ fn window_candidate(hwnd: HWND, self_pid: u32, bounds: ScreenRect) -> Option<Win
         }
 
         let rect = window_bounds(hwnd)?.clamp_to(bounds);
-        rect.is_valid_snip()
-            .then_some(WindowCandidate { rect, title })
+        rect.is_valid_snip().then_some(WindowCandidate {
+            hwnd: hwnd.0 as isize,
+            rect,
+            title,
+        })
     }
 }
 

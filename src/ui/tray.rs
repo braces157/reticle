@@ -25,6 +25,8 @@ const WM_SHUTDOWN_TRAY: u32 = WM_APP + 2;
 const WM_TOGGLE_AUTOSTART: u32 = WM_APP + 3;
 const WM_TOGGLE_SSH_TUNNEL: u32 = WM_APP + 4;
 const WM_TOGGLE_PRINT_SCREEN: u32 = WM_APP + 5;
+const WM_SET_RECORDING_ACTIVE: u32 = WM_APP + 6;
+const WM_SET_RECORDING_IDLE: u32 = WM_APP + 7;
 
 #[derive(Default)]
 struct HotkeySlots {
@@ -32,6 +34,7 @@ struct HotkeySlots {
     copy: AtomicU32,
     translate: AtomicU32,
     ask: AtomicU32,
+    record: AtomicU32,
 }
 
 impl HotkeySlots {
@@ -46,6 +49,8 @@ impl HotkeySlots {
             Some(UiEvent::TriggerSnip(SnipMode::QuickTranslate))
         } else if id == self.ask.load(Ordering::SeqCst) {
             Some(UiEvent::TriggerQuickAsk)
+        } else if id == self.record.load(Ordering::SeqCst) {
+            Some(UiEvent::ToggleRecord)
         } else {
             None
         }
@@ -73,6 +78,11 @@ impl HotkeySlots {
                 false,
             ),
             (&self.ask, cfg.quick_ask_hotkey.as_deref(), false),
+            (
+                &self.record,
+                cfg.record_hotkey.as_deref(),
+                print_screen_active,
+            ),
         ]
         .into_iter()
         .filter_map(|(slot, spec, uses_hook)| {
@@ -84,6 +94,22 @@ impl HotkeySlots {
             fallback_shortcut_from_spec(spec, id)
         })
         .collect()
+    }
+}
+
+fn format_record_menu_label(spec: Option<&str>, recording: bool, conflict: bool) -> String {
+    if recording {
+        return match spec {
+            Some(hk) if !hk.is_empty() && !conflict => format!("Stop Recording ({hk})"),
+            _ => "Stop Recording".to_string(),
+        };
+    }
+    if conflict {
+        return "Record Screen (hotkey conflict)".to_string();
+    }
+    match spec {
+        Some(hk) if !hk.is_empty() => format!("Record Screen ({hk})"),
+        _ => "Record Screen".to_string(),
     }
 }
 
@@ -153,6 +179,15 @@ impl TrayController {
         post_tray_msg(self.thread_id.load(Ordering::SeqCst), WM_SHUTDOWN_TRAY);
     }
 
+    pub fn set_recording(&self, active: bool) {
+        let msg = if active {
+            WM_SET_RECORDING_ACTIVE
+        } else {
+            WM_SET_RECORDING_IDLE
+        };
+        post_tray_msg(self.thread_id.load(Ordering::SeqCst), msg);
+    }
+
     #[cfg(test)]
     pub(crate) fn noop() -> Self {
         Self {
@@ -193,9 +228,11 @@ pub fn spawn_tray_and_hotkey_thread(
 struct TrayMenu {
     trigger: MenuItem,
     fast_copy: MenuItem,
+    record: MenuItem,
     quick_ask: MenuItem,
     close_pins: MenuItem,
     open_snips: MenuItem,
+    open_recs: MenuItem,
     print_screen: CheckMenuItem,
     ssh_tunnel: CheckMenuItem,
     auto_start: CheckMenuItem,
@@ -214,6 +251,11 @@ impl TrayMenu {
         Self {
             trigger: MenuItem::new(format!("New Snip ({label})"), true, None),
             fast_copy: MenuItem::new(shortcut_label("Fast Copy Snip", copy), true, None),
+            record: MenuItem::new(
+                format_record_menu_label(cfg.record_hotkey.as_deref(), false, false),
+                true,
+                None,
+            ),
             quick_ask: MenuItem::new(
                 shortcut_label("Quick AI Ask", cfg.quick_ask_hotkey.as_deref()),
                 true,
@@ -221,6 +263,7 @@ impl TrayMenu {
             ),
             close_pins: MenuItem::new("Close All Pinned Screenshots", true, None),
             open_snips: MenuItem::new("Open Screenshots Folder", true, None),
+            open_recs: MenuItem::new("Open Recordings Folder", true, None),
             print_screen: CheckMenuItem::new(
                 "Use PrintScreen Key",
                 true,
@@ -244,9 +287,11 @@ impl TrayMenu {
         let menu = Menu::new();
         let _ = menu.append(&self.trigger);
         let _ = menu.append(&self.fast_copy);
+        let _ = menu.append(&self.record);
         let _ = menu.append(&self.quick_ask);
         let _ = menu.append(&self.close_pins);
         let _ = menu.append(&self.open_snips);
+        let _ = menu.append(&self.open_recs);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&self.print_screen);
         let _ = menu.append(&self.ssh_tunnel);
@@ -262,9 +307,11 @@ impl TrayMenu {
     fn listen(&self, current_tid: u32, ui: UiSender, menu_cfg_path: PathBuf) {
         let trigger_id = self.trigger.id().clone();
         let fast_copy_id = self.fast_copy.id().clone();
+        let record_id = self.record.id().clone();
         let quick_ask_id = self.quick_ask.id().clone();
         let close_pins_id = self.close_pins.id().clone();
         let open_snips_id = self.open_snips.id().clone();
+        let open_recs_id = self.open_recs.id().clone();
         let print_screen_id = self.print_screen.id().clone();
         let ssh_tunnel_id = self.ssh_tunnel.id().clone();
         let auto_start_id = self.auto_start.id().clone();
@@ -277,12 +324,16 @@ impl TrayMenu {
                 Some(UiEvent::TriggerSnip(SnipMode::Interactive))
             } else if event.id == fast_copy_id {
                 Some(UiEvent::TriggerSnip(SnipMode::QuickCopy))
+            } else if event.id == record_id {
+                Some(UiEvent::ToggleRecord)
             } else if event.id == quick_ask_id {
                 Some(UiEvent::TriggerQuickAsk)
             } else if event.id == close_pins_id {
                 Some(UiEvent::CloseAllPins)
             } else if event.id == open_snips_id {
                 Some(UiEvent::OpenScreenshotsFolder)
+            } else if event.id == open_recs_id {
+                Some(UiEvent::OpenRecordingsFolder)
             } else if event.id == open_cfg_id {
                 Some(UiEvent::OpenConfigRequested(menu_cfg_path.clone()))
             } else if event.id == quit_id {
@@ -291,12 +342,9 @@ impl TrayMenu {
                 None
             };
             if let Some(ev) = ui_ev {
-                let is_quit = matches!(ev, UiEvent::Quit);
+                // Quit lets the UI finish async recording finalization before calling
+                // `tray_controller.request_shutdown()` (WM_SHUTDOWN_TRAY -> PostQuitMessage).
                 ui.send(ev);
-                if is_quit {
-                    // SAFETY: Ends the tray Win32 message loop.
-                    unsafe { PostQuitMessage(0) };
-                }
             } else if event.id == print_screen_id {
                 post_tray_msg(current_tid, WM_TOGGLE_PRINT_SCREEN);
             } else if event.id == ssh_tunnel_id {
@@ -317,6 +365,8 @@ struct TrayRuntime {
     fallback: Option<ShortcutFallbackHook>,
     slots: Arc<HotkeySlots>,
     print_screen_fast_copy: Arc<AtomicBool>,
+    recording_active: bool,
+    record_hotkey_conflict: bool,
     menu: TrayMenu,
     cfg: AppConfig,
     path: PathBuf,
@@ -358,6 +408,8 @@ impl TrayRuntime {
             fallback: None,
             slots: Arc::default(),
             print_screen_fast_copy: Arc::new(AtomicBool::new(copy)),
+            recording_active: false,
+            record_hotkey_conflict: false,
             registration,
             icon,
             menu,
@@ -399,6 +451,7 @@ impl TrayRuntime {
     }
 
     fn register_hotkeys(&mut self, warnings: &mut Vec<String>) {
+        self.record_hotkey_conflict = false;
         let hooked = self.print_screen.is_some();
         let copy = print_screen_copies(&self.cfg);
         self.print_screen_fast_copy.store(copy, Ordering::SeqCst);
@@ -462,6 +515,56 @@ impl TrayRuntime {
             Some((&self.menu.quick_ask, "Quick AI Ask", spec)),
             warnings,
         );
+        let record_spec = cfg.record_hotkey.as_deref();
+        if hooked && record_spec.is_some_and(is_bare_print_screen_spec) {
+            self.slots.record.store(0, Ordering::SeqCst);
+            self.record_hotkey_conflict = true;
+            self.menu.record.set_text(format_record_menu_label(
+                record_spec,
+                self.recording_active,
+                true,
+            ));
+            log::warn!(
+                "Record hotkey 'PrintScreen' conflicts with active Use PrintScreen Key hook"
+            );
+            warnings.push(
+                "Record hotkey failed: bare PrintScreen is reserved while Use PrintScreen Key is enabled."
+                    .to_string(),
+            );
+        } else {
+            match manager.register_record_from_str(record_spec) {
+                Ok(Some(hk)) => {
+                    self.slots.record.store(hk.id(), Ordering::SeqCst);
+                    self.menu.record.set_text(format_record_menu_label(
+                        record_spec,
+                        self.recording_active,
+                        false,
+                    ));
+                }
+                Ok(None) => {
+                    self.slots.record.store(0, Ordering::SeqCst);
+                    self.menu.record.set_text(format_record_menu_label(
+                        None,
+                        self.recording_active,
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    self.slots.record.store(0, Ordering::SeqCst);
+                    self.record_hotkey_conflict = true;
+                    self.menu.record.set_text(format_record_menu_label(
+                        record_spec,
+                        self.recording_active,
+                        true,
+                    ));
+                    log::warn!("Record hotkey error: {err}");
+                    warnings.push(format!("Record hotkey failed: {err}"));
+                }
+            }
+        }
+        if self.recording_active {
+            let _ = self.icon.set_tooltip(Some("Reticle — Recording..."));
+        }
     }
 
     fn update_fallback_hook(&mut self) {
@@ -516,15 +619,30 @@ impl TrayRuntime {
         config::load_or_create_at(&self.path).unwrap_or_else(|_| self.cfg.clone())
     }
 
-    fn save_toggle(&self, title: &str, success: impl Into<String>, warning: &str) {
-        let result = self.cfg.save_to(&self.path);
+    fn persist_toggle(
+        &mut self,
+        title: &str,
+        success: impl Into<String>,
+        warning: &str,
+        fallback_base: AppConfig,
+        mutate: impl Fn(&mut AppConfig),
+    ) {
+        let (updated, save_err) = match config::update_config_file(&self.path, &self.cfg, &mutate) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => {
+                let mut fallback = fallback_base;
+                mutate(&mut fallback);
+                (fallback, Some(err))
+            }
+        };
+        self.cfg = updated;
         let _ = self.ui.tx.send(UiEvent::ConfigUpdated {
-            config: self.cfg.clone(),
+            config: Box::new(self.cfg.clone()),
             toast: None,
         });
-        match result {
-            Ok(()) => self.ui.toast(title, success, false),
-            Err(err) => self.ui.toast(
+        match save_err {
+            None => self.ui.toast(title, success, false),
+            Some(err) => self.ui.toast(
                 title,
                 format!("{warning}, but could not save config.json: {err}"),
                 true,
@@ -544,10 +662,25 @@ impl TrayRuntime {
             );
             return;
         }
-        self.cfg = self.latest_config();
-        self.cfg.override_print_screen = desired;
+        let fallback_base = self.cfg.clone();
+        let (updated, save_err) = match config::update_config_file(&self.path, &self.cfg, |cfg| {
+            cfg.override_print_screen = desired;
+        }) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => {
+                let mut fallback = fallback_base;
+                fallback.override_print_screen = desired;
+                (fallback, Some(err))
+            }
+        };
+        self.cfg = updated;
         let copy = print_screen_copies(&self.cfg);
-        if is_bare_print_screen_spec(&self.cfg.hotkey) || copy {
+        let prtsc_for_record = self
+            .cfg
+            .record_hotkey
+            .as_deref()
+            .is_some_and(is_bare_print_screen_spec);
+        if is_bare_print_screen_spec(&self.cfg.hotkey) || copy || prtsc_for_record {
             self.register_hotkeys(&mut Vec::new());
         } else {
             update_tray_hotkey_labels(
@@ -555,10 +688,17 @@ impl TrayRuntime {
                 &self.menu.trigger,
                 &self.cfg.hotkey,
                 self.slots.primary.load(Ordering::SeqCst) != 0,
-                desired,
+                self.print_screen.is_some(),
             );
+            if self.recording_active {
+                let _ = self.icon.set_tooltip(Some("Reticle — Recording..."));
+            }
         }
         self.update_fallback_hook();
+        let _ = self.ui.tx.send(UiEvent::ConfigUpdated {
+            config: Box::new(self.cfg.clone()),
+            toast: None,
+        });
         let message = if desired && copy {
             "Enabled — PrintScreen now triggers Fast Copy Snip."
         } else if desired {
@@ -566,28 +706,45 @@ impl TrayRuntime {
         } else {
             "Disabled — restored default Windows PrintScreen behavior."
         };
-        self.save_toggle("PrintScreen Key", message, "Updated PrintScreen override");
+        match save_err {
+            None => self.ui.toast("PrintScreen Key", message, false),
+            Some(err) => self.ui.toast(
+                "PrintScreen Key",
+                format!("Updated PrintScreen override, but could not save config.json: {err}"),
+                true,
+            ),
+        }
     }
 
     fn handle_toggle_ssh_tunnel(&mut self) {
         let desired = self.menu.ssh_tunnel.is_checked();
-        let mut updated = self.latest_config();
-        let Some(tunnel) = updated.ssh_tunnel.as_mut().filter(|t| t.is_configured()) else {
+        let precheck = self.latest_config();
+        let Some((host, local_port)) = precheck
+            .ssh_tunnel
+            .as_ref()
+            .filter(|t| t.is_configured())
+            .map(|t| (t.host.clone(), t.local_port))
+        else {
             self.menu.ssh_tunnel.set_checked(false);
             self.ui.toast("SSH Proxy Tunnel", "Add an \"ssh_tunnel\" entry in config.json first (Open config.json from the tray menu).", true);
             return;
         };
-        tunnel.enabled = desired;
         let message = if desired {
-            format!(
-                "On — routing Reticle via {} (127.0.0.1:{}).",
-                tunnel.host, tunnel.local_port
-            )
+            format!("On — routing Reticle via {host} (127.0.0.1:{local_port}).")
         } else {
             "Off — hidden SSH tunnel stopped; using direct connection.".to_string()
         };
-        self.cfg = updated;
-        self.save_toggle("SSH Proxy Tunnel", message, "Toggled tunnel");
+        self.persist_toggle(
+            "SSH Proxy Tunnel",
+            message,
+            "Toggled tunnel",
+            precheck,
+            |cfg| {
+                if let Some(t) = cfg.ssh_tunnel.as_mut() {
+                    t.enabled = desired;
+                }
+            },
+        );
     }
 
     fn handle_toggle_autostart(&mut self) {
@@ -602,18 +759,23 @@ impl TrayRuntime {
             );
             return;
         }
-        self.cfg = self.latest_config();
-        self.cfg.auto_start = desired;
         let message = if desired {
             "Enabled — Reticle will launch quietly in the tray when you sign in."
         } else {
             "Disabled — Reticle will no longer start automatically at sign-in."
         };
-        self.save_toggle("Start with Windows", message, "Updated Windows startup");
+        let fallback_base = self.cfg.clone();
+        self.persist_toggle(
+            "Start with Windows",
+            message,
+            "Updated Windows startup",
+            fallback_base,
+            |cfg| cfg.auto_start = desired,
+        );
     }
 
     fn handle_reload_config(&mut self) {
-        self.cfg = match config::load_or_create_at(&self.path) {
+        let new_cfg = match config::load_or_create_at(&self.path) {
             Ok(cfg) => cfg,
             Err(err) => {
                 log::warn!("Failed to reload config: {err}");
@@ -625,10 +787,28 @@ impl TrayRuntime {
                 return;
             }
         };
+        let prev_cfg = self.cfg.clone();
+        let prev_prtsc_active = self.print_screen.is_some();
+        self.cfg = new_cfg.clone();
         let mut warnings = self.configure_shortcuts();
+        // If reload failed to register any primary shortcut while the previous config had a
+        // working set, roll back hotkeys so the user isn't left stranded without working shortcuts.
+        if !warnings.is_empty()
+            && self.slots.primary.load(Ordering::SeqCst) == 0
+            && !(self.print_screen.is_some() && is_bare_print_screen_spec(&new_cfg.hotkey))
+        {
+            let _ = self.sync_print_screen_hook(prev_prtsc_active);
+            self.menu
+                .print_screen
+                .set_checked(self.print_screen.is_some());
+            self.cfg = prev_cfg;
+            self.register_hotkeys(&mut Vec::new());
+            warnings
+                .push("Kept previous working shortcuts until conflict is resolved.".to_string());
+        }
         self.update_fallback_hook();
-        match autostart::sync(self.cfg.auto_start) {
-            Ok(()) => self.menu.auto_start.set_checked(self.cfg.auto_start),
+        match autostart::sync(new_cfg.auto_start) {
+            Ok(()) => self.menu.auto_start.set_checked(new_cfg.auto_start),
             Err(err) => {
                 self.menu
                     .auto_start
@@ -636,16 +816,37 @@ impl TrayRuntime {
                 warnings.push(format!("Auto-start sync failed: {err}"));
             }
         }
-        self.menu.ssh_tunnel.set_checked(ssh_enabled(&self.cfg));
+        self.menu.ssh_tunnel.set_checked(ssh_enabled(&new_cfg));
         let message = if warnings.is_empty() {
             "Configuration reloaded successfully.".to_string()
         } else {
             warnings.join("\n")
         };
         self.ui.send(UiEvent::ConfigUpdated {
-            config: self.cfg.clone(),
+            config: Box::new(new_cfg),
             toast: Some(message),
         });
+    }
+
+    fn handle_recording_state(&mut self, active: bool) {
+        self.recording_active = active;
+        self.menu.record.set_text(format_record_menu_label(
+            self.cfg.record_hotkey.as_deref(),
+            self.recording_active,
+            self.record_hotkey_conflict,
+        ));
+        if self.recording_active {
+            let _ = self.icon.set_tooltip(Some("Reticle — Recording..."));
+        } else {
+            let copy = print_screen_copies(&self.cfg);
+            update_tray_hotkey_labels(
+                &self.icon,
+                &self.menu.trigger,
+                &self.cfg.hotkey,
+                self.slots.primary.load(Ordering::SeqCst) != 0,
+                self.print_screen.is_some() && !copy,
+            );
+        }
     }
 
     fn run(&mut self, tid: u32) {
@@ -663,6 +864,8 @@ impl TrayRuntime {
                     WM_TOGGLE_SSH_TUNNEL => self.handle_toggle_ssh_tunnel(),
                     WM_TOGGLE_AUTOSTART => self.handle_toggle_autostart(),
                     WM_RELOAD_CONFIG => self.handle_reload_config(),
+                    WM_SET_RECORDING_ACTIVE => self.handle_recording_state(true),
+                    WM_SET_RECORDING_IDLE => self.handle_recording_state(false),
                     WM_SHUTDOWN_TRAY => PostQuitMessage(0),
                     _ => {
                         let _ = TranslateMessage(&msg);
@@ -716,6 +919,7 @@ mod tests {
             copy: AtomicU32::new(2),
             translate: AtomicU32::new(3),
             ask: AtomicU32::new(4),
+            record: AtomicU32::new(5),
         }
     }
 
@@ -738,6 +942,7 @@ mod tests {
             slots.event_for_id(4),
             Some(UiEvent::TriggerQuickAsk)
         ));
+        assert!(matches!(slots.event_for_id(5), Some(UiEvent::ToggleRecord)));
         slots.copy.store(0, Ordering::SeqCst);
         assert!(slots.event_for_id(0).is_none());
         assert!(slots.event_for_id(2).is_none());
@@ -752,6 +957,7 @@ mod tests {
             quick_copy_hotkey: Some("PrtSc".into()),
             quick_translate_hotkey: Some("Ctrl+T".into()),
             quick_ask_hotkey: Some("Alt+A".into()),
+            record_hotkey: Some("Alt+Shift+R".into()),
             ..Default::default()
         };
         let ids = |cfg: &AppConfig, active| {
@@ -761,11 +967,12 @@ mod tests {
                 .map(|b| b.id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(&cfg, false), [1, 2, 3, 4]);
-        assert_eq!(ids(&cfg, true), [3, 4]);
+        assert_eq!(ids(&cfg, false), [1, 2, 3, 4, 5]);
+        assert_eq!(ids(&cfg, true), [3, 4, 5]);
         cfg.hotkey = "Ctrl+PrintScreen".into();
         cfg.quick_copy_hotkey = None;
         cfg.quick_translate_hotkey = Some("Invalid".into());
+        cfg.record_hotkey = Some("PrintScreen".into());
         slots.ask.store(0, Ordering::SeqCst);
         assert_eq!(ids(&cfg, true), [1]);
     }
