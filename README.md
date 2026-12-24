@@ -18,6 +18,7 @@
   </p>
 
   <p>
+    <a href="https://braces157.github.io/reticle/"><strong>Try the interactive demo</strong></a> ·
     <a href="https://github.com/braces157/reticle/releases/latest"><strong>Download Reticle for Windows (.exe)</strong></a>
   </p>
 
@@ -28,6 +29,8 @@
 ---
 
 Reticle runs in the Windows system tray. Press **Alt+O** to freeze the desktop and select an area. Press **Enter** to copy it, or use the toolbar below the selection to save, pin, extract text, translate, ask a question, or explain code.
+
+> The recording controls and Settings window are available in this source build. The v0.2.0 download predates both features.
 
 ## Capture and record
 
@@ -189,7 +192,7 @@ cargo build --release
 # Output: target\release\reticle.exe
 ```
 
-To build the marketing/playground website in [`website/`](website/):
+Build the [interactive website](https://braces157.github.io/reticle/) from [`website/`](website/). The app demo is checked in, so the build needs no local preview files.
 
 ```powershell
 cd website
@@ -207,7 +210,7 @@ npm run build
 - [`src/prefetch.rs`](src/prefetch.rs) — Debounced selection-settle speculative prefetcher, live-stream subscriber joining, and instant per-region cache
 - [`src/providers/`](src/providers/) — Free translation fallback chain, SSE streaming parser, and BYOK Gemini / OpenAI-compatible vision client
 - [`src/ui/`](src/ui/) — Native `egui` result panels, Settings, notifications, system tray, and global hotkeys
-- [`website/`](website/) — Interactive Vite + TypeScript + Tailwind product site
+- [`website/`](website/) — Interactive Vite + TypeScript product site
 
 ## License
 
