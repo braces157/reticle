@@ -1,6 +1,7 @@
 mod ocr;
 mod quick_ask;
 mod record;
+mod settings;
 mod thumbnails;
 
 use crate::capture::{CroppedImage, ScreenRect, capture_virtual_screen};
@@ -38,12 +39,12 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) use thumbnails::build_quick_ask_preview;
 use thumbnails::build_toast_thumbnail;
 
-pub(crate) const POPUP_WIDTH: f32 = 400.0;
-pub(crate) const QUICK_ASK_POPUP_WIDTH: f32 = 460.0;
+pub(crate) const POPUP_WIDTH: f32 = 448.0;
+pub(crate) const QUICK_ASK_POPUP_WIDTH: f32 = POPUP_WIDTH;
 pub(crate) const POPUP_HEIGHT_MAX_RESULT: f32 = 520.0;
 pub(crate) const QUICK_ASK_HEIGHT_MAX: f32 = 560.0;
-pub(crate) const TOAST_WIDTH: f32 = 360.0;
-pub(crate) const TOAST_HEIGHT: f32 = 64.0;
+pub(crate) const TOAST_WIDTH: f32 = 340.0;
+pub(crate) const TOAST_HEIGHT: f32 = 70.0;
 const POPUP_HEIGHT_LOADING: f32 = 96.0;
 const FOCUS_GRACE_PERIOD: Duration = Duration::from_millis(380);
 const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(3);
@@ -56,7 +57,8 @@ pub(crate) enum ToastKind {
         hotkey: String,
         override_print_screen: bool,
     },
-    CopiedImage {
+    Screenshot {
+        saved_path: Option<PathBuf>,
         cropped: Arc<CroppedImage>,
         thumb: egui::TextureHandle,
     },
@@ -154,7 +156,11 @@ impl PopupContent {
                     theme::ensure_script_fonts_for_text(ctx, &last.text);
                 }
             }
-            PopupContent::Error { title, message } => {
+            PopupContent::Error { title, message }
+            | PopupContent::Toast {
+                kind: ToastKind::Notice { title, message, .. },
+                ..
+            } => {
                 theme::ensure_script_fonts_for_text(ctx, title);
                 theme::ensure_script_fonts_for_text(ctx, message);
             }
@@ -178,6 +184,7 @@ pub struct SnipPopupApp {
     prefetch: PrefetchManager,
     recorder: RecordController,
     record_hud: RecordHudViewport,
+    settings: Option<settings::Settings>,
     record_settings_dirty: bool,
     quit_pending: bool,
     overlay_vp_registered: bool,
@@ -202,6 +209,8 @@ pub struct SnipPopupApp {
     pub(crate) last_crop: Option<(Arc<CroppedImage>, u64)>,
     pub(crate) content: PopupContent,
     pub(crate) followup_input: String,
+    pub(crate) explain_history: Vec<crate::providers::AskTurn>,
+    pub(crate) translation_swapped: bool,
 }
 
 impl SnipPopupApp {
@@ -304,6 +313,7 @@ impl SnipPopupApp {
             prefetch: PrefetchManager::new(),
             recorder,
             record_hud,
+            settings: None,
             record_settings_dirty: false,
             quit_pending: false,
             overlay_vp_registered: false,
@@ -327,6 +337,8 @@ impl SnipPopupApp {
             last_crop: None,
             content: PopupContent::Hidden,
             followup_input: String::new(),
+            explain_history: Vec::new(),
+            translation_swapped: false,
         }
     }
 
@@ -348,6 +360,8 @@ impl SnipPopupApp {
         self.popup_cloak_frames = None;
         self.pending_quick_ask_focus = false;
         self.content = PopupContent::Hidden;
+        self.explain_history.clear();
+        self.followup_input.clear();
         self.prefetch.cancel_all();
         window::set_popup_cloaked(true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -541,10 +555,14 @@ impl SnipPopupApp {
         let total = Duration::from_secs(if is_warning { 6 } else { 3 });
         let title = title.into();
         let message = message.into();
-        let h = if is_warning && (message.contains('\n') || message.chars().count() > 48) {
-            80.0
+        let lines = message
+            .lines()
+            .map(|s| s.chars().count().div_ceil(40).max(1))
+            .sum::<usize>();
+        let h = if message.is_empty() {
+            50.0
         } else {
-            TOAST_HEIGHT
+            TOAST_HEIGHT + 18.0 * lines.saturating_sub(1).min(5) as f32
         };
 
         self.present_toast(
@@ -600,6 +618,7 @@ impl SnipPopupApp {
     ) {
         self.abort_active_ask();
         self.invalidate_pending_ocr();
+        self.pinned = false;
         self.content = PopupContent::Toast {
             kind,
             total,
@@ -612,7 +631,7 @@ impl SnipPopupApp {
 
     pub(crate) fn pin_copied_toast_image(&mut self, ctx: &egui::Context) {
         if let PopupContent::Toast {
-            kind: ToastKind::CopiedImage { cropped, .. },
+            kind: ToastKind::Screenshot { cropped, .. },
             ..
         } = &self.content
         {
@@ -622,36 +641,35 @@ impl SnipPopupApp {
         }
     }
 
-    pub(crate) fn save_copied_toast_image(&self) {
+    pub(crate) fn screenshot_action(&mut self, ctx: &egui::Context, command: SnipCommand) {
         if let PopupContent::Toast {
-            kind: ToastKind::CopiedImage { cropped, .. },
+            kind: ToastKind::Screenshot { cropped, .. },
             ..
         } = &self.content
         {
-            let img = Arc::clone(cropped);
-            let ui = self.ui.clone();
-            let save_dir = self.config.save_dir.clone();
-            std::thread::spawn(move || {
-                let (title, message, is_warning) =
-                    match crate::capture::encode_rgba_to_png(img.width, img.height, &img.rgba)
-                        .map_err(|e| e.to_string())
-                        .and_then(|png| {
-                            save::save_png_bytes(save_dir.as_deref(), &png)
-                                .map_err(|e| e.to_string())
-                        }) {
-                        Ok(path) => {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            ("Screenshot saved", name, false)
-                        }
-                        Err(err) => ("Save failed", err, true),
-                    };
-
-                ui.toast(title, message, is_warning);
-            });
+            self.execute_cropped_command(ctx, Arc::clone(cropped), command, 0);
         }
+    }
+
+    fn show_screenshot(
+        &mut self,
+        ctx: &egui::Context,
+        cropped: Arc<CroppedImage>,
+        saved_path: Option<PathBuf>,
+    ) {
+        let anchor = Some(cropped.screen_rect);
+        let thumb = build_toast_thumbnail(ctx, &cropped);
+        self.present_toast(
+            ctx,
+            ToastKind::Screenshot {
+                cropped,
+                thumb,
+                saved_path,
+            },
+            anchor,
+            TOAST_HEIGHT,
+            TOAST_AUTO_DISMISS,
+        );
     }
 
     fn handle_overlay_result(&mut self, ctx: &egui::Context, result: SnipOverlayResult) {
@@ -706,20 +724,7 @@ impl SnipPopupApp {
             &self.ui.slot,
         ) {
             ActionOutcome::None => {}
-            ActionOutcome::CopiedImage(img) => {
-                let anchor = Some(img.screen_rect);
-                let thumb = build_toast_thumbnail(ctx, &img);
-                self.present_toast(
-                    ctx,
-                    ToastKind::CopiedImage {
-                        cropped: img,
-                        thumb,
-                    },
-                    anchor,
-                    TOAST_HEIGHT,
-                    TOAST_AUTO_DISMISS,
-                );
-            }
+            ActionOutcome::CopiedImage(img) => self.show_screenshot(ctx, img, None),
             ActionOutcome::PinImage(img) => {
                 self.pins.add_pin(ctx, img);
             }
@@ -823,6 +828,8 @@ impl SnipPopupApp {
         self.abort_active_ask();
         self.invalidate_pending_ocr();
         self.active_action = action;
+        self.explain_history.clear();
+        self.followup_input.clear();
         match self.dispatch_action(action) {
             ActionAttach::Ready(output) => {
                 let height = self.set_result(output, false);
@@ -864,11 +871,28 @@ impl SnipPopupApp {
             &output,
             !is_streaming && output.primary_text.is_empty(),
         );
+        self.translation_swapped = false;
         self.content = PopupContent::Result {
             output,
             is_streaming,
         };
         height
+    }
+
+    pub(crate) fn swap_translation(&mut self) {
+        if let PopupContent::Result {
+            output,
+            is_streaming: false,
+        } = &mut self.content
+            && self.active_action == SnipAction::Translate
+            && !output.primary_text.is_empty()
+            && let Some(source) = &mut output.original_text
+            && !source.trim().is_empty()
+        {
+            std::mem::swap(&mut output.primary_text, source);
+            self.translation_swapped = !self.translation_swapped;
+            self.copied_at = None;
+        }
     }
 
     fn set_stream_result(
@@ -977,6 +1001,10 @@ impl SnipPopupApp {
                         message,
                         is_warning,
                     } => self.show_or_defer_background_toast(ctx, title, message, is_warning),
+                    ScreenshotSaved { cropped, path } => {
+                        self.show_screenshot(ctx, cropped, Some(path))
+                    }
+                    OpenSettings => self.open_settings(ctx),
                     OpenConfigRequested(path) => window::open_path_in_shell(&path),
                     OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
                     OpenRecordingsFolder => self.open_recordings_folder(ctx),
@@ -1094,7 +1122,11 @@ impl SnipPopupApp {
             .ok()
             .and_then(|raw| AppConfig::from_json_str(&raw).ok())
             .unwrap_or(config);
-        let mut warnings: Vec<_> = toast.into_iter().collect();
+        let reloaded = toast.is_some();
+        let mut warnings: Vec<_> = toast
+            .into_iter()
+            .filter(|msg| msg != "Settings reloaded")
+            .collect();
         if let Err(err) = self.ssh_tunnel.sync(config.ssh_tunnel.as_ref()) {
             log::warn!("SSH tunnel sync failed: {err}");
             warnings.push(format!("SSH proxy error: {err}"));
@@ -1118,16 +1150,14 @@ impl SnipPopupApp {
         if !warnings.is_empty() {
             let msg = warnings.join("\n");
             let lower = msg.to_ascii_lowercase();
-            let is_warning =
-                lower.contains("hotkey") || lower.contains("proxy") || lower.contains("auto-start");
             let title = if lower.contains("hotkey") {
                 "Hotkey Conflict"
-            } else if is_warning {
-                "Config Warning"
             } else {
-                "Config Reloaded"
+                "Some settings didn’t load"
             };
-            self.show_toast(ctx, title, msg, is_warning, None);
+            self.show_or_defer_background_toast(ctx, title.into(), msg, true);
+        } else if reloaded && self.can_show_background_toast_now() {
+            self.show_toast(ctx, "Settings reloaded", "", false, None);
         }
     }
 
@@ -1201,6 +1231,7 @@ impl SnipPopupApp {
         self.process_events(&ctx);
         self.poll_pending_capture(&ctx);
         self.render_overlay_viewport(&ctx);
+        self.render_settings(&ctx);
 
         // Render capture-excluded recording HUD before `!self.visible` early return so the HUD
         // stays live and interactive while the root popup window remains hidden.
@@ -1273,6 +1304,7 @@ impl SnipPopupApp {
         if is_focused {
             self.was_focused = true;
         } else if !is_toast
+            && self.settings.is_none()
             && !self.pinned
             && self.was_focused
             && self.opened_at.elapsed() > FOCUS_GRACE_PERIOD
@@ -1293,12 +1325,12 @@ impl SnipPopupApp {
             let hovered = ctx.input(|i| i.pointer.has_pointer());
             let dt = now.saturating_duration_since(*last_tick);
             *last_tick = now;
-            if !self.pinned && !hovered {
+            if !hovered && !ctx.egui_wants_keyboard_input() {
                 *remaining = remaining.saturating_sub(dt);
                 if remaining.is_zero() {
                     return true;
                 }
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint_after((*remaining).min(Duration::from_millis(150)));
             } else {
                 ctx.request_repaint_after(Duration::from_millis(80));
             }

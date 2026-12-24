@@ -7,8 +7,8 @@ use crate::snip::spotlight::{
 };
 use crate::snip::state::{
     CaptureShape, DragMode, OverlayIntent, OverlayStage, ResizeHandle, ScreenPt,
-    active_monitor_for, hit_test_handle, logical_to_phys, monitor_under_point,
-    phys_rect_to_logical, window_under_point,
+    active_monitor_for, compute_overlay_chrome, hit_test_handle, logical_to_phys,
+    monitor_under_point, phys_rect_to_logical, window_under_point,
 };
 use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
@@ -22,9 +22,6 @@ impl SnipOverlaySession {
         hover_pos: Option<Pos2>,
     ) {
         let bounds = self.window.bounds;
-        self.mode_bar.rect = None;
-        self.record_settings_popover.rect = None;
-        self.record_settings_open = false;
         let sel_logical = phys_rect_to_logical(sel_phys, canvas, bounds);
 
         if self.intent == OverlayIntent::Still {
@@ -47,24 +44,12 @@ impl SnipOverlaySession {
             && sel_phys.bottom() <= active_mon.bottom();
         let border_clip = if fits_single_mon { mon_logical } else { canvas };
 
-        let touches_edge = sel_phys.x <= bounds.x
-            || sel_phys.y <= bounds.y
-            || sel_phys.right() >= bounds.right()
-            || sel_phys.bottom() >= bounds.bottom()
-            || (fits_single_mon
-                && (sel_phys.x <= active_mon.x
-                    || sel_phys.y <= active_mon.y
-                    || sel_phys.right() >= active_mon.right()
-                    || sel_phys.bottom() >= active_mon.bottom()));
+        // Crisp 1px vermilion outline inside the selection bounds (matches preview).
         painter.with_clip_rect(border_clip).rect_stroke(
             sel_logical,
             0.0,
-            Stroke::new(if touches_edge { 2.0 } else { 1.5 }, SEL_ACCENT),
-            if touches_edge {
-                StrokeKind::Inside
-            } else {
-                StrokeKind::Middle
-            },
+            Stroke::new(1.0, SEL_ACCENT),
+            StrokeKind::Inside,
         );
 
         if self.stage.is_adjusting() {
@@ -80,14 +65,21 @@ impl SnipOverlaySession {
             paint_resize_handles(painter, sel_logical, border_clip, active_handle);
         }
 
+        let resizing = matches!(
+            self.stage,
+            OverlayStage::Selecting { .. } | OverlayStage::Adjusting { drag: Some(_), .. }
+        );
+        let chrome = compute_overlay_chrome(Some(sel_logical), mon_logical);
+        paint_selection_size_tag(
+            painter,
+            sel_logical,
+            sel_phys,
+            mon_logical,
+            chrome,
+            resizing,
+        );
+
         if self.intent == OverlayIntent::Still {
-            paint_selection_size_tag(
-                painter,
-                sel_logical,
-                sel_phys,
-                canvas,
-                self.actions_bar.rect,
-            );
             self.render_inline_text_editor(ui.ctx(), canvas, bounds);
         } else {
             self.text_box_rect = None;
@@ -249,34 +241,61 @@ fn paint_resize_handles(
     active_handle: Option<ResizeHandle>,
 ) {
     let clipped = painter.with_clip_rect(clip_bounds);
-    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 105);
-    let glow_col = Color32::from_rgba_unmultiplied(255, 77, 46, 68);
-    let show_h_edges = sel_logical.width() >= 48.0;
-    let show_v_edges = sel_logical.height() >= 48.0;
+    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
+    let show_h_edges = sel_logical.width() >= 76.0;
+    let show_v_edges = sel_logical.height() >= 76.0;
 
     for handle in ResizeHandle::ALL {
         let is_active = active_handle == Some(handle);
-
         match handle {
             ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw => {
-                let outer_r = if is_active { 5.4 } else { 4.4 };
-                let inner_r = if is_active { 3.4 } else { 2.8 };
-                let pad = outer_r + 1.5;
-                let center = clamped_handle_center(handle, sel_logical, clip_bounds, pad, pad);
-                if is_active {
-                    clipped.circle_filled(center, outer_r + 3.0, glow_col);
+                let arm = if is_active { 17.0 } else { 13.0 };
+                let thick = 3.0;
+                let center = clamped_handle_center(handle, sel_logical, clip_bounds, 2.0, 2.0);
+                let (dx, dy) = match handle {
+                    ResizeHandle::Nw => (1.0, 1.0),
+                    ResizeHandle::Ne => (-1.0, 1.0),
+                    ResizeHandle::Se => (-1.0, -1.0),
+                    ResizeHandle::Sw => (1.0, -1.0),
+                    _ => unreachable!(),
+                };
+                let (h_min_x, h_max_x) = if dx > 0.0 {
+                    (center.x - 2.0, center.x - 2.0 + arm)
                 } else {
-                    clipped.circle_filled(center + Vec2::new(0.0, 0.8), outer_r + 1.4, shadow_col);
-                }
-                clipped.circle_filled(center, outer_r, SEL_ACCENT);
-                clipped.circle_filled(center, inner_r, Color32::WHITE);
+                    (center.x + 2.0 - arm, center.x + 2.0)
+                };
+                let (h_min_y, h_max_y) = if dy > 0.0 {
+                    (center.y - 2.0, center.y - 2.0 + thick)
+                } else {
+                    (center.y + 2.0 - thick, center.y + 2.0)
+                };
+                let (v_min_x, v_max_x) = if dx > 0.0 {
+                    (center.x - 2.0, center.x - 2.0 + thick)
+                } else {
+                    (center.x + 2.0 - thick, center.x + 2.0)
+                };
+                let (v_min_y, v_max_y) = if dy > 0.0 {
+                    (center.y - 2.0, center.y - 2.0 + arm)
+                } else {
+                    (center.y + 2.0 - arm, center.y + 2.0)
+                };
+                let h_bar =
+                    Rect::from_min_max(Pos2::new(h_min_x, h_min_y), Pos2::new(h_max_x, h_max_y));
+                let v_bar =
+                    Rect::from_min_max(Pos2::new(v_min_x, v_min_y), Pos2::new(v_max_x, v_max_y));
+                let r = CornerRadius::same(2);
+                clipped.rect_filled(h_bar.expand(0.8), r, shadow_col);
+                clipped.rect_filled(v_bar.expand(0.8), r, shadow_col);
+                clipped.rect_filled(h_bar, r, SEL_ACCENT);
+                clipped.rect_filled(v_bar, r, SEL_ACCENT);
             }
             ResizeHandle::N | ResizeHandle::S | ResizeHandle::E | ResizeHandle::W => {
                 let horiz = matches!(handle, ResizeHandle::N | ResizeHandle::S);
                 if (horiz && !show_h_edges) || (!horiz && !show_v_edges) {
                     continue;
                 }
-                let (long, short) = if is_active { (18.0, 5.6) } else { (14.0, 4.6) };
+                let long = if is_active { 30.0 } else { 20.0 };
+                let short = 3.0;
                 let size = if horiz {
                     Vec2::new(long, short)
                 } else {
@@ -290,17 +309,9 @@ fn paint_resize_handles(
                     size.y * 0.5 + 1.5,
                 );
                 let pill = Rect::from_center_size(center, size);
-                if is_active {
-                    clipped.rect_filled(pill.expand(2.5), CornerRadius::same(5), glow_col);
-                } else {
-                    clipped.rect_filled(
-                        pill.translate(Vec2::new(0.0, 0.8)).expand(1.0),
-                        CornerRadius::same(4),
-                        shadow_col,
-                    );
-                }
-                clipped.rect_filled(pill, CornerRadius::same(3), SEL_ACCENT);
-                clipped.rect_filled(pill.shrink(1.25), CornerRadius::same(2), Color32::WHITE);
+                let r = CornerRadius::same(2);
+                clipped.rect_filled(pill.expand(0.8), r, shadow_col);
+                clipped.rect_filled(pill, r, SEL_ACCENT);
             }
         }
     }

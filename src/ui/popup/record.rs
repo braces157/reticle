@@ -16,11 +16,7 @@ impl SnipPopupApp {
         artifact: RecordArtifact,
     ) {
         let total = Duration::from_secs(8);
-        let h = if artifact.warning.is_some() {
-            76.0
-        } else {
-            TOAST_HEIGHT
-        };
+        let h = TOAST_HEIGHT;
         let thumb = artifact.poster.as_ref().map(|p| {
             ctx.load_texture(
                 "toast-record-thumb",
@@ -81,20 +77,6 @@ impl SnipPopupApp {
         };
         if let Some(path) = path {
             window::open_path_in_shell(&path);
-            self.hide_popup(ctx);
-        }
-    }
-
-    pub(crate) fn reveal_recording_toast_file(&mut self, ctx: &egui::Context) {
-        let path = match &self.content {
-            PopupContent::Toast {
-                kind: ToastKind::RecordingDone { artifact, .. },
-                ..
-            } => Some(artifact.path.clone()),
-            _ => None,
-        };
-        if let Some(path) = path {
-            window::reveal_in_explorer(&path);
             self.hide_popup(ctx);
         }
     }

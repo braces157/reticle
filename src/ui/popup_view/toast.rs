@@ -1,4 +1,6 @@
 use super::*;
+use crate::snip::SnipCommand;
+use crate::ui::window;
 
 pub(crate) fn render_v2_toast(
     app: &mut SnipPopupApp,
@@ -6,501 +8,325 @@ pub(crate) fn render_v2_toast(
     ctx: &egui::Context,
     hovered: bool,
 ) {
-    let mut action = None;
-    let toast_bg = Color32::from_rgb(20, 20, 25);
-
-    egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(toast_bg))
-        .show(ui, |ui| {
-            let full_rect = ui.max_rect();
-            let PopupContent::Toast {
-                kind,
-                total,
-                remaining,
-                ..
-            } = &app.content
-            else {
-                return;
-            };
-
-            let progress = if total.as_secs_f32() > 0.0 {
-                (remaining.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            Frame::new()
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-
-                        match kind {
-                            ToastKind::Ready {
-                                hotkey,
-                                override_print_screen,
-                            } => render_ready(ui, hotkey, *override_print_screen, hovered),
-                            ToastKind::CopiedImage { cropped, thumb } => {
-                                render_copied(ui, cropped, thumb, hovered)
-                            }
-                            ToastKind::RecordingDone { artifact, thumb } => {
-                                render_recording_done(ui, artifact, thumb.as_ref(), hovered)
-                            }
-                            ToastKind::Notice {
-                                title,
-                                message,
-                                is_warning,
-                            } => render_notice(ui, title, message, *is_warning),
-                        }
-                        if hovered {
-                            action = toast_actions(ui, kind);
-                        }
-                    });
-                });
-
-            if !hovered && progress > 0.005 {
-                paint_toast_progress_bar(ui.painter(), full_rect, progress);
-            }
-        });
-
+    let PopupContent::Toast { kind, .. } = &app.content else {
+        return;
+    };
+    let action = egui::CentralPanel::default()
+        .frame(Frame::NONE.fill(theme::BG_WINDOW))
+        .show(ui, |ui| draw_card(ui, kind, hovered))
+        .inner;
     match action {
-        Some(ToastAction::Dismiss) => app.hide_popup(ctx),
-        Some(ToastAction::Pin) => app.pin_copied_toast_image(ctx),
-        Some(ToastAction::Save) => app.save_copied_toast_image(),
-        Some(ToastAction::Snip) => app.trigger_snip_overlay(ctx),
-        Some(ToastAction::CopyRecording) => app.copy_recording_toast_file(ctx),
-        Some(ToastAction::OpenRecording) => app.open_recording_toast_file(ctx),
-        Some(ToastAction::RevealRecording) => app.reveal_recording_toast_file(ctx),
+        Some(Action::Dismiss) => app.hide_popup(ctx),
+        Some(Action::Screenshot(command)) => app.screenshot_action(ctx, command),
+        Some(Action::Pin) => app.pin_copied_toast_image(ctx),
+        Some(Action::CopyRecording) => app.copy_recording_toast_file(ctx),
+        Some(Action::OpenRecording) => app.open_recording_toast_file(ctx),
+        Some(Action::Reveal(path)) => {
+            window::reveal_in_explorer(&path);
+            app.hide_popup(ctx);
+        }
         None => {}
     }
 }
 
-enum ToastAction {
-    Dismiss,
-    Pin,
-    Save,
-    Snip,
-    CopyRecording,
-    OpenRecording,
-    RevealRecording,
-}
-
-fn toast_actions(ui: &mut egui::Ui, kind: &ToastKind) -> Option<ToastAction> {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if !matches!(kind, ToastKind::Notice { .. }) {
-            ui.spacing_mut().item_spacing.x = 2.0;
-        }
-        let dismiss = toast_icon_btn(ui, true, "Dismiss", paint_close_icon);
-        let action = match kind {
-            ToastKind::Ready { .. } => {
-                toast_icon_btn(ui, false, "New snip", paint_area_icon).then_some(ToastAction::Snip)
-            }
-            ToastKind::CopiedImage { .. } => {
-                let save = toast_icon_btn(ui, false, "Save PNG", paint_download_icon);
-                let pin = toast_icon_btn(ui, false, "Pin to screen", paint_pin_icon);
-                let snip = toast_icon_btn(ui, false, "New snip", paint_highlight_tool_icon);
-                pin.then_some(ToastAction::Pin)
-                    .or(save.then_some(ToastAction::Save))
-                    .or(snip.then_some(ToastAction::Snip))
-            }
-            ToastKind::RecordingDone { .. } => {
-                let reveal = toast_icon_btn(ui, false, "Show in folder", paint_folder_icon);
-                let open = toast_icon_btn(ui, false, "Open video", paint_play_icon);
-                let copy = toast_icon_btn(ui, false, "Copy file", paint_copy_icon);
-                copy.then_some(ToastAction::CopyRecording)
-                    .or(open.then_some(ToastAction::OpenRecording))
-                    .or(reveal.then_some(ToastAction::RevealRecording))
-            }
-            ToastKind::Notice { .. } => None,
-        };
-        dismiss.then_some(ToastAction::Dismiss).or(action)
-    })
-    .inner
-}
-
-fn render_ready(ui: &mut egui::Ui, hotkey: &str, override_print_screen: bool, hovered: bool) {
-    paint_ready_toast_badge(ui);
-
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("Reticle is ready")
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
-        if hovered {
-            ui.label(
-                RichText::new("Running in system tray")
-                    .size(12.0)
-                    .color(theme::TEXT_MUTED),
-            );
-        } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("Press").size(12.0).color(theme::TEXT_MUTED));
-                let pretty_hk = hotkey.replace('+', " ");
-                paint_kbd_chip(ui, &pretty_hk);
-                if override_print_screen && !crate::hotkey::is_bare_print_screen_spec(hotkey) {
-                    ui.label(RichText::new("or").size(12.0).color(theme::TEXT_MUTED));
-                    paint_kbd_chip(ui, "PrtSc");
-                }
-                ui.label(RichText::new("to snip").size(12.0).color(theme::TEXT_MUTED));
-            });
-        }
-    });
-}
-
-fn render_copied(
-    ui: &mut egui::Ui,
-    cropped: &crate::capture::CroppedImage,
-    thumb: &egui::TextureHandle,
-    hovered: bool,
-) {
-    paint_image_toast_thumb(ui, thumb);
-
-    let suffix = if hovered { "" } else { " ·" };
-    let dims = format!("{} × {}{suffix}", cropped.width, cropped.height);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new("Copied to clipboard")
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
-        if hovered {
-            ui.label(RichText::new(dims).size(12.0).color(theme::TEXT_MUTED));
-        } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new(dims).size(12.0).color(theme::TEXT_MUTED));
-                paint_kbd_chip(ui, "Ctrl V");
-                ui.label(
-                    RichText::new("to paste")
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
-            });
-        }
-    });
-}
-
-fn render_recording_done(
-    ui: &mut egui::Ui,
-    artifact: &crate::record::RecordArtifact,
-    thumb: Option<&egui::TextureHandle>,
-    hovered: bool,
-) {
-    paint_recording_toast_badge(ui, thumb, artifact.warning.is_some());
-
-    let secs = artifact.duration.as_secs();
-    let dur = format!("{:02}:{:02}", secs / 60, secs % 60);
-    let size_str = format_file_size(artifact.size_bytes);
-    let meta = format!(
-        "{dur} · {size_str} · {}×{}",
-        artifact.width, artifact.height
+fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Action> {
+    let ctx = ui.ctx().clone();
+    let rect = ui.max_rect();
+    let media = matches!(
+        kind,
+        ToastKind::Screenshot { .. } | ToastKind::RecordingDone { .. }
     );
-    let title = if artifact.copied_to_clipboard {
-        "Recording copied"
+    let origin = if media {
+        Pos2::new(rect.left() + 12., rect.center().y - 23.)
     } else {
-        "Recording saved"
+        rect.min + Vec2::splat(16.)
+    };
+    let visual = Rect::from_min_size(
+        origin,
+        if media {
+            Vec2::new(74., 46.)
+        } else {
+            Vec2::splat(18.)
+        },
+    );
+    let mut warning = false;
+    let (title, summary) = match kind {
+        ToastKind::Ready {
+            hotkey,
+            override_print_screen,
+        } => {
+            let logo = crate::ui::brand::header_mark_texture(ui.ctx());
+            egui::Image::new(&logo).paint_at(ui, visual);
+            let also =
+                if *override_print_screen && !crate::hotkey::is_bare_print_screen_spec(hotkey) {
+                    " or PrtSc"
+                } else {
+                    ""
+                };
+            ("Reticle is ready", format!("Press {hotkey}{also} to snip"))
+        }
+        ToastKind::Notice {
+            title,
+            message,
+            is_warning,
+        } => {
+            paint_status(ui.painter(), visual.center(), *is_warning);
+            (title.as_str(), message.clone())
+        }
+        ToastKind::Screenshot {
+            cropped,
+            thumb,
+            saved_path,
+        } => {
+            paint_thumbnail(ui, visual, Some(thumb), false);
+            if let Some(path) = saved_path {
+                (
+                    "Screenshot saved",
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                (
+                    "Copied to clipboard",
+                    format!("{} × {}", cropped.width, cropped.height),
+                )
+            }
+        }
+        ToastKind::RecordingDone { artifact, thumb } => {
+            paint_thumbnail(ui, visual, thumb.as_ref(), true);
+            let title = if artifact.copied_to_clipboard {
+                "Recording copied"
+            } else {
+                "Recording saved"
+            };
+            let secs = artifact.duration.as_secs();
+            warning = artifact.warning.is_some();
+            (
+                title,
+                artifact.warning.clone().unwrap_or_else(|| {
+                    format!(
+                        "{:02}:{:02} · {}",
+                        secs / 60,
+                        secs % 60,
+                        format_file_size(artifact.size_bytes)
+                    )
+                }),
+            )
+        }
     };
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new(title)
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
-        if hovered || !artifact.copied_to_clipboard {
-            ui.label(RichText::new(&meta).size(12.0).color(theme::TEXT_MUTED));
+    let show =
+        hovered || ctx.egui_wants_keyboard_input() || ctx.input(|i| i.key_pressed(egui::Key::Tab));
+    let extra =
+        matches!(kind, ToastKind::RecordingDone { artifact, .. } if !artifact.copied_to_clipboard);
+    let right = rect.right()
+        - if extra {
+            122.
+        } else if media {
+            94.
         } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    RichText::new(format!("{dur} · {size_str} ·"))
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
-                paint_kbd_chip(ui, "Ctrl V");
-                ui.label(
-                    RichText::new("to paste")
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
-            });
-        }
-        if let Some(ref warn) = artifact.warning {
-            ui.label(
-                RichText::new(warn)
-                    .size(11.0)
-                    .color(Color32::from_rgb(245, 194, 107)),
-            );
-        }
-    });
-}
-
-fn format_file_size(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    const KIB: f64 = 1024.0;
-    if bytes as f64 >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB)
+            42.
+        };
+    let top = if media {
+        rect.center().y
+            - (ui.text_style_height(&egui::TextStyle::Body)
+                + ui.text_style_height(&egui::TextStyle::Small)
+                + 2.)
+                * 0.5
     } else {
-        format!("{:.0} KB", (bytes as f64 / KIB).max(1.0))
+        rect.top() + 16.
+    };
+    let start = Pos2::new(visual.right() + 12., top);
+    let words = Rect::from_min_max(start, Pos2::new(right, rect.bottom() - 6.));
+    let mut text = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(words)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    text.spacing_mut().item_spacing.y = 2.;
+    text.add(egui::Label::new(RichText::new(title).size(13.).strong()).truncate())
+        .on_hover_text(title);
+    if !summary.is_empty() {
+        let color = if warning {
+            theme::WARN_TEXT
+        } else {
+            theme::TEXT_TERTIARY
+        };
+        if media {
+            text.add(egui::Label::new(RichText::new(&summary).size(12.).color(color)).truncate())
+                .on_hover_text(&summary);
+        } else {
+            ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(&mut text, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&summary).size(12.).color(color)).wrap());
+                });
+        }
     }
+    if !show {
+        return None;
+    }
+    let actions_rect = Rect::from_min_max(
+        Pos2::new(
+            right,
+            if media {
+                rect.center().y - 14.
+            } else {
+                rect.top() + 11.
+            },
+        ),
+        Pos2::new(
+            rect.right() - 10.,
+            if media {
+                rect.center().y + 14.
+            } else {
+                rect.top() + 39.
+            },
+        ),
+    );
+    let mut actions = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(actions_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    actions.spacing_mut().item_spacing.x = 0.;
+    if icon_button(&mut actions, "Dismiss", paint_close_icon) {
+        return Some(Action::Dismiss);
+    }
+    match kind {
+        ToastKind::Screenshot {
+            saved_path: None, ..
+        } => {
+            if icon_button(&mut actions, "Save PNG", paint_download_icon) {
+                return Some(Action::Screenshot(SnipCommand::SavePng));
+            }
+            if icon_button(&mut actions, "Pin to screen", paint_pin_icon) {
+                return Some(Action::Pin);
+            }
+        }
+        ToastKind::Screenshot {
+            saved_path: Some(path),
+            ..
+        } => {
+            if icon_button(&mut actions, "Show in folder", paint_folder_icon) {
+                return Some(Action::Reveal(path.clone()));
+            }
+            if icon_button(&mut actions, "Copy image", paint_copy_icon) {
+                return Some(Action::Screenshot(SnipCommand::CopyImage));
+            }
+        }
+        ToastKind::RecordingDone { artifact, .. } => {
+            if icon_button(&mut actions, "Show in folder", paint_folder_icon) {
+                return Some(Action::Reveal(artifact.path.clone()));
+            }
+            if icon_button(&mut actions, "Open video", paint_play_icon) {
+                return Some(Action::OpenRecording);
+            }
+            if !artifact.copied_to_clipboard
+                && icon_button(&mut actions, "Copy file", paint_copy_icon)
+            {
+                return Some(Action::CopyRecording);
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
-fn paint_recording_toast_badge(
-    ui: &mut egui::Ui,
-    thumb: Option<&egui::TextureHandle>,
-    has_warning: bool,
-) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+enum Action {
+    Dismiss,
+    Screenshot(SnipCommand),
+    Pin,
+    CopyRecording,
+    OpenRecording,
+    Reveal(std::path::PathBuf),
+}
+
+fn paint_thumbnail(ui: &egui::Ui, rect: Rect, thumb: Option<&egui::TextureHandle>, video: bool) {
     let p = ui.painter();
-    let r = CornerRadius::same(theme::RADIUS_MD);
-    p.rect_filled(rect, r, Color32::from_rgb(24, 24, 30));
+    p.rect_filled(rect, 6, theme::BG_CARD);
     if let Some(tex) = thumb {
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        p.image(tex.id(), rect.shrink(1.0), uv, Color32::WHITE);
-        // Subtle dark scrim + mini play mark so the thumbnail immediately reads as a video frame.
-        p.circle_filled(rect.center(), 9.0, Color32::from_black_alpha(135));
-        let c = rect.center();
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                Pos2::new(c.x - 2.6, c.y - 4.0),
-                Pos2::new(c.x - 2.6, c.y + 4.0),
-                Pos2::new(c.x + 4.2, c.y),
-            ],
-            Color32::from_white_alpha(235),
-            Stroke::NONE,
-        ));
-    } else {
-        paint_video_icon(p, rect.center(), Color32::from_rgb(255, 77, 46));
+        let size = tex.size_vec2();
+        let scale = (rect.width() / size.x).max(rect.height() / size.y);
+        let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), rect.size() / (size * scale));
+        egui::Image::new(tex)
+            .uv(uv)
+            .corner_radius(6)
+            .paint_at(ui, rect);
     }
     p.rect_stroke(
         rect,
-        r,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        6,
+        Stroke::new(1., Color32::from_white_alpha(31)),
         StrokeKind::Inside,
     );
-    if has_warning {
-        let badge = Pos2::new(rect.max.x - 5.0, rect.max.y - 5.0);
-        p.circle_filled(badge, 6.0, Color32::from_rgb(245, 194, 107));
+    if video {
+        p.circle_filled(rect.center(), 11., Color32::from_black_alpha(200));
+        paint_play_icon(p, rect.center(), Color32::WHITE);
+    }
+}
+
+fn paint_status(p: &egui::Painter, c: Pos2, warning: bool) {
+    let point = |x, y| c + Vec2::new(x, y);
+    if warning {
+        let stroke = Stroke::new(1.5, theme::WARN_TEXT);
+        p.add(egui::Shape::closed_line(
+            vec![point(-8., 6.), point(0., -8.), point(8., 6.)],
+            stroke,
+        ));
+        p.line_segment([point(0., -2.), point(0., 1.)], stroke);
+        p.circle_filled(point(0., 3.5), 0.9, theme::WARN_TEXT);
     } else {
-        paint_toast_ok_badge(p, rect);
+        p.add(egui::Shape::line(
+            vec![point(-6., 0.), point(-2., 4.), point(6., -4.)],
+            Stroke::new(1.6, theme::OK_EMERALD),
+        ));
+    }
+}
+
+fn icon_button(ui: &mut egui::Ui, label: &str, paint: fn(&egui::Painter, Pos2, Color32)) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
+    let active = response.hovered() || response.has_focus();
+    if active {
+        ui.painter()
+            .rect_filled(rect, 7, theme::BG_OVERLAY_BTN_HOVER);
+    }
+    paint(
+        ui.painter(),
+        rect.center(),
+        if active {
+            Color32::WHITE
+        } else {
+            theme::TEXT_TERTIARY
+        },
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1048576.)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024).max(1))
     }
 }
 
 fn paint_folder_icon(p: &egui::Painter, c: Pos2, color: Color32) {
-    let st = Stroke::new(1.4, color);
-    let body = Rect::from_center_size(c + Vec2::new(0.0, 1.5), Vec2::new(13.0, 9.0));
-    p.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
-    p.line_segment(
-        [
-            Pos2::new(body.min.x + 1.0, body.min.y),
-            Pos2::new(body.min.x + 3.0, body.min.y - 2.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            Pos2::new(body.min.x + 3.0, body.min.y - 2.5),
-            Pos2::new(body.min.x + 6.5, body.min.y - 2.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            Pos2::new(body.min.x + 6.5, body.min.y - 2.5),
-            Pos2::new(body.min.x + 8.0, body.min.y),
-        ],
-        st,
-    );
-}
-
-fn render_notice(ui: &mut egui::Ui, title: &str, message: &str, is_warning: bool) {
-    paint_notice_toast_badge(ui, is_warning);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(
-            RichText::new(title)
-                .size(13.5)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
-        ui.add(egui::Label::new(RichText::new(message).size(12.0).color(theme::TEXT_MUTED)).wrap());
-    });
-}
-
-fn paint_ready_toast_badge(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-    let p = ui.painter();
-    let r = CornerRadius::same(theme::RADIUS_MD);
-    p.rect_filled(rect, r, Color32::from_rgb(24, 24, 31));
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-        StrokeKind::Inside,
-    );
-    let tex = crate::ui::brand::header_mark_texture(ui.ctx());
-    let logo_rect = Rect::from_center_size(rect.center(), Vec2::splat(22.0));
-    p.image(
-        tex.id(),
-        logo_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
-    paint_toast_ok_badge(p, rect);
-}
-
-fn paint_image_toast_thumb(ui: &mut egui::Ui, thumb: &egui::TextureHandle) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-    let p = ui.painter();
-    let r = CornerRadius::same(theme::RADIUS_MD);
-    p.rect_filled(rect, r, Color32::from_rgb(24, 26, 36));
-    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    let inner = rect.shrink(1.0);
-    p.image(thumb.id(), inner, uv, Color32::WHITE);
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-        StrokeKind::Inside,
-    );
-    paint_toast_ok_badge(p, rect);
-}
-
-fn paint_notice_toast_badge(ui: &mut egui::Ui, is_warning: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-    let p = ui.painter();
-    let r = CornerRadius::same(theme::RADIUS_MD);
-    let c = rect.center();
-    if is_warning {
-        p.rect_filled(rect, r, theme::WARN_ICON_BG);
-        p.rect_stroke(
-            rect,
-            r,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(224, 154, 18, 72)),
-            StrokeKind::Inside,
-        );
-        p.line_segment(
-            [Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 1.0)],
-            Stroke::new(2.0, theme::WARN_TEXT),
-        );
-        p.circle_filled(Pos2::new(c.x, c.y + 5.0), 1.3, theme::WARN_TEXT);
-    } else {
-        p.rect_filled(rect, r, theme::OK_EMERALD_BG);
-        p.rect_stroke(
-            rect,
-            r,
-            Stroke::new(1.0, theme::OK_EMERALD_BORDER),
-            StrokeKind::Inside,
-        );
-        let s = Stroke::new(2.0, theme::OK_EMERALD);
-        p.line_segment(
-            [
-                Pos2::new(c.x - 4.5, c.y + 0.5),
-                Pos2::new(c.x - 1.0, c.y + 4.0),
-            ],
-            s,
-        );
-        p.line_segment(
-            [
-                Pos2::new(c.x - 1.0, c.y + 4.0),
-                Pos2::new(c.x + 5.2, c.y - 3.6),
-            ],
-            s,
-        );
-    }
-}
-
-fn paint_toast_ok_badge(p: &egui::Painter, thumb: Rect) {
-    let c = Pos2::new(thumb.right() - 7.0, thumb.bottom() - 7.0);
-    p.circle_filled(c, 10.0, Color32::from_rgb(20, 20, 25));
-    p.circle_filled(c, 8.0, theme::OK_EMERALD);
-    let s = Stroke::new(2.0, Color32::from_rgb(6, 33, 15));
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.2, c.y + 0.2),
-            Pos2::new(c.x - 0.8, c.y + 2.6),
-        ],
-        s,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 0.8, c.y + 2.6),
-            Pos2::new(c.x + 3.4, c.y - 2.2),
-        ],
-        s,
-    );
-}
-
-fn paint_kbd_chip(ui: &mut egui::Ui, label: &str) {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::monospace(10.5),
-        theme::TEXT_TERTIARY,
-    );
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 8.0, 17.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(
-        rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 15),
-    );
-    p.galley(
-        Pos2::new(rect.left() + 4.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        theme::TEXT_TERTIARY,
-    );
-}
-
-fn toast_icon_btn(
-    ui: &mut egui::Ui,
-    muted: bool,
-    tooltip: &str,
-    paint_icon: fn(&egui::Painter, Pos2, Color32),
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    if hovered {
-        p.rect_filled(
-            rect,
-            CornerRadius::same(theme::RADIUS_MD),
-            theme::BG_OVERLAY_BTN_ON,
-        );
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let fg = if hovered {
-        Color32::WHITE
-    } else if muted {
-        theme::TEXT_MUTED
-    } else {
-        Color32::from_rgb(212, 212, 216)
-    };
-    paint_icon(p, rect.center(), fg);
-    resp.on_hover_text(tooltip).clicked()
-}
-
-fn paint_toast_progress_bar(p: &egui::Painter, full_rect: Rect, progress: f32) {
-    let x0 = full_rect.left();
-    let x1 = x0 + full_rect.width() * progress;
-    let y0 = full_rect.bottom() - 2.0;
-    let y1 = full_rect.bottom();
-    let left_col = Color32::TRANSPARENT;
-    let right_col = Color32::from_rgba_unmultiplied(255, 77, 46, 178);
-    let mut mesh = egui::Mesh::default();
-    let v0 = mesh.vertices.len() as u32;
-    mesh.colored_vertex(Pos2::new(x0, y0), left_col);
-    mesh.colored_vertex(Pos2::new(x1, y0), right_col);
-    mesh.colored_vertex(Pos2::new(x1, y1), right_col);
-    mesh.colored_vertex(Pos2::new(x0, y1), left_col);
-    mesh.add_triangle(v0, v0 + 1, v0 + 2);
-    mesh.add_triangle(v0, v0 + 2, v0 + 3);
-    p.add(egui::Shape::mesh(mesh));
+    let pts = [
+        (-7., -5.),
+        (-2., -5.),
+        (0., -3.),
+        (7., -3.),
+        (7., 5.),
+        (-7., 5.),
+    ];
+    p.add(egui::Shape::closed_line(
+        pts.map(|(x, y)| c + Vec2::new(x, y)).to_vec(),
+        Stroke::new(1.3, color),
+    ));
 }

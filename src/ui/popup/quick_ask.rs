@@ -269,29 +269,39 @@ impl SnipPopupApp {
 
     pub(crate) fn submit_explain_followup(&mut self, ctx: &egui::Context) {
         let question = self.followup_input.trim().to_string();
-        if question.is_empty() {
+        if question.is_empty() || self.content.is_streaming() {
             return;
         }
         let Some((crop, doc_revision)) = self.last_crop.clone() else {
             return;
         };
-        self.followup_input.clear();
-
         if !self.config.has_byok_key() {
-            self.show_toast(
-                ctx,
-                "BYOK API Key Required",
-                "Configure a Gemini or OpenAI-compatible API key in config.json to ask follow-up questions.",
-                true,
-                Some(crop.screen_rect),
-            );
+            self.open_ai_settings(ctx);
             return;
         }
-
-        let previous = match &self.content {
-            PopupContent::Result { output, .. } => output.primary_text.as_str(),
-            _ => "",
+        let PopupContent::Result { output, .. } = &self.content else {
+            return;
         };
+        self.followup_input.clear();
+        self.explain_history.push(AskTurn {
+            role: AskRole::Assistant,
+            text: output.primary_text.clone(),
+            attachment: None,
+        });
+        let previous = self
+            .explain_history
+            .iter()
+            .map(|turn| match turn.role {
+                AskRole::User => format!("Question: {}", turn.text),
+                AskRole::Assistant => format!("Answer: {}", turn.text),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.explain_history.push(AskTurn {
+            role: AskRole::User,
+            text: question.clone(),
+            attachment: None,
+        });
         let target_lang = self.config.normalized_target_language();
         let prompt = format!(
             "You are a sharp senior software engineer answering a follow-up question in `{target_lang}` using concise GitHub-flavored Markdown about this code screenshot.\n\n\
@@ -299,12 +309,11 @@ impl SnipPopupApp {
              Follow-up question: {question}\n\n\
              Answer directly and concisely with inline `code` and short bullets or code snippets as needed."
         );
+        let label = output.provider_label.clone();
         self.abort_active_ask();
         let req_id = self.request_id;
         self.active_action = SnipAction::ExplainCode;
-        self.content = PopupContent::Loading {
-            action: SnipAction::ExplainCode,
-        };
+        self.set_stream_result(SnipAction::ExplainCode, label, String::new());
 
         let provider = ByokAiProvider::new(self.http.clone(), self.config.ai_provider.clone());
         let provider_label = provider.label();
@@ -432,10 +441,7 @@ impl SnipPopupApp {
 
         if !self.config.has_byok_key() {
             if let PopupContent::QuickAsk(state) = &mut self.content {
-                state.error = Some(
-                    "Quick AI Ask requires a Gemini or OpenAI-compatible API key in config.json."
-                        .to_string(),
-                );
+                state.error = Some("Add an API key in Settings to use Ask.".to_string());
                 state.needs_input_focus = true;
             }
             ctx.request_repaint();

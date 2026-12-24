@@ -1,13 +1,13 @@
-use crate::capture::{encode_rgba_to_png, CroppedImage};
+use crate::capture::{CroppedImage, encode_rgba_to_png};
 use crate::clipboard;
 use crate::config::AppConfig;
 use crate::ocr;
 use crate::providers::SnipAction;
-use crate::snip::save;
 use crate::snip::SnipCommand;
-use crate::ui::{wake_ui, EguiContextSlot, UiEvent};
-use std::sync::mpsc::Sender;
+use crate::snip::save;
+use crate::ui::{EguiContextSlot, UiEvent, wake_ui};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 pub enum ActionOutcome {
     None,
@@ -53,31 +53,19 @@ pub fn execute_snip_command(
             let tx = ui_tx.clone();
             let slot = Arc::clone(egui_slot);
             std::thread::spawn(move || {
-                let (title, message, is_warning) =
-                    match encode_rgba_to_png(cropped.width, cropped.height, &cropped.rgba)
-                        .map_err(|e| e.to_string())
-                        .and_then(|png| {
-                            save::save_png_bytes(save_dir.as_deref(), &png)
-                                .map_err(|e| e.to_string())
-                        }) {
-                        Ok(path) => {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            let folder = path
-                                .parent()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
-                            ("Screenshot Saved", format!("{name}\n{folder}"), false)
-                        }
-                        Err(err) => ("Save Failed", err, true),
-                    };
-                let _ = tx.send(UiEvent::ShowToast {
-                    title: title.to_string(),
-                    message,
-                    is_warning,
-                });
+                let event = match encode_rgba_to_png(cropped.width, cropped.height, &cropped.rgba)
+                    .map_err(|e| e.to_string())
+                    .and_then(|png| {
+                        save::save_png_bytes(save_dir.as_deref(), &png).map_err(|e| e.to_string())
+                    }) {
+                    Ok(path) => UiEvent::ScreenshotSaved { cropped, path },
+                    Err(message) => UiEvent::ShowToast {
+                        title: "Couldn’t save screenshot".into(),
+                        message,
+                        is_warning: true,
+                    },
+                };
+                let _ = tx.send(event);
                 wake_ui(&slot);
             });
             ActionOutcome::None

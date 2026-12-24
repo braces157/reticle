@@ -1,8 +1,8 @@
 use crate::capture::ScreenRect;
 use crate::record::types::{HudSnapshot, RecordControl, RecordPhase};
 use crate::snip::toolbar::{
-    paint_close_icon, paint_mic_icon, paint_mic_muted_icon, paint_pause_icon, paint_play_icon,
-    paint_speaker_icon, paint_speaker_muted_icon, paint_stop_icon,
+    paint_mic_icon, paint_mic_muted_icon, paint_pause_icon, paint_play_icon, paint_speaker_icon,
+    paint_speaker_muted_icon, paint_stop_icon,
 };
 use crate::ui::theme;
 use crate::ui::window;
@@ -16,10 +16,28 @@ use std::time::{Duration, Instant};
 
 pub const RECORD_HUD_TITLE: &str = "ReticleRecordHud";
 
-const DEFAULT_HUD_SIZE: Vec2 = Vec2::new(280.0, 44.0);
+const DEFAULT_HUD_SIZE: Vec2 = Vec2::new(307.0, 40.0);
 const DISCARD_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 const QUICK_DISCARD_THRESHOLD_MS: u64 = 2000;
 const HUD_EXCLUDE_TIMEOUT: Duration = Duration::from_millis(1200);
+const HUD_CONTROL_HEIGHT: f32 = 32.0;
+const HUD_FRAME_MARGIN: i8 = 3;
+const HUD_FRAME_STROKE: f32 = 1.0;
+
+const SURFACE_BG: Color32 = theme::BG_WINDOW;
+const SURFACE_BORDER: Color32 = theme::BORDER_SUBTLE;
+const SEP_COLOR: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26); // rgba(255,255,255,.10)
+const IB_FG: Color32 = Color32::from_rgb(212, 212, 216); // #d4d4d8
+const IB_HOVER_BG: Color32 = theme::BG_OVERLAY_BTN_HOVER;
+const IB_ON_BG: Color32 = theme::BG_OVERLAY_BTN_ON;
+const IB_ON_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 42);
+const IB_DISABLED_FG: Color32 = theme::TEXT_DISABLED;
+const SEC_BTN_BG: Color32 = theme::BORDER_HAIRLINE;
+const SEC_BTN_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26); // rgba(255,255,255,.10)
+const AMBER_PAUSED: Color32 = theme::WARN_TEXT;
+const RECORD_BTN_HOVER: Color32 = Color32::from_rgb(255, 99, 71); // #ff6347
+const RECORD_BTN_ACTIVE: Color32 = Color32::from_rgb(230, 66, 37);
+const LIVE_PULSE_PERIOD_SECS: f64 = 1.4;
 
 struct HudRuntimeState {
     dwm_styled: bool,
@@ -29,6 +47,7 @@ struct HudRuntimeState {
     shown_at: Option<Instant>,
     discard_confirm_until: Option<Instant>,
     initial_pos: Pos2,
+    anchor: Option<(ScreenRect, ScreenRect, f32)>,
     last_size: Vec2,
 }
 
@@ -61,6 +80,7 @@ impl RecordHudViewport {
                 shown_at: None,
                 discard_confirm_until: None,
                 initial_pos: Pos2::new(24.0, 24.0),
+                anchor: None,
                 last_size: DEFAULT_HUD_SIZE,
             })),
         }
@@ -87,6 +107,7 @@ impl RecordHudViewport {
             st.shown_at = Some(Instant::now());
             st.discard_confirm_until = None;
             st.initial_pos = initial_pos;
+            st.anchor = Some((target_bounds, monitor_bounds, ppp));
             st.last_size = DEFAULT_HUD_SIZE;
         }
         self.pending_controls
@@ -152,7 +173,12 @@ impl RecordHudViewport {
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
             }
-            (st.initial_pos, st.last_size, st.revealed, st.permanently_hidden)
+            (
+                st.initial_pos,
+                st.last_size,
+                st.revealed,
+                st.permanently_hidden,
+            )
         };
 
         if permanently_hidden {
@@ -182,10 +208,7 @@ impl RecordHudViewport {
 
             let vals = snapshot.load();
             let now = Instant::now();
-            if st
-                .discard_confirm_until
-                .is_some_and(|until| now >= until)
-            {
+            if st.discard_confirm_until.is_some_and(|until| now >= until) {
                 st.discard_confirm_until = None;
             }
             let discard_confirming = st.discard_confirm_until.is_some();
@@ -193,192 +216,218 @@ impl RecordHudViewport {
             let mut pushed: Vec<RecordControl> = Vec::new();
             let mut next_discard_confirm = st.discard_confirm_until;
 
-            let panel_resp = egui::CentralPanel::default()
-                .frame(hud_frame())
-                .show(ui, |ui| {
-                    let bg_rect = ui.max_rect();
-                    let drag_resp = ui.interact(
-                        bg_rect,
-                        Id::unique("reticle-record-hud-drag"),
-                        Sense::drag(),
-                    );
+            let frame = hud_frame();
+            let frame_overhead = frame.total_margin().sum();
 
-                    let inner_resp = ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+            let panel_resp = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                let bg_rect = ui.max_rect();
+                let drag_resp = ui.interact(
+                    bg_rect,
+                    Id::unique("reticle-record-hud-drag"),
+                    Sense::drag(),
+                );
 
-                        let pulse =
-                            0.55 + 0.45 * ((vp_ctx.input(|i| i.time) * 5.0).sin() as f32);
+                let mut is_paused_phase = false;
+                let inner_resp = ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
 
-                        match vals.phase {
-                            RecordPhase::Countdown => {
-                                paint_status_dot(ui, theme::ACCENT_PICK, pulse);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Starting in {}s",
-                                        vals.countdown_remaining_secs
-                                    ))
-                                    .size(12.5)
-                                    .color(theme::TEXT_PRIMARY),
-                                );
-                                hud_divider(ui);
-                                if hud_text_btn(ui, "Cancel", false, "Cancel recording") {
-                                    pushed.push(RecordControl::Discard);
-                                }
+                    let pulse = live_dot_pulse(vp_ctx.input(|i| i.time));
+
+                    match vals.phase {
+                        RecordPhase::Countdown => {
+                            paint_status_dot(ui, theme::ACCENT_PICK, pulse);
+                            hud_status_text(
+                                ui,
+                                &format!("Starting in {}s", vals.countdown_remaining_secs),
+                                FontId::proportional(13.0),
+                                theme::TEXT_PRIMARY,
+                                6.0,
+                                6.0,
+                            );
+                            hud_divider(ui);
+                            if hud_text_btn(ui, "Cancel", false, "Cancel recording") {
+                                pushed.push(RecordControl::Discard);
                             }
-                            RecordPhase::Starting => {
-                                paint_status_dot(ui, theme::ACCENT_PICK, pulse);
-                                ui.label(
-                                    egui::RichText::new("Starting…")
-                                        .size(12.5)
-                                        .color(theme::TEXT_PRIMARY),
-                                );
-                                hud_divider(ui);
-                                if hud_text_btn(ui, "Cancel", false, "Cancel recording") {
-                                    pushed.push(RecordControl::Discard);
-                                }
-                            }
-                            RecordPhase::Recording | RecordPhase::Paused => {
-                                let is_paused = vals.phase == RecordPhase::Paused;
-                                let (dot_col, dot_alpha) = if is_paused {
-                                    (theme::WARN_TEXT, 1.0)
-                                } else {
-                                    (theme::ACCENT_PICK, pulse)
-                                };
-                                paint_status_dot(ui, dot_col, dot_alpha);
-
-                                let timer_text = format_elapsed_mm_ss(vals.elapsed_ms);
-                                ui.label(
-                                    egui::RichText::new(timer_text)
-                                        .font(FontId::monospace(12.5))
-                                        .color(if is_paused {
-                                            theme::WARN_TEXT
-                                        } else {
-                                            theme::TEXT_PRIMARY
-                                        }),
-                                );
-
-                                hud_divider(ui);
-
-                                if hud_icon_btn(
-                                    ui,
-                                    true,
-                                    false,
-                                    if is_paused {
-                                        "Resume recording"
-                                    } else {
-                                        "Pause recording"
-                                    },
-                                    if is_paused {
-                                        paint_play_icon
-                                    } else {
-                                        paint_pause_icon
-                                    },
-                                ) {
-                                    pushed.push(RecordControl::TogglePause);
-                                }
-
-                                let sys_live =
-                                    vals.system_audio_available && !vals.system_audio_muted;
-                                if hud_icon_btn(
-                                    ui,
-                                    vals.system_audio_available,
-                                    false,
-                                    if !vals.system_audio_available {
-                                        "System audio unavailable"
-                                    } else if vals.system_audio_muted {
-                                        "Unmute system audio"
-                                    } else {
-                                        "Mute system audio"
-                                    },
-                                    if sys_live {
-                                        paint_speaker_icon
-                                    } else {
-                                        paint_speaker_muted_icon
-                                    },
-                                ) {
-                                    pushed.push(RecordControl::ToggleSystemMute);
-                                }
-
-                                let mic_live = vals.mic_available && !vals.mic_muted;
-                                if hud_icon_btn(
-                                    ui,
-                                    vals.mic_available,
-                                    mic_live,
-                                    if !vals.mic_available {
-                                        "Microphone unavailable"
-                                    } else if vals.mic_muted {
-                                        "Unmute microphone"
-                                    } else {
-                                        "Mute microphone"
-                                    },
-                                    if mic_live {
-                                        paint_mic_icon
-                                    } else {
-                                        paint_mic_muted_icon
-                                    },
-                                ) {
-                                    pushed.push(RecordControl::ToggleMicMute);
-                                }
-
-                                hud_divider(ui);
-
-                                if hud_stop_btn(ui) {
-                                    pushed.push(RecordControl::Stop);
-                                }
-
-                                if discard_confirming {
-                                    if hud_text_btn(
-                                        ui,
-                                        "Discard?",
-                                        true,
-                                        "Click again to discard this recording",
-                                    ) {
-                                        next_discard_confirm = None;
-                                        pushed.push(RecordControl::Discard);
-                                    }
-                                } else if hud_icon_btn(
-                                    ui,
-                                    true,
-                                    false,
-                                    "Discard recording",
-                                    paint_close_icon,
-                                ) {
-                                    if vals.elapsed_ms < QUICK_DISCARD_THRESHOLD_MS {
-                                        pushed.push(RecordControl::Discard);
-                                    } else {
-                                        next_discard_confirm =
-                                            Some(Instant::now() + DISCARD_CONFIRM_TIMEOUT);
-                                    }
-                                }
-                            }
-                            RecordPhase::Finalizing => {
-                                paint_status_dot(ui, theme::TEXT_TERTIARY, pulse);
-                                ui.label(
-                                    egui::RichText::new("Saving…")
-                                        .size(12.5)
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                            }
-                            RecordPhase::Idle => {}
                         }
-                        ui.min_rect().size()
-                    });
+                        RecordPhase::Starting => {
+                            paint_status_dot(ui, theme::ACCENT_PICK, pulse);
+                            hud_status_text(
+                                ui,
+                                "Starting…",
+                                FontId::proportional(13.0),
+                                theme::TEXT_PRIMARY,
+                                6.0,
+                                6.0,
+                            );
+                            hud_divider(ui);
+                            if hud_text_btn(ui, "Cancel", false, "Cancel recording") {
+                                pushed.push(RecordControl::Discard);
+                            }
+                        }
+                        RecordPhase::Recording | RecordPhase::Paused => {
+                            let is_paused = vals.phase == RecordPhase::Paused;
+                            is_paused_phase = is_paused;
+                            let (dot_col, dot_alpha) = if is_paused {
+                                (AMBER_PAUSED, 1.0)
+                            } else {
+                                (theme::ACCENT_PICK, pulse)
+                            };
+                            paint_status_dot(ui, dot_col, dot_alpha);
 
-                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                        vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            let timer_text = format_elapsed_mm_ss(vals.elapsed_ms);
+                            hud_status_text(
+                                ui,
+                                &timer_text,
+                                FontId::monospace(13.0),
+                                if is_paused {
+                                    AMBER_PAUSED
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                },
+                                6.0,
+                                6.0,
+                            );
+                            if is_paused {
+                                hud_status_text(
+                                    ui,
+                                    "Paused",
+                                    FontId::proportional(12.0),
+                                    AMBER_PAUSED,
+                                    0.0,
+                                    6.0,
+                                );
+                            }
+
+                            hud_divider(ui);
+
+                            if hud_icon_btn(
+                                ui,
+                                true,
+                                false,
+                                if is_paused { "Resume" } else { "Pause" },
+                                if is_paused {
+                                    paint_play_icon
+                                } else {
+                                    paint_pause_icon
+                                },
+                            ) {
+                                pushed.push(RecordControl::TogglePause);
+                            }
+
+                            let sys_live = vals.system_audio_available && !vals.system_audio_muted;
+                            if hud_icon_btn(
+                                ui,
+                                vals.system_audio_available,
+                                sys_live,
+                                if !vals.system_audio_available {
+                                    "System audio unavailable"
+                                } else if vals.system_audio_muted {
+                                    "System audio: off"
+                                } else {
+                                    "System audio: on"
+                                },
+                                if sys_live {
+                                    paint_speaker_icon
+                                } else {
+                                    paint_speaker_muted_icon
+                                },
+                            ) {
+                                pushed.push(RecordControl::ToggleSystemMute);
+                            }
+
+                            let mic_live = vals.mic_available && !vals.mic_muted;
+                            if hud_icon_btn(
+                                ui,
+                                vals.mic_available,
+                                mic_live,
+                                if !vals.mic_available {
+                                    "Microphone unavailable"
+                                } else if vals.mic_muted {
+                                    "Microphone: off"
+                                } else {
+                                    "Microphone: on"
+                                },
+                                if mic_live {
+                                    paint_mic_icon
+                                } else {
+                                    paint_mic_muted_icon
+                                },
+                            ) {
+                                pushed.push(RecordControl::ToggleMicMute);
+                            }
+
+                            hud_divider(ui);
+
+                            if hud_stop_btn(ui) {
+                                pushed.push(RecordControl::Stop);
+                            }
+
+                            if discard_confirming {
+                                if hud_text_btn(
+                                    ui,
+                                    "Discard?",
+                                    true,
+                                    "Click again to discard this recording",
+                                ) {
+                                    next_discard_confirm = None;
+                                    pushed.push(RecordControl::Discard);
+                                }
+                            } else if hud_icon_btn(
+                                ui,
+                                true,
+                                false,
+                                "Discard recording",
+                                paint_trash_icon,
+                            ) {
+                                if vals.elapsed_ms < QUICK_DISCARD_THRESHOLD_MS {
+                                    pushed.push(RecordControl::Discard);
+                                } else {
+                                    next_discard_confirm =
+                                        Some(Instant::now() + DISCARD_CONFIRM_TIMEOUT);
+                                }
+                            }
+                        }
+                        RecordPhase::Finalizing => {
+                            paint_status_dot(ui, theme::TEXT_TERTIARY, pulse);
+                            hud_status_text(
+                                ui,
+                                "Saving…",
+                                FontId::proportional(13.0),
+                                theme::TEXT_SECONDARY,
+                                6.0,
+                                8.0,
+                            );
+                        }
+                        RecordPhase::Idle => {}
                     }
-
-                    // Return tight content size + frame horizontal/vertical margins (8+8=16, 6+6=12) + 2px stroke
-                    inner_resp.inner + Vec2::new(18.0, 14.0)
+                    ui.min_rect().size()
                 });
+
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    st.anchor = None;
+                    vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                (inner_resp.inner + frame_overhead, is_paused_phase)
+            });
 
             st.discard_confirm_until = next_discard_confirm;
 
+            let (content_with_frame, is_paused_phase) = panel_resp.inner;
             let desired = Vec2::new(
-                panel_resp.inner.x.max(120.0).ceil(),
-                panel_resp.inner.y.max(40.0).ceil(),
+                content_with_frame.x.max(110.0).ceil(),
+                content_with_frame
+                    .y
+                    .max(HUD_CONTROL_HEIGHT + frame_overhead.y)
+                    .ceil(),
             );
-            if (desired - st.last_size).length_sq() > 2.0 {
+            if (desired.x - st.last_size.x).abs() >= 1.0
+                || (desired.y - st.last_size.y).abs() >= 1.0
+            {
+                if let Some((target, monitor, scale)) = st.anchor {
+                    st.initial_pos = compute_hud_initial_pos(target, monitor, desired, scale);
+                    vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(st.initial_pos));
+                }
                 st.last_size = desired;
                 vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));
             }
@@ -391,7 +440,20 @@ impl RecordHudViewport {
                 vp_ctx.request_repaint_of(ViewportId::ROOT);
             }
 
-            vp_ctx.request_repaint_after(Duration::from_millis(250));
+            let base_delay = if is_paused_phase {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(50)
+            };
+            let repaint_delay = next_discard_confirm
+                .map(|until| {
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(base_delay)
+                        .max(Duration::from_millis(16))
+                })
+                .unwrap_or(base_delay);
+            vp_ctx.request_repaint_after(repaint_delay);
         });
 
         let mut queued = self
@@ -404,16 +466,16 @@ impl RecordHudViewport {
 
 fn hud_frame() -> Frame {
     Frame::new()
-        .fill(theme::BG_OVERLAY_BAR)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(SURFACE_BG)
+        .stroke(Stroke::new(HUD_FRAME_STROKE, SURFACE_BORDER))
         .corner_radius(CornerRadius::same(theme::RADIUS_LG))
-        .inner_margin(Margin::symmetric(8, 6))
-        .shadow(Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(150),
-        })
+        .inner_margin(Margin::same(HUD_FRAME_MARGIN))
+        .shadow(Shadow::NONE)
+}
+
+fn live_dot_pulse(time_secs: f64) -> f32 {
+    let phase = (time_secs / LIVE_PULSE_PERIOD_SECS * std::f64::consts::TAU).cos() as f32;
+    0.675 + 0.325 * phase
 }
 
 fn apply_hud_win32_style(st: &mut HudRuntimeState) {
@@ -426,27 +488,74 @@ fn apply_hud_win32_style(st: &mut HudRuntimeState) {
 }
 
 fn paint_status_dot(ui: &mut egui::Ui, color: Color32, alpha_factor: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
-    let a = (alpha_factor.clamp(0.25, 1.0) * 255.0).round() as u8;
+    // Matches `.live`: 8px dot with `margin: 0 2px 0 10px`
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(20.0, HUD_CONTROL_HEIGHT), Sense::hover());
+    let a = (alpha_factor.clamp(0.35, 1.0) * 255.0).round() as u8;
     let c = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
-    ui.painter().circle_filled(rect.center(), 4.2, c);
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 4.0, c);
+}
+
+fn hud_status_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    pad_left: f32,
+    pad_right: f32,
+) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let width = pad_left + galley.size().x + pad_right;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HUD_CONTROL_HEIGHT), Sense::hover());
+    ui.painter().galley(
+        Pos2::new(
+            rect.left() + pad_left,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
 }
 
 fn hud_divider(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
+    // Matches `.sep`: 1px wide, 18px tall, `margin: 0 4px`
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, HUD_CONTROL_HEIGHT), Sense::hover());
+    let cy = rect.center().y;
     ui.painter().line_segment(
         [
-            Pos2::new(rect.center().x, rect.top()),
-            Pos2::new(rect.center().x, rect.bottom()),
+            Pos2::new(rect.center().x, cy - 9.0),
+            Pos2::new(rect.center().x, cy + 9.0),
         ],
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        Stroke::new(1.0, SEP_COLOR),
     );
+}
+
+fn paint_trash_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    // Matches Lucide trash path from preview: M3 6h18 / M19 6v14a2.. / M8 6V4.. / M10 11v6 / M14 11v6
+    let s = Stroke::new(1.4, fg);
+    let scale = 15.0 / 24.0;
+    let pt = |x: f32, y: f32| Pos2::new(c.x + (x - 12.0) * scale, c.y + (y - 12.0) * scale);
+
+    // Lid line
+    p.line_segment([pt(4.0, 6.0), pt(20.0, 6.0)], s);
+    // Handle
+    p.line_segment([pt(9.0, 6.0), pt(9.0, 3.6)], s);
+    p.line_segment([pt(9.0, 3.6), pt(15.0, 3.6)], s);
+    p.line_segment([pt(15.0, 3.6), pt(15.0, 6.0)], s);
+    // Body
+    let body = Rect::from_min_max(pt(6.4, 6.0), pt(17.6, 20.0));
+    p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
+    // Inner bars
+    p.line_segment([pt(10.0, 10.5), pt(10.0, 16.0)], s);
+    p.line_segment([pt(14.0, 10.5), pt(14.0, 16.0)], s);
 }
 
 fn hud_icon_btn(
     ui: &mut egui::Ui,
     enabled: bool,
-    vermilion_tint: bool,
+    active: bool,
     tooltip: &str,
     paint_icon: fn(&egui::Painter, Pos2, Color32),
 ) -> bool {
@@ -455,34 +564,25 @@ fn hud_icon_btn(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(HUD_CONTROL_HEIGHT), sense);
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
 
-    let (bg, border, fg) = if !enabled {
-        (Color32::TRANSPARENT, None, theme::TEXT_DISABLED)
-    } else if vermilion_tint {
+    let (bg, fg) = if !enabled {
+        (Color32::TRANSPARENT, IB_DISABLED_FG)
+    } else if active {
         (
-            Color32::from_rgba_unmultiplied(255, 77, 46, if hovered { 62 } else { 44 }),
-            Some(Color32::from_rgba_unmultiplied(255, 77, 46, 165)),
+            if hovered { IB_ON_HOVER_BG } else { IB_ON_BG },
             Color32::WHITE,
         )
     } else if hovered {
-        (theme::BG_OVERLAY_BTN_ON, None, Color32::WHITE)
+        (IB_HOVER_BG, Color32::WHITE)
     } else {
-        (Color32::TRANSPARENT, None, theme::TEXT_SECONDARY)
+        (Color32::TRANSPARENT, IB_FG)
     };
 
     if bg != Color32::TRANSPARENT {
-        p.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
-    }
-    if let Some(b) = border {
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            Stroke::new(1.0, b),
-            StrokeKind::Inside,
-        );
+        p.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), bg);
     }
     paint_icon(p, rect.center(), fg);
 
@@ -493,12 +593,16 @@ fn hud_icon_btn(
 }
 
 fn hud_text_btn(ui: &mut egui::Ui, label: &str, danger: bool, tooltip: &str) -> bool {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), Color32::PLACEHOLDER);
-    let pad_x = 9.0;
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + pad_x * 2.0, 28.0), Sense::click());
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.5),
+        Color32::PLACEHOLDER,
+    );
+    let pad_x = 12.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + pad_x * 2.0, HUD_CONTROL_HEIGHT),
+        Sense::click(),
+    );
     let hovered = resp.hovered();
     let p = ui.painter();
 
@@ -509,15 +613,15 @@ fn hud_text_btn(ui: &mut egui::Ui, label: &str, danger: bool, tooltip: &str) -> 
             Color32::WHITE,
         )
     } else if hovered {
-        (theme::BG_OVERLAY_BTN_ON, Some(theme::BORDER_SUBTLE), Color32::WHITE)
+        (SEC_BTN_HOVER_BG, Some(SURFACE_BORDER), Color32::WHITE)
     } else {
-        (theme::BG_PILL, Some(theme::BORDER_HAIRLINE), theme::TEXT_SECONDARY)
+        (SEC_BTN_BG, Some(SURFACE_BORDER), theme::TEXT_SECONDARY)
     };
-    p.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
+    p.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), bg);
     if let Some(b) = border {
         p.rect_stroke(
             rect,
-            CornerRadius::same(theme::RADIUS_SM),
+            CornerRadius::same(theme::RADIUS_MD),
             Stroke::new(1.0, b),
             StrokeKind::Inside,
         );
@@ -535,32 +639,33 @@ fn hud_text_btn(ui: &mut egui::Ui, label: &str, danger: bool, tooltip: &str) -> 
 }
 
 fn hud_stop_btn(ui: &mut egui::Ui) -> bool {
-    let galley = ui
-        .painter()
-        .layout_no_wrap("Stop".to_string(), FontId::proportional(12.0), Color32::PLACEHOLDER);
-    let pad_x = 10.0;
+    let galley = ui.painter().layout_no_wrap(
+        "Stop".to_string(),
+        FontId::proportional(13.0),
+        Color32::PLACEHOLDER,
+    );
+    let pad_x = 12.0;
     let icon_w = 10.0;
     let gap = 6.0;
     let width = pad_x * 2.0 + icon_w + gap + galley.size().x;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HUD_CONTROL_HEIGHT), Sense::click());
     let hovered = resp.hovered();
     let down = resp.is_pointer_button_down_on();
 
     let bg = if down {
-        theme::CTA_FILL_ACTIVE
+        RECORD_BTN_ACTIVE
     } else if hovered {
-        theme::CTA_FILL_HOVER
+        RECORD_BTN_HOVER
     } else {
-        theme::CTA_FILL
+        theme::ACCENT_PICK
     };
-    let fg = theme::CTA_INK;
 
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
+    p.rect_filled(rect, CornerRadius::same(theme::RADIUS_MD), bg);
     paint_stop_icon(
         p,
         Pos2::new(rect.left() + pad_x + icon_w * 0.5, rect.center().y),
-        theme::ACCENT_PICK,
+        Color32::WHITE,
     );
     p.galley(
         Pos2::new(
@@ -568,13 +673,13 @@ fn hud_stop_btn(ui: &mut egui::Ui) -> bool {
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        fg,
+        Color32::WHITE,
     );
 
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.on_hover_text("Stop & save recording").clicked()
+    resp.on_hover_text("Stop and save").clicked()
 }
 
 /// Computes the initial logical position of the floating HUD:
@@ -589,7 +694,10 @@ pub fn compute_hud_initial_pos(
 ) -> Pos2 {
     let scale = ppp.max(1.0);
     let target_log = Rect::from_min_size(
-        Pos2::new(target_bounds.x as f32 / scale, target_bounds.y as f32 / scale),
+        Pos2::new(
+            target_bounds.x as f32 / scale,
+            target_bounds.y as f32 / scale,
+        ),
         Vec2::new(
             target_bounds.width as f32 / scale,
             target_bounds.height as f32 / scale,
@@ -619,7 +727,8 @@ pub fn compute_hud_initial_pos(
     } else if below_y + hud_size.y <= mon_log.bottom() - margin {
         below_y
     } else {
-        (mon_log.top() + gap).min((mon_log.bottom() - hud_size.y - margin).max(mon_log.top() + margin))
+        (mon_log.top() + gap)
+            .min((mon_log.bottom() - hud_size.y - margin).max(mon_log.top() + margin))
     };
 
     Pos2::new(x, y)
@@ -680,5 +789,16 @@ mod tests {
         let full = compute_hud_initial_pos(mon, mon, hud, 1.0);
         assert_eq!(full.x, (1920.0 - 280.0) * 0.5);
         assert_eq!(full.y, 16.0);
+    }
+
+    #[test]
+    fn live_dot_pulse_matches_preview_opacity_range_and_period() {
+        assert!((live_dot_pulse(0.0) - 1.0).abs() < 1e-4);
+        assert!((live_dot_pulse(LIVE_PULSE_PERIOD_SECS * 0.5) - 0.35).abs() < 1e-4);
+        assert!((live_dot_pulse(LIVE_PULSE_PERIOD_SECS) - 1.0).abs() < 1e-4);
+        for i in 0..20 {
+            let v = live_dot_pulse(i as f64 * 0.1);
+            assert!((0.35..=1.0).contains(&v), "pulse out of range: {v}");
+        }
     }
 }

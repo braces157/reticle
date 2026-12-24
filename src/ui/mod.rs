@@ -99,6 +99,11 @@ pub enum UiEvent {
         message: String,
         is_warning: bool,
     },
+    ScreenshotSaved {
+        cropped: Arc<crate::capture::CroppedImage>,
+        path: PathBuf,
+    },
+    OpenSettings,
     OpenConfigRequested(PathBuf),
     OpenScreenshotsFolder,
     OpenRecordingsFolder,

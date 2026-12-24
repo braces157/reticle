@@ -248,6 +248,15 @@ pub fn compute_popup_pos_with_width(
 }
 
 pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
+    compute_popup_origin(ctx, egui::vec2(QUICK_ASK_POPUP_WIDTH, height), false)
+}
+
+pub fn compute_center_pos(ctx: &egui::Context, size: egui::Vec2) -> Pos2 {
+    compute_popup_origin(ctx, size, true)
+}
+
+fn compute_popup_origin(ctx: &egui::Context, size: egui::Vec2, center: bool) -> Pos2 {
+    let height = size.y;
     let ppp = ctx.pixels_per_point().max(1.0);
     // SAFETY: Read-only Win32 cursor and screen geometry queries.
     let primary_bounds = unsafe {
@@ -274,14 +283,18 @@ pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
     let mon_t = active_mon.y as f32 / ppp;
     let mon_r = active_mon.right() as f32 / ppp;
     let mon_b = active_mon.bottom() as f32 / ppp;
-    let mon_w = (mon_r - mon_l).max(QUICK_ASK_POPUP_WIDTH);
+    let mon_w = (mon_r - mon_l).max(size.x);
     let mon_h = (mon_b - mon_t).max(height);
 
-    let x = (mon_l + (mon_w - QUICK_ASK_POPUP_WIDTH) * 0.5).clamp(
-        mon_l + 12.0,
-        (mon_r - QUICK_ASK_POPUP_WIDTH - 12.0).max(mon_l + 12.0),
-    );
-    let y = (mon_t + mon_h * 0.22).clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
+    let x = (mon_l + (mon_w - size.x) * 0.5)
+        .clamp(mon_l + 12.0, (mon_r - size.x - 12.0).max(mon_l + 12.0));
+    let y = (mon_t
+        + if center {
+            (mon_h - height) * 0.5
+        } else {
+            mon_h * 0.22
+        })
+    .clamp(mon_t + 12.0, (mon_b - height - 12.0).max(mon_t + 12.0));
     Pos2::new(x, y)
 }
 
@@ -319,8 +332,8 @@ pub fn compute_toast_pos(
     let mon_t = active_mon.y as f32 / ppp;
     let mon_r = active_mon.right() as f32 / ppp;
     let mon_b = active_mon.bottom() as f32 / ppp;
-    let x = (mon_r - width - 20.0).max(mon_l + 12.0);
-    let y = (mon_b - height - 62.0).max(mon_t + 12.0);
+    let x = (mon_r - width - 16.0).max(mon_l + 12.0);
+    let y = (mon_b - height - 51.0).max(mon_t + 12.0);
     Pos2::new(x, y)
 }
 
@@ -449,8 +462,8 @@ pub fn apply_tool_window_dwm_styling(title: &str) -> bool {
             (&raw const disable_transitions).cast(),
             std::mem::size_of_val(&disable_transitions) as u32,
         );
-        // Razor-thin obsidian rim RGB(36, 36, 41) -> COLORREF 0x00292424
-        let border_color: u32 = 0x00292424;
+        // Surface with an 8% white hairline, in COLORREF byte order.
+        let border_color: u32 = 0x002F2C2C;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,

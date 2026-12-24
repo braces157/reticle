@@ -5,49 +5,45 @@ use egui::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-// v2 Obsidian + Windows 11 Snipping Tool precision palette (4px grid)
+// Shared surfaces, inset controls and selection states.
 pub const RADIUS_SM: u8 = 6;
 pub const RADIUS_MD: u8 = 8;
 pub const RADIUS_LG: u8 = 12;
 
-pub const BG_WINDOW: Color32 = Color32::from_rgb(11, 11, 14); // #0B0B0E --obs
-pub const BG_HEADER: Color32 = Color32::from_rgb(11, 11, 14); // #0B0B0E seamless header
-pub const BG_CARD: Color32 = Color32::from_rgb(19, 19, 23); // #131317 --s1 sub/code surface
-pub const BG_FOOTER: Color32 = Color32::from_rgb(11, 11, 14); // #0B0B0E seamless footer
-pub const BG_SEGMENT_TRACK: Color32 = Color32::from_rgb(26, 26, 31); // #1A1A1F --s2
-pub const BG_PILL: Color32 = Color32::from_rgb(26, 26, 31); // #1A1A1F --s2 buttons & chips
-pub const BG_PILL_HOVER: Color32 = Color32::from_rgb(36, 36, 44); // hover lift
-pub const BG_PILL_ACTIVE: Color32 = Color32::from_rgb(42, 42, 49); // #2A2A31 active segment
-pub const BG_OVERLAY_BAR: Color32 = Color32::from_rgba_premultiplied(20, 20, 25, 235); // rgba(22,22,27,.92)
-pub const BG_OVERLAY_BTN_ON: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // rgba(255,255,255,.07)
-pub const BG_OVERLAY_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 15);
+pub const BG_WINDOW: Color32 = Color32::from_rgb(26, 26, 29);
+pub const BG_HEADER: Color32 = BG_WINDOW;
+pub const BG_CARD: Color32 = Color32::from_rgb(17, 17, 19);
+pub const BG_FOOTER: Color32 = BG_WINDOW;
+pub const BG_SEGMENT_TRACK: Color32 = Color32::from_rgb(15, 15, 17);
+pub const BG_PILL: Color32 = Color32::from_rgb(40, 40, 43);
+pub const BG_PILL_HOVER: Color32 = Color32::from_rgb(49, 49, 52);
+pub const BG_PILL_ACTIVE: Color32 = Color32::from_rgb(44, 44, 49);
+pub const BG_OVERLAY_BAR: Color32 = BG_WINDOW;
+pub const BG_OVERLAY_BTN_ON: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
+pub const BG_OVERLAY_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 
-// Crisp 1px architectural hairlines
-pub const BORDER_HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // --line (.07)
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31); // --line2 (.12)
+pub const BORDER_HAIRLINE: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 15);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(52, 52, 52, 52);
 
-// Editorial ink contrast ladder
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245); // #F4F4F5 --ink
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(228, 228, 231); // #E4E4E7 button labels
-pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(161, 161, 170); // #A1A1AA --mut
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 124); // #71717A --dim
-pub const TEXT_DISABLED: Color32 = Color32::from_rgb(63, 63, 70); // #3F3F46 disabled icons / gutter
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 245, 247);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(228, 228, 231);
+pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(161, 161, 170);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 142, 150);
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(75, 75, 82);
 
-// Inverted-ink primary CTA (#FFFFFF fill / #0B0B0E ink)
-pub const CTA_FILL: Color32 = Color32::from_rgb(255, 255, 255);
-pub const CTA_FILL_HOVER: Color32 = Color32::from_rgb(236, 236, 240);
+pub const CTA_FILL: Color32 = TEXT_PRIMARY;
+pub const CTA_FILL_HOVER: Color32 = Color32::WHITE;
 pub const CTA_FILL_ACTIVE: Color32 = Color32::from_rgb(218, 218, 224);
-pub const CTA_INK: Color32 = Color32::from_rgb(11, 11, 14);
+pub const CTA_INK: Color32 = BG_CARD;
 
-// Single optical accent (Leica Vermilion — focal indicator, selection, and active state)
 pub const ACCENT_PICK: Color32 = Color32::from_rgb(255, 77, 46); // #FF4D2E --ver
 pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(31, 9, 6, 31); // --verT (.12)
 pub const ACCENT_INLINE_CODE: Color32 = Color32::from_rgb(255, 184, 168); // #FFB8A8
 pub const SHIMMER_BAR: Color32 = Color32::from_rgb(255, 77, 46);
 
 // Quiet semantic status signals
-pub const OK_EMERALD: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E live dot & shield
+pub const OK_EMERALD: Color32 = Color32::from_rgb(95, 207, 156);
 pub const OK_EMERALD_BG: Color32 = Color32::from_rgb(14, 34, 26);
 pub const OK_EMERALD_BORDER: Color32 = Color32::from_rgb(28, 76, 56);
 
@@ -55,10 +51,9 @@ pub const WARN_ICON_BG: Color32 = Color32::from_rgb(36, 27, 14);
 pub const WARN_BANNER_BG: Color32 = Color32::from_rgb(26, 20, 12);
 pub const WARN_BANNER_BORDER: Color32 = Color32::from_rgb(66, 48, 20);
 pub const WARN_BANNER_TEXT: Color32 = Color32::from_rgb(232, 208, 168);
-pub const WARN_TEXT: Color32 = Color32::from_rgb(234, 170, 42); // #EAAA2A
-pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(220, 62, 66); // #DC3E42
+pub const WARN_TEXT: Color32 = Color32::from_rgb(245, 165, 36);
 
-pub const CLEAR_COLOR_RGBA: [f32; 4] = [11.0 / 255.0, 11.0 / 255.0, 14.0 / 255.0, 1.0];
+pub const CLEAR_COLOR_RGBA: [f32; 4] = [26.0 / 255.0, 26.0 / 255.0, 29.0 / 255.0, 1.0];
 
 fn windows_fonts_dir() -> PathBuf {
     std::env::var_os("SystemRoot")
@@ -130,7 +125,7 @@ fn build_font_definitions(script_mask: u8) -> FontDefinitions {
         mono_chain.push("cascadia_code".to_owned());
     }
     if load_font_if_exists(&mut fonts, "cascadia_mono", &fonts_dir.join("CascadiaMono.ttf")) {
-        mono_chain.push("cascadia_mono".to_owned());
+        mono_chain.insert(0, "cascadia_mono".to_owned());
     } else if load_font_if_exists(&mut fonts, "consolas", &fonts_dir.join("consola.ttf")) {
         mono_chain.push("consolas".to_owned());
     } else if !proportional_chain.is_empty() {
@@ -188,7 +183,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
     visuals.window_fill = BG_WINDOW;
     visuals.panel_fill = BG_WINDOW;
-    visuals.extreme_bg_color = BG_FOOTER;
+    visuals.extreme_bg_color = BG_CARD;
     visuals.faint_bg_color = BG_PILL;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     // Neutral shadcn/macOS graphite highlight with crisp Optical Ink selected text.
@@ -200,7 +195,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         offset: [0, 10],
         blur: 28,
         spread: 0,
-        color: Color32::from_black_alpha(190),
+        color: Color32::from_black_alpha(102),
     };
 
     visuals.widgets.noninteractive.bg_fill = BG_WINDOW;
@@ -234,15 +229,15 @@ pub fn apply_theme(ctx: &egui::Context) {
     };
     style.text_styles.insert(
         TextStyle::Body,
-        FontId::new(13.5, FontFamily::Proportional),
+        FontId::new(13.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(12.0, FontFamily::Proportional),
+        FontId::new(13.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Small,
-        FontId::new(11.0, FontFamily::Proportional),
+        FontId::new(12.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Monospace,
