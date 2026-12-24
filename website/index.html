@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Reticle: select anything on your Windows screen</title>
-  <meta name="description" content="Freeze your screen, then copy text, translate, mark up, or pin anything on it. Free and open source for Windows." />
+  <meta name="description" content="Freeze your screen, then copy text, translate, mark up, record, or pin anything on it. Free and open source for Windows." />
   <meta property="og:title" content="Reticle: select anything on your Windows screen" />
-  <meta property="og:description" content="Freeze your screen, then copy text, translate, mark up, or pin anything on it. Free and open source for Windows." />
+  <meta property="og:description" content="Freeze your screen, then copy text, translate, mark up, record, or pin anything on it. Free and open source for Windows." />
   <meta property="og:type" content="website" />
   <link rel="icon" href="/favicon.ico" sizes="48x48" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -14,7 +14,7 @@
   <link rel="manifest" href="/site.webmanifest" />
   <meta name="theme-color" content="#060B10" />
   <link rel="stylesheet" href="/src/styles/main.css" />
-  <noscript><style>.hero { background: #060b10 url(./scene/station.webp) center bottom / cover; } .hero .sel, .hero .bar, .control, .stage > :not(.talking), .jumps, .try { display: none; } .scenes, .stage { height: auto !important; } .talking { position: static !important; width: auto !important; padding: 80px var(--edge); } .talking ol { gap: 48px; } .caption { grid-area: auto !important; transform: none !important; opacity: 1 !important; visibility: visible !important; }</style></noscript>
+  <noscript><style>.hero { background: #060b10 url(/scene/station.webp) center bottom / cover; } .hero .sel, .hero .bar, .control, .stage > :not(.talking), .jumps, .try { display: none; } .scenes, .stage { height: auto !important; } .talking { position: static !important; width: auto !important; padding: 80px var(--edge); } .talking ol { gap: 48px; } .caption { grid-area: auto !important; transform: none !important; opacity: 1 !important; visibility: visible !important; }</style></noscript>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -54,7 +54,7 @@
           <p class="lede">Copy, translate, or pin anything on screen.</p>
           <div class="cta">
             <a class="btn btn-white" href="https://github.com/braces157/reticle/releases/latest/download/reticle.exe">Download for Windows</a>
-            <span>Free, 11.4&nbsp;MB</span>
+            <span>Free · v0.3.0</span>
           </div>
         </div>
       </div>
@@ -169,7 +169,7 @@
           <li class="caption"><h3>Translate the game you’re playing.</h3><p>Free, with no account.</p></li>
           <li class="caption"><h3>Blur what others shouldn’t see.</h3><p>The blur is saved into the image.</p></li>
           <li class="caption"><h3>Pin it while you&nbsp;type.</h3><p>It stays above every window.</p></li>
-          <li class="caption"><h3>Record just this&nbsp;part.</h3><p>Coming next, with system sound and your mic.</p></li>
+          <li class="caption"><h3>Record just this&nbsp;part.</h3><p>With system sound and your mic.</p></li>
           </ol>
           <div class="jumps" role="group" aria-label="Jump to a feature">
           <button type="button" data-jump>Copy</button>
@@ -178,7 +178,7 @@
           <button type="button" data-jump>Pin</button>
           <button type="button" data-jump>Record</button>
           </div>
-          <div class="try"><button type="button" class="btn btn-white" data-try>Try it yourself</button><p>This is the next version. It isn’t in the download yet.</p></div>
+          <div class="try"><button type="button" class="btn btn-white" data-try>Try it yourself</button><p>Explore the controls with a sample desktop.</p></div>
         </div>
       </div>
     </section>
@@ -194,14 +194,14 @@
         <table>
           <thead><tr><th scope="col">When you</th><th scope="col">What happens</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Mark up, save, or pin</th><td>These actions run locally.</td></tr>
+            <tr><th scope="row">Mark up, save, pin, or record</th><td>These actions run locally.</td></tr>
             <tr><th scope="row">Read text with Windows OCR</th><td>Text recognition runs locally.</td></tr>
             <tr><th scope="row">Use free translation</th><td>Google Translate or MyMemory receives the recognized text.</td></tr>
-            <tr><th scope="row">Use your own AI key</th><td>Your chosen AI provider receives the snip.</td></tr>
+            <tr><th scope="row">Use your own AI key</th><td>Your provider receives your prompt and any text or image you include.</td></tr>
           </tbody>
         </table>
         <div class="heads-up">
-          <p><strong>Requests start early.</strong> By default, v0.2.0 can request a translation as soon as you select an area, even if you only plan to copy it. With an AI key, it can also send the snip for explanation. To wait until you choose an action, set this in <code>config.json</code>.</p>
+          <p><strong>Free translation can start early.</strong> By default, selecting an area can send recognized text for translation, even if you only plan to copy it. To wait until you choose Translate, turn off <strong>Prepare answers early</strong> in Settings → AI and translation, or set this in <code>config.json</code>.</p>
           <div class="cmd"><code>"speculative_prefetch": false</code><button type="button" data-copy="&quot;speculative_prefetch&quot;: false">Copy</button></div>
         </div>
       </div>
@@ -217,7 +217,7 @@
           <i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
         </div>
         <div class="get-bar">
-          <span>Free, 11.4&nbsp;MB, Windows 10 and 11</span>
+          <span>Free · v0.3.0 · Windows 10 and 11</span>
           <a class="btn btn-white" href="https://github.com/braces157/reticle/releases/latest/download/reticle.exe">Download</a>
         </div>
         <footer>

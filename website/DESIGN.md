@@ -28,5 +28,5 @@ Geist Variable for the page and Geist Mono Variable for code and recognizer outp
 - `prefers-reduced-motion` starts frozen. The visitor can still release the train.
 
 ## 4. Content rules
-- Only describe what is in the released build. Label anything newer. The line under "Try it yourself" says it shows the next version: remove it when the redesign ships.
+- Only describe what is in the released build. Label anything newer. Keep the browser demo labeled as a sample desktop.
 - The privacy table must match `src/prefetch.rs` and `src/providers/`. Recheck it when either changes.
