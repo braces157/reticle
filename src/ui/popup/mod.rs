@@ -212,21 +212,32 @@ impl SnipPopupApp {
         egui_slot: EguiContextSlot,
         tray_controller: TrayController,
     ) -> Self {
-        // Run orphaned recording recovery ONLY in production startup (never in unit tests).
-        let recovered = recover_orphaned_recordings(config.record.save_dir.as_deref());
-        if !recovered.is_empty() {
-            log::info!(
-                "Recovered {} orphaned recording(s) at startup",
-                recovered.len()
-            );
-            let _ = ui_tx.send(UiEvent::ShowToast {
-                title: "Recovered Recording".to_string(),
-                message: format!(
-                    "Recovered {} interrupted recording(s) in your Recordings folder.",
-                    recovered.len()
-                ),
-                is_warning: false,
-            });
+        // Run orphaned recording recovery off the UI thread ONLY in production startup (never in unit tests).
+        let rec_save_dir = config.record.save_dir.clone();
+        let rec_ui_tx = ui_tx.clone();
+        let rec_slot = Arc::clone(&egui_slot);
+        if let Err(err) = std::thread::Builder::new()
+            .name("record-orphan-recovery".to_string())
+            .spawn(move || {
+                let recovered = recover_orphaned_recordings(rec_save_dir.as_deref());
+                if !recovered.is_empty() {
+                    log::info!(
+                        "Recovered {} orphaned recording(s) at startup",
+                        recovered.len()
+                    );
+                    let _ = rec_ui_tx.send(UiEvent::ShowToast {
+                        title: "Recovered Recording".to_string(),
+                        message: format!(
+                            "Recovered {} interrupted recording(s) in your Recordings folder.",
+                            recovered.len()
+                        ),
+                        is_warning: false,
+                    });
+                    crate::ui::wake_ui(&rec_slot);
+                }
+            })
+        {
+            log::warn!("Failed to spawn orphan recording recovery thread: {err}");
         }
         Self::with_context(
             &cc.egui_ctx,
@@ -447,6 +458,34 @@ impl SnipPopupApp {
         self.start_snip_overlay_now(ctx, mode);
     }
 
+    pub(super) fn apply_merged_config(&mut self, latest: AppConfig) {
+        let proxy_changed = latest.effective_proxy() != self.config.effective_proxy();
+        let ai_changed = latest.mode != self.config.mode
+            || latest.ai_provider != self.config.ai_provider
+            || latest.target_language != self.config.target_language;
+        if latest.ssh_tunnel != self.config.ssh_tunnel
+            && let Err(err) = self.ssh_tunnel.sync(latest.ssh_tunnel.as_ref())
+        {
+            log::warn!("SSH tunnel sync failed on config merge: {err}");
+        }
+        if proxy_changed {
+            self.http = match try_build_http_client(latest.effective_proxy().as_deref()) {
+                Ok(client) => client,
+                Err(err) => {
+                    log::warn!("Proxy configuration error on config merge: {err}");
+                    build_http_client(None)
+                }
+            };
+        }
+        self.config = latest;
+        self.config_mtime = std::fs::metadata(&self.config_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if proxy_changed || ai_changed {
+            self.prefetch.cancel_all();
+        }
+    }
+
     fn reload_config_if_modified(&mut self) {
         let mtime = std::fs::metadata(&self.config_path)
             .ok()
@@ -454,16 +493,7 @@ impl SnipPopupApp {
         if mtime != self.config_mtime {
             self.config_mtime = mtime;
             if let Ok(latest) = config::load_or_create_at(&self.config_path) {
-                let proxy_changed = latest.effective_proxy() != self.config.effective_proxy();
-                if latest.ssh_tunnel != self.config.ssh_tunnel
-                    && let Err(err) = self.ssh_tunnel.sync(latest.ssh_tunnel.as_ref())
-                {
-                    log::warn!("SSH tunnel sync failed on auto-reload: {err}");
-                }
-                if proxy_changed {
-                    self.http = build_http_client(latest.effective_proxy().as_deref());
-                }
-                self.config = latest;
+                self.apply_merged_config(latest);
                 self.prefetch.cancel_all();
             }
         }
@@ -727,12 +757,7 @@ impl SnipPopupApp {
         match config::update_config_file(&self.config_path, &self.config, |cfg| {
             cfg.target_language = next_lang;
         }) {
-            Ok(merged) => {
-                self.config = merged;
-                self.config_mtime = std::fs::metadata(&self.config_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-            }
+            Ok(merged) => self.apply_merged_config(merged),
             Err(err) => {
                 log::warn!("Failed to persist updated target_language: {err}");
             }
@@ -823,6 +848,7 @@ impl SnipPopupApp {
 
     fn process_events(&mut self, ctx: &egui::Context) {
         use UiEvent::*;
+        let mut saw_recording_error = false;
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
                 AskDelta { request_id, .. }
@@ -836,11 +862,11 @@ impl SnipPopupApp {
                 TriggerSnip(mode) => self.request_snip(ctx, mode),
                 ToggleRecord => self.handle_toggle_record(ctx),
                 TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
-                RecordingFinished(result) => {
-                    if self.handle_recording_finished(ctx, result) {
-                        return;
-                    }
-                }
+                RecordingFinished(result) => match self.handle_recording_finished(ctx, result) {
+                    record::RecordingTerminalAction::Shutdown => return,
+                    record::RecordingTerminalAction::ErrorShown => saw_recording_error = true,
+                    record::RecordingTerminalAction::Continue => {}
+                },
                 RecordingDiscarded => {
                     if self.handle_recording_discarded(ctx) {
                         return;
@@ -897,8 +923,15 @@ impl SnipPopupApp {
                 OpenScreenshotsFolder => self.open_screenshots_folder(ctx),
                 OpenRecordingsFolder => self.open_recordings_folder(ctx),
                 CloseAllPins => self.pins.close_all(ctx),
-                Quit => self.request_quit(ctx),
+                Quit => {
+                    if !saw_recording_error {
+                        self.begin_quit(ctx);
+                    }
+                }
             }
+        }
+        if self.quit_pending && !self.recorder.is_active() && !saw_recording_error {
+            self.complete_shutdown(ctx);
         }
     }
 
@@ -1066,25 +1099,18 @@ impl eframe::App for SnipPopupApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.recorder.poll_finished_worker();
         self.process_events(ctx);
         self.poll_pending_capture(ctx);
-        if self.recorder.poll_finished_worker() {
-            // Re-drain events after reaping the worker so a just-queued RecordingFinished(Err)
-            // clears `quit_pending` and stays visible before shutdown proceeds.
-            self.process_events(ctx);
-        }
         if ctx.input(|i| i.viewport().close_requested()) && self.recorder.is_active() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.request_quit(ctx);
+            self.begin_quit(ctx);
         }
         if self.quit_pending {
             if self.recorder.is_active() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             } else {
                 self.process_events(ctx);
-                if self.quit_pending && !self.recorder.is_active() {
-                    self.complete_shutdown(ctx);
-                }
             }
         }
         let pin_events = self.pins.drain_pending_events(ctx);
@@ -1101,9 +1127,9 @@ impl eframe::App for SnipPopupApp {
 impl SnipPopupApp {
     pub(crate) fn ui_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.recorder.poll_finished_worker();
         self.process_events(&ctx);
         self.poll_pending_capture(&ctx);
-        self.recorder.poll_finished_worker();
         self.render_overlay_viewport(&ctx);
 
         // Render capture-excluded recording HUD before `!self.visible` early return so the HUD
@@ -1333,6 +1359,110 @@ mod tests {
             !root_cmds_2.contains(&ViewportCommand::Visible(false)),
             "expected Frame 2 not to repeatedly emit ViewportCommand::Visible(false); got {root_cmds_2:?}"
         );
+    }
+
+    #[test]
+    fn recording_failure_suppresses_quit_in_both_event_orderings() {
+        for err_first in [true, false] {
+            let ctx = egui::Context::default();
+            let (tx, rx) = mpsc::channel::<UiEvent>();
+            let slot = Arc::new(OnceLock::new());
+            let _ = slot.set(ctx.clone());
+            let mut app = SnipPopupApp::with_context(
+                &ctx,
+                AppConfig::default(),
+                std::env::temp_dir().join(format!(
+                    "reticle-rec-quit-order-{}-{}.json",
+                    err_first,
+                    std::process::id()
+                )),
+                tx.clone(),
+                rx,
+                slot,
+                TrayController::noop(),
+            );
+
+            if err_first {
+                let _ = tx.send(UiEvent::RecordingFinished(Err(
+                    "preserved at C:\\Videos\\clip.mp4.part".into(),
+                )));
+                let _ = tx.send(UiEvent::Quit);
+            } else {
+                let _ = tx.send(UiEvent::Quit);
+                let _ = tx.send(UiEvent::RecordingFinished(Err(
+                    "preserved at C:\\Videos\\clip.mp4.part".into(),
+                )));
+            }
+
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+            frame.textures_delta.clear();
+            let root_cmds = &frame.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(
+                !root_cmds.contains(&ViewportCommand::Close),
+                "Quit in same drain as RecordingFinished(Err) (err_first={err_first}) must not close before user sees error toast"
+            );
+            assert!(!app.quit_pending);
+            assert!(matches!(
+                &app.content,
+                PopupContent::Toast {
+                    kind: ToastKind::Notice {
+                        title,
+                        message,
+                        is_warning: true,
+                    },
+                    ..
+                } if title == "Recording Failed" && message.contains("clip.mp4.part")
+            ));
+
+            // Subsequent explicit Quit after the failure has been shown closes cleanly.
+            let _ = tx.send(UiEvent::Quit);
+            let mut frame2 = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+            frame2.textures_delta.clear();
+            let root_cmds_2 = &frame2.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(
+                root_cmds_2.contains(&ViewportCommand::Close),
+                "subsequent explicit Quit must shut down cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_record_settings_syncs_external_proxy_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "reticle-record-merge-proxy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let initial = AppConfig::default();
+        initial.save_to(&cfg_path).unwrap();
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            initial.clone(),
+            cfg_path.clone(),
+            tx,
+            rx,
+            Arc::default(),
+            TrayController::noop(),
+        );
+
+        let mut external = initial;
+        external.proxy = Some("http://127.0.0.1:7890".into());
+        external.save_to(&cfg_path).unwrap();
+
+        let mut next_rec = app.config.record.clone();
+        next_rec.fps = 60;
+        app.persist_record_settings(next_rec);
+
+        assert_eq!(app.config.record.fps, 60);
+        assert_eq!(app.config.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(!app.record_settings_dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

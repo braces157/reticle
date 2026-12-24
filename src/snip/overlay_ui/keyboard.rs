@@ -91,6 +91,7 @@ impl SnipOverlaySession {
             if self.nudge_selection_within(input, rect, mon) {
                 self.locked_window = None;
                 self.locked_monitor = None;
+                self.record_hint = None;
             }
             return None;
         }
@@ -151,8 +152,13 @@ impl SnipOverlaySession {
         }
         let max_x = (bounds.right() - rect.width).max(bounds.x);
         let max_y = (bounds.bottom() - rect.height).max(bounds.y);
-        rect.x = (rect.x + dx).clamp(bounds.x, max_x);
-        rect.y = (rect.y + dy).clamp(bounds.y, max_y);
+        let next_x = (rect.x + dx).clamp(bounds.x, max_x);
+        let next_y = (rect.y + dy).clamp(bounds.y, max_y);
+        if next_x == rect.x && next_y == rect.y {
+            return false;
+        }
+        rect.x = next_x;
+        rect.y = next_y;
         self.stage = OverlayStage::Adjusting { rect, drag: None };
         true
     }

@@ -474,25 +474,19 @@ impl SnipOverlaySession {
                 monitor_rect: mon.rect,
             });
         }
-        if let Some(target) =
-            crate::record::target::resolve_area_target(sel_rect, &self.monitor_infos)
-        {
-            return Some(target);
-        }
-        let crop_phys = crate::record::target::clamp_area_to_monitor(sel_rect, bounds)?;
-        Some(RecordTarget::Area {
-            hmonitor: 0,
-            monitor_rect: bounds,
-            crop_phys,
-        })
+        crate::record::target::resolve_area_target(sel_rect, &self.monitor_infos)
     }
 
     pub(super) fn build_record_request(&mut self, bounds: ScreenRect) -> Option<RecordRequest> {
         let sel_rect = self.stage.selection_rect()?;
         let Some(target) = self.build_record_target(sel_rect, bounds) else {
-            self.record_hint = Some(format!(
-                "Selection too small (minimum {MIN_RECORD_SIZE}×{MIN_RECORD_SIZE})"
-            ));
+            let even_w = sel_rect.width & !1;
+            let even_h = sel_rect.height & !1;
+            self.record_hint = Some(if even_w < MIN_RECORD_SIZE || even_h < MIN_RECORD_SIZE {
+                format!("Selection too small (minimum {MIN_RECORD_SIZE}×{MIN_RECORD_SIZE})")
+            } else {
+                "Selection must overlap a display".to_string()
+            });
             return None;
         };
         self.record_hint = None;

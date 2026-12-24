@@ -357,7 +357,7 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
-fn find_own_window_by_title(title: &str) -> Option<HWND> {
+pub(crate) fn find_own_window_by_title(title: &str) -> Option<HWND> {
     let title_w = HSTRING::from(title);
     // SAFETY: Read-only Win32 window lookup + process ownership check so we only ever modify our own HWND.
     unsafe {

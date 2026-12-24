@@ -794,3 +794,86 @@ fn clamped_handle_center_keeps_full_monitor_handles_off_second_monitor() {
         assert!(c.y + half_h <= mon1.bottom() + 0.01);
     }
 }
+
+#[test]
+fn clamped_keyboard_nudge_preserves_locked_window_until_moved() {
+    let ctx = egui::Context::default();
+    let mon = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 180,
+    };
+    let win = WindowCandidate {
+        hwnd: 888,
+        rect: ScreenRect {
+            x: 0,
+            y: 20,
+            width: 120,
+            height: 90,
+        },
+        title: "Left-Aligned App".to_string(),
+    };
+    let mut session = make_test_session(&ctx, vec![mon], vec![win.clone()], SnipMode::Record);
+    session.capture_shape = CaptureShape::Window;
+    session.last_cursor_phys = ScreenPt { x: 40, y: 50 };
+    assert!(
+        session
+            .try_click_shape_target(session.last_cursor_phys, mon)
+            .is_none()
+    );
+
+    // Pressing Left at the left edge is a clamped no-op -> must preserve RecordTarget::Window.
+    assert!(press_key_raw(&ctx, &mut session, Key::ArrowLeft, Modifiers::NONE).is_none());
+    let req_clamped = session
+        .build_record_request(mon)
+        .expect("window target must survive clamped nudge");
+    assert!(matches!(
+        req_clamped.target,
+        RecordTarget::Window { hwnd: 888, .. }
+    ));
+
+    // Pressing Right actually moves the rect -> converts cleanly to RecordTarget::Area.
+    assert!(press_key_raw(&ctx, &mut session, Key::ArrowRight, Modifiers::NONE).is_none());
+    let req_moved = session
+        .build_record_request(mon)
+        .expect("moved selection should build area target");
+    assert!(matches!(req_moved.target, RecordTarget::Area { .. }));
+}
+
+#[test]
+fn record_area_in_monitor_gap_returns_none_instead_of_zero_hmonitor() {
+    let ctx = egui::Context::default();
+    let mon1 = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 180,
+    };
+    let mon2 = ScreenRect {
+        x: 200,
+        y: 0,
+        width: 120,
+        height: 180,
+    };
+    let mut session = make_test_session(&ctx, vec![mon1, mon2], vec![], SnipMode::Record);
+    let gap_rect = ScreenRect {
+        x: 125,
+        y: 20,
+        width: 70,
+        height: 70,
+    };
+    session.stage = OverlayStage::Adjusting {
+        rect: gap_rect,
+        drag: None,
+    };
+    assert!(
+        session
+            .build_record_request(session.capture.bounds())
+            .is_none()
+    );
+    assert_eq!(
+        session.record_hint.as_deref(),
+        Some("Selection must overlap a display")
+    );
+}

@@ -3,6 +3,12 @@ use crate::record::{
     RecordArtifact, RecordControl, RecordRequest, RecordSettings, resolve_recordings_dir,
 };
 
+pub(super) enum RecordingTerminalAction {
+    Shutdown,
+    ErrorShown,
+    Continue,
+}
+
 impl SnipPopupApp {
     pub(super) fn show_recording_done_toast(
         &mut self,
@@ -103,11 +109,8 @@ impl SnipPopupApp {
             cfg.record = updated;
         }) {
             Ok(merged) => {
-                self.config = merged;
                 self.record_settings_dirty = false;
-                self.config_mtime = std::fs::metadata(&self.config_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
+                self.apply_merged_config(merged);
             }
             Err(err) => {
                 log::warn!("Failed to persist updated record settings (will retry): {err}");
@@ -124,7 +127,7 @@ impl SnipPopupApp {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    pub(super) fn request_quit(&mut self, ctx: &egui::Context) {
+    pub(super) fn begin_quit(&mut self, ctx: &egui::Context) {
         if self.recorder.is_active() {
             if !self.quit_pending {
                 log::info!(
@@ -137,13 +140,9 @@ impl SnipPopupApp {
             }
             ctx.request_repaint_after(Duration::from_millis(50));
         } else {
-            // Drain any queued terminal RecordingFinished(Err) before shutting down so a
-            // failure/recovery-path toast is never silently lost on Quit.
+            // Defer shutdown until the active event drain finishes so any queued
+            // RecordingFinished(Err) clears `quit_pending` and stays visible.
             self.quit_pending = true;
-            self.process_events(ctx);
-            if self.quit_pending && !self.recorder.is_active() {
-                self.complete_shutdown(ctx);
-            }
         }
     }
 
@@ -189,12 +188,11 @@ impl SnipPopupApp {
         self.request_snip(ctx, SnipMode::Record);
     }
 
-    /// Returns `true` if shutdown completed and event processing should stop.
     pub(super) fn handle_recording_finished(
         &mut self,
         ctx: &egui::Context,
         result: Result<RecordArtifact, String>,
-    ) -> bool {
+    ) -> RecordingTerminalAction {
         self.record_hud.hide(ctx);
         self.tray_controller.set_recording(false);
         self.recorder.poll_finished_worker();
@@ -202,18 +200,19 @@ impl SnipPopupApp {
             Ok(artifact) => {
                 if self.quit_pending {
                     self.complete_shutdown(ctx);
-                    return true;
+                    return RecordingTerminalAction::Shutdown;
                 }
                 self.show_recording_done_toast(ctx, artifact);
+                RecordingTerminalAction::Continue
             }
             Err(err) => {
                 // Never silently vanish if finalization failed during Quit — show error
                 // so the user sees any preserved `.part` path.
                 self.quit_pending = false;
                 self.show_toast(ctx, "Recording Failed", err, true, None);
+                RecordingTerminalAction::ErrorShown
             }
         }
-        false
     }
 
     /// Returns `true` if shutdown completed and event processing should stop.

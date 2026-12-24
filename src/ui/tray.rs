@@ -28,6 +28,50 @@ const WM_TOGGLE_PRINT_SCREEN: u32 = WM_APP + 5;
 const WM_SET_RECORDING_ACTIVE: u32 = WM_APP + 6;
 const WM_SET_RECORDING_IDLE: u32 = WM_APP + 7;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutSnapshot {
+    hotkey: String,
+    quick_copy_hotkey: Option<String>,
+    quick_translate_hotkey: Option<String>,
+    quick_ask_hotkey: Option<String>,
+    record_hotkey: Option<String>,
+    override_print_screen: bool,
+}
+
+impl ShortcutSnapshot {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            hotkey: cfg.hotkey.clone(),
+            quick_copy_hotkey: cfg.quick_copy_hotkey.clone(),
+            quick_translate_hotkey: cfg.quick_translate_hotkey.clone(),
+            quick_ask_hotkey: cfg.quick_ask_hotkey.clone(),
+            record_hotkey: cfg.record_hotkey.clone(),
+            override_print_screen: cfg.override_print_screen,
+        }
+    }
+
+    fn print_screen_copies(&self) -> bool {
+        self.quick_copy_hotkey
+            .as_deref()
+            .is_some_and(is_bare_print_screen_spec)
+    }
+
+    fn print_screen_records(&self) -> bool {
+        self.record_hotkey
+            .as_deref()
+            .is_some_and(is_bare_print_screen_spec)
+    }
+}
+
+fn primary_uses_print_screen_label(
+    hotkey: &str,
+    print_screen_active: bool,
+    print_screen_copies: bool,
+) -> bool {
+    let primary_hook = print_screen_active && is_bare_print_screen_spec(hotkey);
+    primary_hook || (print_screen_active && !print_screen_copies)
+}
+
 #[derive(Default)]
 struct HotkeySlots {
     primary: AtomicU32,
@@ -58,29 +102,29 @@ impl HotkeySlots {
 
     fn fallback_bindings(
         &self,
-        cfg: &AppConfig,
+        shortcuts: &ShortcutSnapshot,
         print_screen_active: bool,
     ) -> Vec<FallbackShortcut> {
         [
             (
                 &self.primary,
-                Some(cfg.hotkey.as_str()),
+                Some(shortcuts.hotkey.as_str()),
                 print_screen_active,
             ),
             (
                 &self.copy,
-                cfg.quick_copy_hotkey.as_deref(),
+                shortcuts.quick_copy_hotkey.as_deref(),
                 print_screen_active,
             ),
             (
                 &self.translate,
-                cfg.quick_translate_hotkey.as_deref(),
+                shortcuts.quick_translate_hotkey.as_deref(),
                 false,
             ),
-            (&self.ask, cfg.quick_ask_hotkey.as_deref(), false),
+            (&self.ask, shortcuts.quick_ask_hotkey.as_deref(), false),
             (
                 &self.record,
-                cfg.record_hotkey.as_deref(),
+                shortcuts.record_hotkey.as_deref(),
                 print_screen_active,
             ),
         ]
@@ -367,6 +411,7 @@ struct TrayRuntime {
     print_screen_fast_copy: Arc<AtomicBool>,
     recording_active: bool,
     record_hotkey_conflict: bool,
+    applied_shortcuts: ShortcutSnapshot,
     menu: TrayMenu,
     cfg: AppConfig,
     path: PathBuf,
@@ -376,7 +421,11 @@ struct TrayRuntime {
 impl TrayRuntime {
     fn new(cfg: AppConfig, path: PathBuf, ui: UiSender) -> Option<Self> {
         let copy = print_screen_copies(&cfg);
-        let label = format_hotkey_label(&cfg.hotkey, cfg.override_print_screen && !copy);
+        let applied_shortcuts = ShortcutSnapshot::from_config(&cfg);
+        let label = format_hotkey_label(
+            &cfg.hotkey,
+            primary_uses_print_screen_label(&cfg.hotkey, cfg.override_print_screen, copy),
+        );
         let menu = TrayMenu::new(&cfg, &label);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.build()))
@@ -410,6 +459,7 @@ impl TrayRuntime {
             print_screen_fast_copy: Arc::new(AtomicBool::new(copy)),
             recording_active: false,
             record_hotkey_conflict: false,
+            applied_shortcuts,
             registration,
             icon,
             menu,
@@ -437,29 +487,29 @@ impl TrayRuntime {
         Ok(())
     }
 
-    fn configure_shortcuts(&mut self) -> Vec<String> {
+    fn configure_shortcuts(&mut self, shortcuts: &ShortcutSnapshot) -> Vec<String> {
         let mut warnings = Vec::new();
-        if let Err(err) = self.sync_print_screen_hook(self.cfg.override_print_screen) {
+        if let Err(err) = self.sync_print_screen_hook(shortcuts.override_print_screen) {
             log::warn!("Failed to install PrintScreen hook: {err}");
             warnings.push(format!("PrintScreen override failed: {err}"));
         }
         self.menu
             .print_screen
             .set_checked(self.print_screen.is_some());
-        self.register_hotkeys(&mut warnings);
+        self.register_hotkeys_from(shortcuts, &mut warnings);
         warnings
     }
 
-    fn register_hotkeys(&mut self, warnings: &mut Vec<String>) {
+    fn register_hotkeys_from(&mut self, shortcuts: &ShortcutSnapshot, warnings: &mut Vec<String>) {
         self.record_hotkey_conflict = false;
         let hooked = self.print_screen.is_some();
-        let copy = print_screen_copies(&self.cfg);
+        let copy = shortcuts.print_screen_copies();
         self.print_screen_fast_copy.store(copy, Ordering::SeqCst);
         let Some(manager) = &mut self.registration else {
             return;
         };
         manager.clear_all();
-        let spec = &self.cfg.hotkey;
+        let spec = &shortcuts.hotkey;
         let primary_hook = hooked && is_bare_print_screen_spec(spec);
         let id = if primary_hook {
             manager.clear_primary();
@@ -482,16 +532,15 @@ impl TrayRuntime {
             &self.menu.trigger,
             spec,
             id != 0,
-            primary_hook || (hooked && !copy),
+            primary_uses_print_screen_label(spec, hooked, copy),
         );
 
-        let cfg = &self.cfg;
         if hooked && copy {
             manager.clear_quick_copy();
             self.slots.copy.store(0, Ordering::SeqCst);
             self.menu.fast_copy.set_text("Fast Copy Snip (PrtSc)");
         } else {
-            let spec = cfg.quick_copy_hotkey.as_deref();
+            let spec = shortcuts.quick_copy_hotkey.as_deref();
             record_shortcut(
                 &self.slots.copy,
                 manager.register_quick_copy_from_str(spec),
@@ -502,12 +551,12 @@ impl TrayRuntime {
         }
         record_shortcut(
             &self.slots.translate,
-            manager.register_secondary_from_str(cfg.quick_translate_hotkey.as_deref()),
+            manager.register_secondary_from_str(shortcuts.quick_translate_hotkey.as_deref()),
             "Quick-translate",
             None,
             warnings,
         );
-        let spec = cfg.quick_ask_hotkey.as_deref();
+        let spec = shortcuts.quick_ask_hotkey.as_deref();
         record_shortcut(
             &self.slots.ask,
             manager.register_quick_ask_from_str(spec),
@@ -515,8 +564,8 @@ impl TrayRuntime {
             Some((&self.menu.quick_ask, "Quick AI Ask", spec)),
             warnings,
         );
-        let record_spec = cfg.record_hotkey.as_deref();
-        if hooked && record_spec.is_some_and(is_bare_print_screen_spec) {
+        let record_spec = shortcuts.record_hotkey.as_deref();
+        if hooked && shortcuts.print_screen_records() {
             self.slots.record.store(0, Ordering::SeqCst);
             self.record_hotkey_conflict = true;
             self.menu.record.set_text(format_record_menu_label(
@@ -571,7 +620,7 @@ impl TrayRuntime {
         if let Some(hook) = &mut self.fallback {
             hook.update(
                 self.slots
-                    .fallback_bindings(&self.cfg, self.print_screen.is_some()),
+                    .fallback_bindings(&self.applied_shortcuts, self.print_screen.is_some()),
             );
         }
     }
@@ -580,7 +629,7 @@ impl TrayRuntime {
         // Elevated foreground windows can swallow RegisterHotKey. Both callbacks share IDs for deduplication.
         let bindings = self
             .slots
-            .fallback_bindings(&self.cfg, self.print_screen.is_some());
+            .fallback_bindings(&self.applied_shortcuts, self.print_screen.is_some());
         let ui = self.ui.clone();
         let slots = self.slots.clone();
         self.fallback = ShortcutFallbackHook::install(bindings, move |id| {
@@ -674,21 +723,25 @@ impl TrayRuntime {
             }
         };
         self.cfg = updated;
-        let copy = print_screen_copies(&self.cfg);
-        let prtsc_for_record = self
-            .cfg
-            .record_hotkey
-            .as_deref()
-            .is_some_and(is_bare_print_screen_spec);
-        if is_bare_print_screen_spec(&self.cfg.hotkey) || copy || prtsc_for_record {
-            self.register_hotkeys(&mut Vec::new());
+        // Keep the working applied shortcut chords intact across PrintScreen toggles even if
+        // config.json currently holds an unapplied/invalid hotkey after an earlier rollback.
+        self.applied_shortcuts.override_print_screen = desired;
+        let shortcuts = self.applied_shortcuts.clone();
+        let copy = shortcuts.print_screen_copies();
+        let prtsc_for_record = shortcuts.print_screen_records();
+        if is_bare_print_screen_spec(&shortcuts.hotkey) || copy || prtsc_for_record {
+            self.register_hotkeys_from(&shortcuts, &mut Vec::new());
         } else {
             update_tray_hotkey_labels(
                 &self.icon,
                 &self.menu.trigger,
-                &self.cfg.hotkey,
+                &shortcuts.hotkey,
                 self.slots.primary.load(Ordering::SeqCst) != 0,
-                self.print_screen.is_some(),
+                primary_uses_print_screen_label(
+                    &shortcuts.hotkey,
+                    self.print_screen.is_some(),
+                    copy,
+                ),
             );
             if self.recording_active {
                 let _ = self.icon.set_tooltip(Some("Reticle — Recording..."));
@@ -787,24 +840,26 @@ impl TrayRuntime {
                 return;
             }
         };
-        let prev_cfg = self.cfg.clone();
+        let prev_shortcuts = self.applied_shortcuts.clone();
         let prev_prtsc_active = self.print_screen.is_some();
+        let next_shortcuts = ShortcutSnapshot::from_config(&new_cfg);
         self.cfg = new_cfg.clone();
-        let mut warnings = self.configure_shortcuts();
+        let mut warnings = self.configure_shortcuts(&next_shortcuts);
         // If reload failed to register any primary shortcut while the previous config had a
         // working set, roll back hotkeys so the user isn't left stranded without working shortcuts.
         if !warnings.is_empty()
             && self.slots.primary.load(Ordering::SeqCst) == 0
-            && !(self.print_screen.is_some() && is_bare_print_screen_spec(&new_cfg.hotkey))
+            && !(self.print_screen.is_some() && is_bare_print_screen_spec(&next_shortcuts.hotkey))
         {
             let _ = self.sync_print_screen_hook(prev_prtsc_active);
             self.menu
                 .print_screen
                 .set_checked(self.print_screen.is_some());
-            self.cfg = prev_cfg;
-            self.register_hotkeys(&mut Vec::new());
+            self.register_hotkeys_from(&prev_shortcuts, &mut Vec::new());
             warnings
                 .push("Kept previous working shortcuts until conflict is resolved.".to_string());
+        } else {
+            self.applied_shortcuts = next_shortcuts;
         }
         self.update_fallback_hook();
         match autostart::sync(new_cfg.auto_start) {
@@ -831,26 +886,28 @@ impl TrayRuntime {
     fn handle_recording_state(&mut self, active: bool) {
         self.recording_active = active;
         self.menu.record.set_text(format_record_menu_label(
-            self.cfg.record_hotkey.as_deref(),
+            self.applied_shortcuts.record_hotkey.as_deref(),
             self.recording_active,
             self.record_hotkey_conflict,
         ));
         if self.recording_active {
             let _ = self.icon.set_tooltip(Some("Reticle — Recording..."));
         } else {
-            let copy = print_screen_copies(&self.cfg);
+            let hooked = self.print_screen.is_some();
+            let copy = self.applied_shortcuts.print_screen_copies();
             update_tray_hotkey_labels(
                 &self.icon,
                 &self.menu.trigger,
-                &self.cfg.hotkey,
+                &self.applied_shortcuts.hotkey,
                 self.slots.primary.load(Ordering::SeqCst) != 0,
-                self.print_screen.is_some() && !copy,
+                primary_uses_print_screen_label(&self.applied_shortcuts.hotkey, hooked, copy),
             );
         }
     }
 
     fn run(&mut self, tid: u32) {
-        let warnings = self.configure_shortcuts();
+        let initial_shortcuts = self.applied_shortcuts.clone();
+        let warnings = self.configure_shortcuts(&initial_shortcuts);
         if !warnings.is_empty() {
             self.ui.toast("Hotkey Conflict", warnings.join("\n"), true);
         }
@@ -961,8 +1018,9 @@ mod tests {
             ..Default::default()
         };
         let ids = |cfg: &AppConfig, active| {
+            let shortcuts = ShortcutSnapshot::from_config(cfg);
             slots
-                .fallback_bindings(cfg, active)
+                .fallback_bindings(&shortcuts, active)
                 .into_iter()
                 .map(|b| b.id)
                 .collect::<Vec<_>>()
@@ -986,5 +1044,9 @@ mod tests {
         );
         assert_eq!(format_hotkey_label("PrintScreen", true), "PrintScreen");
         assert_eq!(format_hotkey_label("PrtSc", true), "PrtSc");
+        assert!(primary_uses_print_screen_label("PrintScreen", true, true));
+        assert!(primary_uses_print_screen_label("Alt+O", true, false));
+        assert!(!primary_uses_print_screen_label("Alt+O", true, true));
+        assert!(!primary_uses_print_screen_label("PrintScreen", false, true));
     }
 }

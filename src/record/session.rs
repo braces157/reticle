@@ -1,25 +1,25 @@
 use crate::clipboard;
-use crate::record::audio::{AudioMixer, AUDIO_SAMPLE_RATE};
-use crate::record::capture::{is_wgc_supported, WgcCapturer};
+use crate::record::audio::{AUDIO_SAMPLE_RATE, AudioMixer};
+use crate::record::capture::{WgcCapturer, is_wgc_supported};
 use crate::record::clock::ActiveClock;
 use crate::record::encode::{EncoderConfig, Mp4Encoder};
-use crate::record::gpu::{nv12_to_square_rgba_thumb, D3dVideoPipeline};
+use crate::record::gpu::{D3dVideoPipeline, nv12_to_square_rgba_thumb};
 use crate::record::save;
 use crate::record::target::{
-    compute_output_dimensions, compute_video_bitrate, is_window_still_valid, WindowHealth,
+    WindowHealth, compute_output_dimensions, compute_video_bitrate, is_window_still_valid,
 };
 use crate::record::types::{
     HudSnapshot, RecordArtifact, RecordControl, RecordPhase, RecordQuality, RecordRequest,
     RecordTarget, VideoThumb,
 };
-use crate::ui::{wake_ui, EguiContextSlot, UiEvent};
+use crate::ui::{EguiContextSlot, UiEvent, wake_ui};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const HUD_READY_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -90,8 +90,7 @@ impl RecordController {
     }
 
     pub fn is_active(&self) -> bool {
-        self.snapshot.phase().is_active()
-            || self.worker.as_ref().is_some_and(|h| !h.is_finished())
+        self.snapshot.phase().is_active() || self.worker.as_ref().is_some_and(|h| !h.is_finished())
     }
 
     /// Reaps a finished worker thread handle and ensures snapshot resets even after unexpected panic.
@@ -131,11 +130,12 @@ impl RecordController {
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<RecordControl>();
         self.snapshot.reset();
-        self.snapshot.set_phase(if request.settings.countdown_secs > 0 {
-            RecordPhase::Countdown
-        } else {
-            RecordPhase::Starting
-        });
+        self.snapshot
+            .set_phase(if request.settings.countdown_secs > 0 {
+                RecordPhase::Countdown
+            } else {
+                RecordPhase::Starting
+            });
         self.snapshot
             .set_countdown(u32::from(request.settings.countdown_secs));
 
@@ -261,7 +261,7 @@ fn preserve_nonempty_or_cleanup(partial_path: &Path) -> bool {
     match std::fs::metadata(partial_path) {
         Ok(meta) if meta.len() > 0 => true,
         _ => {
-            save::discard_partial_file(partial_path);
+            let _ = save::discard_partial_file(partial_path);
             false
         }
     }
@@ -363,7 +363,8 @@ fn run_recording_worker(
     let fps = if settings.fps == 60 { 60 } else { 30 };
 
     // Validate output folder and free space before touching capture devices.
-    let (partial_path, final_path) = match save::prepare_output_paths(settings.save_dir.as_deref()) {
+    let (partial_path, final_path) = match save::prepare_output_paths(settings.save_dir.as_deref())
+    {
         Ok(paths) => paths,
         Err(err) => return WorkerOutcome::Failed(err),
     };
@@ -376,7 +377,7 @@ fn run_recording_worker(
     let mut pipeline = match D3dVideoPipeline::new() {
         Ok(p) => p,
         Err(err) => {
-            save::discard_partial_file(&partial_path);
+            let _ = save::discard_partial_file(&partial_path);
             return WorkerOutcome::Failed(format!("Graphics initialization failed: {err}"));
         }
     };
@@ -387,7 +388,10 @@ fn run_recording_worker(
         while !ready_flag.load(Ordering::Acquire) && Instant::now() < gate_deadline {
             while let Ok(ctrl) = ctrl_rx.try_recv() {
                 if matches!(ctrl, RecordControl::Discard | RecordControl::Stop) {
-                    save::discard_partial_file(&partial_path);
+                    if let Err(err) = save::discard_partial_file(&partial_path) {
+                        log::warn!("{err}");
+                        return WorkerOutcome::Failed(err);
+                    }
                     return WorkerOutcome::Discarded;
                 }
             }
@@ -395,17 +399,14 @@ fn run_recording_worker(
         }
     }
 
-    let mut capturer = match WgcCapturer::start(
-        pipeline.device(),
-        &request.target,
-        settings.capture_cursor,
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            save::discard_partial_file(&partial_path);
-            return WorkerOutcome::Failed(format!("Could not start capture session: {err}"));
-        }
-    };
+    let mut capturer =
+        match WgcCapturer::start(pipeline.device(), &request.target, settings.capture_cursor) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = save::discard_partial_file(&partial_path);
+                return WorkerOutcome::Failed(format!("Could not start capture session: {err}"));
+            }
+        };
 
     // Optional countdown while WGC warms up; Discard/Stop cancels cleanly.
     if settings.countdown_secs > 0 {
@@ -422,13 +423,16 @@ fn run_recording_worker(
             while let Ok(ctrl) = ctrl_rx.try_recv() {
                 if matches!(ctrl, RecordControl::Discard | RecordControl::Stop) {
                     capturer.stop();
-                    save::discard_partial_file(&partial_path);
+                    if let Err(err) = save::discard_partial_file(&partial_path) {
+                        log::warn!("{err}");
+                        return WorkerOutcome::Failed(err);
+                    }
                     return WorkerOutcome::Discarded;
                 }
             }
             if capturer.is_closed() {
                 capturer.stop();
-                save::discard_partial_file(&partial_path);
+                let _ = save::discard_partial_file(&partial_path);
                 return WorkerOutcome::Failed(
                     "Target window closed before recording started.".to_string(),
                 );
@@ -449,13 +453,16 @@ fn run_recording_worker(
         while let Ok(ctrl) = ctrl_rx.try_recv() {
             if matches!(ctrl, RecordControl::Discard | RecordControl::Stop) {
                 capturer.stop();
-                save::discard_partial_file(&partial_path);
+                if let Err(err) = save::discard_partial_file(&partial_path) {
+                    log::warn!("{err}");
+                    return WorkerOutcome::Failed(err);
+                }
                 return WorkerOutcome::Discarded;
             }
         }
         if capturer.is_closed() {
             capturer.stop();
-            save::discard_partial_file(&partial_path);
+            let _ = save::discard_partial_file(&partial_path);
             return WorkerOutcome::Failed(
                 "Target window closed before any frame was captured.".to_string(),
             );
@@ -466,7 +473,7 @@ fn run_recording_worker(
         }
         if Instant::now() >= first_frame_deadline {
             capturer.stop();
-            save::discard_partial_file(&partial_path);
+            let _ = save::discard_partial_file(&partial_path);
             return WorkerOutcome::Failed(
                 "Timed out waiting for the first captured frame (the window may be minimized or protected).".to_string(),
             );
@@ -479,7 +486,7 @@ fn run_recording_worker(
         Ok(c) => c,
         Err(err) => {
             capturer.stop();
-            save::discard_partial_file(&partial_path);
+            let _ = save::discard_partial_file(&partial_path);
             return WorkerOutcome::Failed(err);
         }
     };
@@ -520,7 +527,7 @@ fn run_recording_worker(
                 m.stop();
             }
             capturer.stop();
-            save::discard_partial_file(&partial_path);
+            let _ = save::discard_partial_file(&partial_path);
             return WorkerOutcome::Failed(err);
         }
     };
@@ -623,7 +630,8 @@ fn run_recording_worker(
                 RecordControl::ToggleSystemMute => {
                     let was_muted = snapshot.is_system_muted();
                     let next = !was_muted;
-                    if was_muted && !next
+                    if was_muted
+                        && !next
                         && let Some(ref mut m) = audio_mixer
                     {
                         // Flush muted-period packets so unmuting never leaks prior audio.
@@ -635,7 +643,8 @@ fn run_recording_worker(
                 RecordControl::ToggleMicMute => {
                     let was_muted = snapshot.is_mic_muted();
                     let next = !was_muted;
-                    if was_muted && !next
+                    if was_muted
+                        && !next
                         && let Some(ref mut m) = audio_mixer
                     {
                         // Flush muted-period packets so unmuting never leaks muted mic audio.
@@ -846,14 +855,19 @@ fn run_recording_worker(
 
     if discard_requested {
         drop(encoder);
-        save::discard_partial_file(&partial_path);
+        if let Err(err) = save::discard_partial_file(&partial_path) {
+            log::warn!("{err}");
+            return WorkerOutcome::Failed(err);
+        }
         log::info!("Recording discarded by user");
         return WorkerOutcome::Discarded;
     }
 
     if encoded_video_frames == 0 {
         drop(encoder);
-        save::discard_partial_file(&partial_path);
+        if let Err(err) = save::discard_partial_file(&partial_path) {
+            log::warn!("{err}");
+        }
         return WorkerOutcome::Failed(
             fatal_err.unwrap_or_else(|| "No video frames were recorded.".to_string()),
         );
@@ -940,7 +954,7 @@ fn run_recording_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::{monitors, ScreenRect};
+    use crate::capture::{ScreenRect, monitors};
 
     #[test]
     fn compute_area_crop_rejects_out_of_bounds_area_instead_of_expanding() {
@@ -986,10 +1000,8 @@ mod tests {
             return;
         };
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "reticle_real_record_smoke_{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("reticle_real_record_smoke_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         let crop_w = (primary.rect.width.min(640)) & !1;

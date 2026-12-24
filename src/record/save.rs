@@ -2,9 +2,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::core::PCWSTR;
 
 /// Minimum free disk space required before starting a new recording (100 MiB).
 pub const MIN_FREE_DISK_BYTES: u64 = 100 * 1024 * 1024;
@@ -55,15 +55,8 @@ pub fn check_free_disk_space(dir: &Path) -> Result<u64, String> {
 
     // SAFETY: `wide` is null-terminated and lives for the duration of the call;
     // `free_available` is a valid aligned stack `u64`.
-    unsafe {
-        GetDiskFreeSpaceExW(
-            PCWSTR(wide.as_ptr()),
-            Some(&mut free_available),
-            None,
-            None,
-        )
-    }
-    .map_err(|e| format!("failed to check free disk space for {}: {e}", dir.display()))?;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_available), None, None) }
+        .map_err(|e| format!("failed to check free disk space for {}: {e}", dir.display()))?;
 
     Ok(free_available)
 }
@@ -134,9 +127,48 @@ pub fn finalize_partial_file(partial_path: &Path, final_path: &Path) -> Result<u
     Ok(size)
 }
 
-/// Best-effort deletion of a partial recording file.
-pub fn discard_partial_file(partial_path: &Path) {
-    let _ = fs::remove_file(partial_path);
+/// Deletes a partial recording file, treating `NotFound` as success.
+///
+/// If deletion fails (e.g. sharing violation or permissions), attempts to rename the file
+/// outside Reticle's `.mp4.part` recovery pattern so startup orphan recovery will not resurrect
+/// a discarded recording, and returns an error naming the retained path.
+pub fn discard_partial_file(partial_path: &Path) -> Result<(), String> {
+    match fs::remove_file(partial_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            let quarantined = quarantine_partial_file(partial_path);
+            let kept = quarantined.as_deref().unwrap_or(partial_path);
+            Err(format!(
+                "Recording discarded, but temporary file could not be deleted ({err}). File remains at {}",
+                kept.display()
+            ))
+        }
+    }
+}
+
+fn quarantine_partial_file(partial_path: &Path) -> Option<PathBuf> {
+    let dst = unique_discarded_path(partial_path)?;
+    fs::rename(partial_path, &dst).ok().map(|()| dst)
+}
+
+fn unique_discarded_path(partial_path: &Path) -> Option<PathBuf> {
+    let base = partial_path
+        .to_str()
+        .and_then(|s| s.strip_suffix(".part"))
+        .map(|prefix| format!("{prefix}.discarded"))
+        .unwrap_or_else(|| format!("{}.discarded", partial_path.display()));
+    let first = PathBuf::from(&base);
+    if !first.exists() {
+        return Some(first);
+    }
+    for n in 1..=999u32 {
+        let candidate = PathBuf::from(format!("{base}.{n}"));
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Scans the recordings directory for orphaned Reticle `.mp4.part` files left by a crash.
@@ -498,7 +530,10 @@ mod tests {
         fs::write(&f0, b"video").unwrap();
         let (p1, f1) = unique_output_paths_in_dir(&dir, stem).expect("second");
         assert_eq!(f1.file_name().unwrap(), "Reticle_20261224_061800_1.mp4");
-        assert_eq!(p1.file_name().unwrap(), "Reticle_20261224_061800_1.mp4.part");
+        assert_eq!(
+            p1.file_name().unwrap(),
+            "Reticle_20261224_061800_1.mp4.part"
+        );
 
         // Block _1 via leftover .mp4.part
         fs::write(&p1, b"partial").unwrap();
@@ -533,8 +568,48 @@ mod tests {
         assert!(finalize_partial_file(&partial_path, &final_path).is_err());
         assert!(!final_path.exists());
 
-        discard_partial_file(&partial_path);
+        discard_partial_file(&partial_path).expect("discard empty partial");
         assert!(!partial_path.exists());
+        discard_partial_file(&partial_path).expect("discard missing partial is ok");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_partial_file_reports_locked_file_and_quarantine_blocks_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir = make_temp_dir("discard-quarantine");
+        let locked_path = dir.join("Reticle_20260412_120000.mp4.part");
+        fs::write(&locked_path, make_valid_fmp4_bytes()).unwrap();
+
+        // Hold an open handle without FILE_SHARE_DELETE to simulate Explorer/AV locking the file.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked_path)
+            .unwrap();
+        let err = discard_partial_file(&locked_path)
+            .expect_err("locked partial file must propagate deletion failure");
+        assert!(
+            err.contains("Reticle_20260412_120000.mp4.part"),
+            "error should report retained file path; got: {err}"
+        );
+        assert!(locked_path.exists());
+        drop(lock_handle);
+
+        // Quarantining moves the file outside `.mp4.part` so startup recovery never resurrects it.
+        let quarantined = quarantine_partial_file(&locked_path)
+            .expect("quarantine should rename unlocked partial outside .mp4.part");
+        assert!(quarantined.to_string_lossy().ends_with(".mp4.discarded"));
+        assert!(!locked_path.exists());
+        assert!(quarantined.exists());
+        assert!(
+            recover_orphaned_in_dir(&dir).is_empty(),
+            "startup orphan recovery must never resurrect a quarantined discarded recording"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

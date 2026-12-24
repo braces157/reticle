@@ -23,16 +23,20 @@ pub struct MonitorInfo {
     pub hmonitor: isize,
 }
 
-/// Enumerates all active display monitors in physical virtual-screen coordinates with their `HMONITOR`.
-pub fn monitors() -> Vec<MonitorInfo> {
-    unsafe extern "system" fn enum_proc(
+fn enumerate_monitors<T>(map: fn(HMONITOR, ScreenRect) -> T) -> Vec<T> {
+    struct State<T> {
+        map: fn(HMONITOR, ScreenRect) -> T,
+        out: Vec<T>,
+    }
+
+    unsafe extern "system" fn enum_proc<T>(
         monitor: HMONITOR,
         _dc: HDC,
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        // SAFETY: `data` points to a valid `Vec<MonitorInfo>` alive for the duration of EnumDisplayMonitors.
-        let out = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
+        // SAFETY: `data` points to a valid `State<T>` alive for the duration of EnumDisplayMonitors.
+        let state = unsafe { &mut *(data.0 as *mut State<T>) };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -43,36 +47,45 @@ pub fn monitors() -> Vec<MonitorInfo> {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             if w > 0 && h > 0 {
-                out.push(MonitorInfo {
-                    rect: ScreenRect {
-                        x: r.left,
-                        y: r.top,
-                        width: w,
-                        height: h,
-                    },
-                    hmonitor: monitor.0 as isize,
-                });
+                let rect = ScreenRect {
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                };
+                state.out.push((state.map)(monitor, rect));
             }
         }
         BOOL(1)
     }
 
-    let mut list = Vec::new();
-    // SAFETY: Standard read-only Win32 monitor enumeration with a stack-owned Vec pointer.
+    let mut state = State {
+        map,
+        out: Vec::new(),
+    };
+    // SAFETY: Standard read-only Win32 monitor enumeration with a stack-owned State pointer.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
             None,
-            Some(enum_proc),
-            LPARAM((&raw mut list) as isize),
+            Some(enum_proc::<T>),
+            LPARAM((&raw mut state) as isize),
         );
     }
-    list
+    state.out
+}
+
+/// Enumerates all active display monitors in physical virtual-screen coordinates with their `HMONITOR`.
+pub fn monitors() -> Vec<MonitorInfo> {
+    enumerate_monitors(|monitor, rect| MonitorInfo {
+        rect,
+        hmonitor: monitor.0 as isize,
+    })
 }
 
 /// Enumerates all active display monitors in physical virtual-screen coordinates.
 pub fn monitor_rects() -> Vec<ScreenRect> {
-    monitors().into_iter().map(|m| m.rect).collect()
+    enumerate_monitors(|_, rect| rect)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

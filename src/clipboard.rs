@@ -13,7 +13,6 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::w;
 
 const CLIPBOARD_RETRIES: usize = 3;
@@ -51,12 +50,7 @@ fn with_open_clipboard<T, F>(mut op: F) -> Result<T, ClipboardError>
 where
     F: FnMut() -> Result<T, String>,
 {
-    // SAFETY: Read-only lookup of our own uniquely titled root viewport HWND.
-    let owner_hwnd = unsafe {
-        FindWindowW(None, w!("Reticle"))
-            .ok()
-            .filter(|h| !h.is_invalid())
-    };
+    let owner_hwnd = crate::ui::window::find_own_window_by_title("Reticle");
     let mut last_err = None;
     for attempt in 0..CLIPBOARD_RETRIES {
         // SAFETY: Standard Win32 clipboard lock scoped to `ClipboardGuard`.
@@ -159,14 +153,37 @@ pub fn copy_file_path(path: &Path) -> Result<(), ClipboardError> {
     let drop_effect = DROPEFFECT_COPY.to_le_bytes();
 
     with_open_clipboard(|| unsafe {
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
-        let hdrop = alloc_hglobal_bytes(&dropfiles)?;
-        set_clipboard_data_no_empty(CF_HDROP, hdrop)?;
-
         let effect_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        if effect_fmt != 0 {
-            let heffect = alloc_hglobal_bytes(&drop_effect)?;
-            set_clipboard_data_no_empty(effect_fmt, heffect)?;
+        let hdrop = alloc_hglobal_bytes(&dropfiles)?;
+        let heffect = if effect_fmt != 0 {
+            match alloc_hglobal_bytes(&drop_effect) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    let _ = GlobalFree(Some(hdrop));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(err) = EmptyClipboard() {
+            let _ = GlobalFree(Some(hdrop));
+            if let Some(h) = heffect {
+                let _ = GlobalFree(Some(h));
+            }
+            return Err(format!("EmptyClipboard: {err}"));
+        }
+
+        if let Err(err) = set_clipboard_data_no_empty(CF_HDROP, hdrop) {
+            if let Some(h) = heffect {
+                let _ = GlobalFree(Some(h));
+            }
+            return Err(err);
+        }
+
+        if let Some(h) = heffect {
+            set_clipboard_data_no_empty(effect_fmt, h)?;
         }
         Ok(())
     })
