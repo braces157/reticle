@@ -348,21 +348,30 @@ impl AppConfig {
     }
 }
 
-/// Atomically loads the latest `config.json` (falling back to `fallback`), applies `mutate`,
-/// and persists it via temporary-file write + replace under `CONFIG_IO_LOCK`.
+/// Atomically loads the latest `config.json` (falling back to `fallback` ONLY when the file does
+/// not exist yet), applies `mutate`, and persists it via temporary-file write + replace under
+/// `CONFIG_IO_LOCK`.
+///
+/// If an existing `config.json` cannot be read or contains malformed JSON, returns `ReadFailed`
+/// or `ParseFailed` without overwriting the file so custom hotkeys and credentials stay intact.
 pub fn update_config_file(
     path: &Path,
     fallback: &AppConfig,
     mutate: impl FnOnce(&mut AppConfig),
 ) -> Result<AppConfig, ConfigError> {
     let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cfg = if path.exists() {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| AppConfig::from_json_str(&raw).ok())
-            .unwrap_or_else(|| fallback.clone())
-    } else {
-        fallback.clone()
+    let mut cfg = match fs::read_to_string(path) {
+        Ok(raw) => AppConfig::from_json_str(&raw).map_err(|source| ConfigError::ParseFailed {
+            path: path.to_path_buf(),
+            source,
+        })?,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
+        Err(source) => {
+            return Err(ConfigError::ReadFailed {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
     };
     mutate(&mut cfg);
     cfg.record.normalize();
@@ -437,20 +446,8 @@ pub fn load_or_create() -> Result<(AppConfig, PathBuf), ConfigError> {
 
 pub fn load_or_create_at(path: &Path) -> Result<AppConfig, ConfigError> {
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
         let default_cfg = AppConfig::default();
-        let json = default_cfg
-            .to_pretty_json()
-            .expect("default AppConfig serialization cannot fail");
-        fs::write(path, json).map_err(|source| ConfigError::WriteFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        default_cfg.save_to(path)?;
         return Ok(default_cfg);
     }
 
@@ -663,5 +660,30 @@ mod tests {
         assert_eq!(cfg.record_hotkey, None);
         assert_eq!(cfg.record.fps, 30);
         assert_eq!(cfg.record.countdown_secs, 10);
+    }
+
+    #[test]
+    fn update_config_file_preserves_malformed_existing_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "reticle_cfg_malformed_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.json");
+        let malformed = "{ \"hotkey\": \"Ctrl+Alt+O\", broken_json";
+        fs::write(&path, malformed).expect("write malformed");
+
+        let res = update_config_file(&path, &AppConfig::default(), |cfg| {
+            cfg.record.fps = 60;
+        });
+        assert!(matches!(res, Err(ConfigError::ParseFailed { .. })));
+        assert_eq!(
+            fs::read_to_string(&path).expect("read original"),
+            malformed,
+            "malformed config file must never be overwritten"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

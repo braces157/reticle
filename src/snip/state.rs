@@ -132,6 +132,21 @@ impl ResizeHandle {
             Self::W => Pos2::new(rect.left(), rect.center().y),
         }
     }
+
+    pub fn phys_anchor(self, rect: ScreenRect) -> ScreenPt {
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        match self {
+            Self::Nw => ScreenPt { x: rect.x, y: rect.y },
+            Self::N => ScreenPt { x: cx, y: rect.y },
+            Self::Ne => ScreenPt { x: rect.right(), y: rect.y },
+            Self::E => ScreenPt { x: rect.right(), y: cy },
+            Self::Se => ScreenPt { x: rect.right(), y: rect.bottom() },
+            Self::S => ScreenPt { x: cx, y: rect.bottom() },
+            Self::Sw => ScreenPt { x: rect.x, y: rect.bottom() },
+            Self::W => ScreenPt { x: rect.x, y: cy },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +159,10 @@ pub enum DragMode {
     Resize {
         handle: ResizeHandle,
         original: ScreenRect,
+        /// Delta from initial click point to the handle's physical edge anchor so dragging a
+        /// clamped border handle never jumps inward on the first frame.
+        offset_x: i32,
+        offset_y: i32,
     },
 }
 
@@ -237,13 +256,18 @@ pub fn apply_drag(drag: DragMode, cursor: ScreenPt, bounds: ScreenRect) -> Scree
                 height: original.height,
             }
         }
-        DragMode::Resize { handle, original } => {
+        DragMode::Resize {
+            handle,
+            original,
+            offset_x,
+            offset_y,
+        } => {
             let mut left = original.x;
             let mut top = original.y;
             let mut right = original.right();
             let mut bottom = original.bottom();
-            let cx = cursor.x.clamp(bounds.x, bounds.right());
-            let cy = cursor.y.clamp(bounds.y, bounds.bottom());
+            let cx = (cursor.x + offset_x).clamp(bounds.x, bounds.right());
+            let cy = (cursor.y + offset_y).clamp(bounds.y, bounds.bottom());
 
             match handle {
                 ResizeHandle::Nw => {
@@ -474,6 +498,8 @@ mod tests {
         let drag = DragMode::Resize {
             handle: ResizeHandle::Nw,
             original: orig,
+            offset_x: 0,
+            offset_y: 0,
         };
         // Drag past bottom-right corner
         let resized = apply_drag(drag, ScreenPt { x: 500, y: 500 }, bounds);
@@ -481,6 +507,18 @@ mod tests {
         assert_eq!(resized.height, MIN_SNIP_SIZE);
         assert_eq!(resized.right(), 300);
         assert_eq!(resized.bottom(), 300);
+
+        // Grabbing a clamped right-edge handle 6px inside the monitor border causes zero jump.
+        let full = bounds_1080p();
+        let grab_pt = ScreenPt { x: 1914, y: 540 };
+        let anchor = ResizeHandle::E.phys_anchor(full);
+        let edge_drag = DragMode::Resize {
+            handle: ResizeHandle::E,
+            original: full,
+            offset_x: anchor.x - grab_pt.x,
+            offset_y: anchor.y - grab_pt.y,
+        };
+        assert_eq!(apply_drag(edge_drag, grab_pt, bounds), full);
     }
 
     #[test]

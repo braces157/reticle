@@ -199,9 +199,11 @@ fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
                 recovered.push(target);
             }
         } else if salvage_file_prefix(&path, &target, valid_len).is_ok() {
-            // Preserve the original `.part` ONLY if salvage failed; once complete fragments are
-            // durably copied to `target`, remove `.part` so subsequent startups don't duplicate it.
-            let _ = fs::remove_file(&path);
+            // Preserve the original truncated `.part` bytes under a `.bak` suffix so no tail
+            // bytes are lost while preventing subsequent startups from re-recovering it forever.
+            if let Some(backup) = unique_backup_path(&path) {
+                let _ = fs::rename(&path, &backup);
+            }
             recovered.push(target);
         }
     }
@@ -331,29 +333,73 @@ fn validate_recoverable_fmp4(path: &Path, file_len: u64) -> Option<u64> {
     }
 }
 
+fn unique_backup_path(original: &Path) -> Option<PathBuf> {
+    let mut base = original.as_os_str().to_os_string();
+    base.push(".bak");
+    let first = PathBuf::from(&base);
+    if !first.exists() {
+        return Some(first);
+    }
+    for idx in 1..=MAX_COLLISION_SUFFIX {
+        let mut cand = base.clone();
+        cand.push(format!(".{idx}"));
+        let p = PathBuf::from(cand);
+        if !p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn salvage_file_prefix(src: &Path, dst: &Path, len: u64) -> Result<(), String> {
     use std::io::{Read, Write};
 
-    let mut reader = fs::File::open(src).map_err(|e| format!("open partial failed: {e}"))?;
-    let mut writer = fs::File::create(dst).map_err(|e| format!("create salvaged failed: {e}"))?;
-    let mut remaining = len;
-    let mut buf = [0u8; 64 * 1024];
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        let n = reader
-            .read(&mut buf[..to_read])
-            .map_err(|e| format!("read partial failed: {e}"))?;
-        if n == 0 {
-            let _ = fs::remove_file(dst);
-            return Err("unexpected EOF while salvaging recording".to_string());
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".salvaging.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let write_res: Result<(), String> = (|| {
+        let mut reader = fs::File::open(src).map_err(|e| format!("open partial failed: {e}"))?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("create salvage temp failed: {e}"))?;
+        let mut remaining = len;
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = reader
+                .read(&mut buf[..to_read])
+                .map_err(|e| format!("read partial failed: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF while salvaging recording".to_string());
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write salvaged failed: {e}"))?;
+            remaining -= n as u64;
         }
         writer
-            .write_all(&buf[..n])
-            .map_err(|e| format!("write salvaged failed: {e}"))?;
-        remaining -= n as u64;
+            .flush()
+            .map_err(|e| format!("flush salvaged failed: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    writer.flush().map_err(|e| format!("flush salvaged failed: {e}"))?;
-    Ok(())
+
+    if dst.exists() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("salvage target already exists: {}", dst.display()));
+    }
+
+    fs::rename(&tmp_path, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("publish salvaged recording failed: {e}")
+    })
 }
 
 fn unique_output_paths_in_dir(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -565,10 +611,12 @@ mod tests {
         assert_eq!(fs::read(&recovered[0]).unwrap(), valid_bytes);
         assert_eq!(fs::read(&recovered[1]).unwrap(), valid_bytes);
 
-        // Empty Reticle partial deleted; unrelated/unicode/unfinalized files untouched.
+        // Empty Reticle partial deleted; truncated partial preserved as `.bak`; unrelated/unicode/unfinalized untouched.
+        let truncated_bak = dir.join("Reticle_20261224_060300.mp4.part.bak");
         assert!(!empty_reticle.exists());
         assert!(!valid_fmp4_reticle.exists());
         assert!(!truncated_fmp4_reticle.exists());
+        assert_eq!(fs::read(&truncated_bak).unwrap(), truncated_bytes);
         assert!(unicode_mp4.exists());
         assert!(unicode_part.exists());
         assert!(unrelated_part.exists());

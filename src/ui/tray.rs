@@ -934,7 +934,8 @@ pub fn spawn_tray_and_hotkey_thread(
                         WM_RELOAD_CONFIG => {
                             match config::load_or_create_at(&config_path) {
                                 Ok(new_cfg) => {
-                                    latest_config = new_cfg.clone();
+                                    let prev_cfg = latest_config.clone();
+                                    let prev_prtsc_active = print_screen_hook.is_some();
                                     let mut warns = Vec::new();
                                     match sync_print_screen_hook(&mut print_screen_hook, new_cfg.override_print_screen) {
                                         Ok(()) => print_screen_item.set_checked(new_cfg.override_print_screen),
@@ -957,10 +958,44 @@ pub fn spawn_tray_and_hotkey_thread(
                                         &mut record_hotkey_conflict,
                                     ) {
                                         warns.push(hk_warn);
+                                        // If reload failed to register any primary shortcut while the
+                                        // previous config had a working set, roll back hotkeys so the
+                                        // user isn't left stranded without working shortcuts.
+                                        if slots.active.load(Ordering::SeqCst) == 0
+                                            && !(print_screen_hook.is_some()
+                                                && is_bare_print_screen_spec(&new_cfg.hotkey))
+                                        {
+                                            let _ = sync_print_screen_hook(
+                                                &mut print_screen_hook,
+                                                prev_prtsc_active,
+                                            );
+                                            print_screen_item.set_checked(print_screen_hook.is_some());
+                                            let _ = register_and_report(
+                                                &mut hotkey_reg,
+                                                &prev_cfg,
+                                                &tray,
+                                                &trigger_item,
+                                                &fast_copy_item,
+                                                &record_item,
+                                                &quick_ask_item,
+                                                &slots,
+                                                print_screen_hook.is_some(),
+                                                recording_active,
+                                                &mut record_hotkey_conflict,
+                                            );
+                                            warns.push(
+                                                "Kept previous working shortcuts until conflict is resolved."
+                                                    .to_string(),
+                                            );
+                                        } else {
+                                            latest_config = new_cfg.clone();
+                                        }
+                                    } else {
+                                        latest_config = new_cfg.clone();
                                     }
                                     if let Some(hook) = shortcut_hook.as_mut() {
                                         hook.update(fallback_bindings(
-                                            &new_cfg,
+                                            &latest_config,
                                             print_screen_hook.is_some(),
                                             &slots,
                                         ));

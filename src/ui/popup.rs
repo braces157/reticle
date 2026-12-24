@@ -788,7 +788,13 @@ impl SnipPopupApp {
             }
             ctx.request_repaint_after(Duration::from_millis(50));
         } else {
-            self.complete_shutdown(ctx);
+            // Drain any queued terminal RecordingFinished(Err) before shutting down so a
+            // failure/recovery-path toast is never silently lost on Quit.
+            self.quit_pending = true;
+            self.process_events(ctx);
+            if self.quit_pending && !self.recorder.is_active() {
+                self.complete_shutdown(ctx);
+            }
         }
     }
 
@@ -1240,9 +1246,20 @@ impl SnipPopupApp {
         if self.config.target_language.eq_ignore_ascii_case(new_lang) {
             return;
         }
-        self.config.target_language = new_lang.to_string();
-        if let Err(err) = self.config.save_to(&self.config_path) {
-            log::warn!("Failed to persist updated target_language: {err}");
+        let next_lang = new_lang.to_string();
+        self.config.target_language = next_lang.clone();
+        match config::update_config_file(&self.config_path, &self.config, |cfg| {
+            cfg.target_language = next_lang;
+        }) {
+            Ok(merged) => {
+                self.config = merged;
+                self.config_mtime = std::fs::metadata(&self.config_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+            }
+            Err(err) => {
+                log::warn!("Failed to persist updated target_language: {err}");
+            }
         }
         if self.last_crop.is_some() {
             self.dispatch_processing(ctx, self.active_action, false);
@@ -1503,7 +1520,12 @@ impl SnipPopupApp {
                     }
                 }
                 UiEvent::ConfigUpdated { config, toast } => {
-                    let config = *config;
+                    // Prefer the latest valid on-disk config so a delayed tray ConfigUpdated
+                    // snapshot can never revert newer UI-saved recording/language preferences.
+                    let config = std::fs::read_to_string(&self.config_path)
+                        .ok()
+                        .and_then(|raw| AppConfig::from_json_str(&raw).ok())
+                        .unwrap_or(*config);
                     let mut warnings = Vec::new();
                     if let Err(err) = self.ssh_tunnel.sync(config.ssh_tunnel.as_ref()) {
                         log::warn!("SSH tunnel sync failed: {err}");
@@ -2157,7 +2179,11 @@ impl eframe::App for SnipPopupApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
         self.poll_pending_capture(ctx);
-        self.recorder.poll_finished_worker();
+        if self.recorder.poll_finished_worker() {
+            // Re-drain events after reaping the worker so a just-queued RecordingFinished(Err)
+            // clears `quit_pending` and stays visible before shutdown proceeds.
+            self.process_events(ctx);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.recorder.is_active() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request_quit(ctx);
@@ -2166,7 +2192,10 @@ impl eframe::App for SnipPopupApp {
             if self.recorder.is_active() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             } else {
-                self.complete_shutdown(ctx);
+                self.process_events(ctx);
+                if self.quit_pending && !self.recorder.is_active() {
+                    self.complete_shutdown(ctx);
+                }
             }
         }
         let pin_events = self.pins.drain_pending_events(ctx);

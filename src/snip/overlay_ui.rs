@@ -1000,15 +1000,23 @@ impl SnipOverlaySession {
                     self.capture_shape = CaptureShape::FullScreen;
                 }
                 if let OverlayStage::Adjusting { rect, drag } = self.stage {
-                    let mon = active_monitor_for(rect, &self.monitors, bounds);
-                    let clamped = rect.clamp_to(mon);
-                    if clamped.is_valid_snip() {
-                        self.stage = OverlayStage::Adjusting {
-                            rect: clamped,
-                            drag,
-                        };
-                    } else {
-                        self.stage = OverlayStage::Idle;
+                    // Preserve an unchanged locked window (which may legitimately span two
+                    // monitors) without clamping its rectangle and breaking Window targeting.
+                    let preserves_locked_window = self
+                        .locked_window
+                        .as_ref()
+                        .is_some_and(|w| w.rect == rect);
+                    if !preserves_locked_window {
+                        let mon = active_monitor_for(rect, &self.monitors, bounds);
+                        let clamped = rect.clamp_to(mon);
+                        if clamped.is_valid_snip() {
+                            self.stage = OverlayStage::Adjusting {
+                                rect: clamped,
+                                drag,
+                            };
+                        } else {
+                            self.stage = OverlayStage::Idle;
+                        }
                     }
                 }
             }
@@ -1139,6 +1147,8 @@ impl SnipOverlaySession {
         if !clamped.is_valid_snip() {
             return;
         }
+        self.doc = AnnotationDoc::default();
+        self.doc_revision = self.doc_revision.wrapping_add(1);
         self.active_tool = None;
         self.color_popover_open = false;
         self.in_progress = None;
@@ -1771,11 +1781,14 @@ impl SnipOverlaySession {
                     self.commit_pending_text();
                     let pt: ScreenPt = logical_to_phys(pos, canvas, bounds);
                     if let Some(handle) = hit_test_handle(pos, sel_log, HANDLE_HIT_RADIUS) {
+                        let anchor = handle.phys_anchor(rect);
                         self.stage = OverlayStage::Adjusting {
                             rect,
                             drag: Some(DragMode::Resize {
                                 handle,
                                 original: rect,
+                                offset_x: anchor.x - pt.x,
+                                offset_y: anchor.y - pt.y,
                             }),
                         };
                     } else if sel_log.contains(pos) {

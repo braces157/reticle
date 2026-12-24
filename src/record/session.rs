@@ -581,6 +581,9 @@ fn run_recording_worker(
                     user_paused = !user_paused;
                     let should_pause = user_paused || auto_paused_minimized;
                     if should_pause && !clock.is_paused() {
+                        // Freeze active clock BEFORE flushing so encoder flush latency never
+                        // leaks into the active timeline on resume.
+                        clock.pause();
                         let pause_hns = clock.elapsed_hns();
                         if let Err(err) = flush_pending_video(
                             &mut pending_video,
@@ -602,7 +605,6 @@ fn run_recording_worker(
                             egui_slot,
                             &mut warning,
                         );
-                        clock.pause();
                         next_due_hns = pause_hns;
                         if let Some(ref mut m) = audio_mixer {
                             m.discard_pending();
@@ -667,6 +669,7 @@ fn run_recording_worker(
                     if !auto_paused_minimized {
                         auto_paused_minimized = true;
                         if !clock.is_paused() {
+                            clock.pause();
                             let pause_hns = clock.elapsed_hns();
                             if let Err(err) = flush_pending_video(
                                 &mut pending_video,
@@ -688,7 +691,6 @@ fn run_recording_worker(
                                 egui_slot,
                                 &mut warning,
                             );
-                            clock.pause();
                             next_due_hns = pause_hns;
                             if let Some(ref mut m) = audio_mixer {
                                 m.discard_pending();
