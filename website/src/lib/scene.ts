@@ -197,6 +197,7 @@ export function initScene(openDemo: (view: string) => void): void {
   const pause = root.querySelector<HTMLButtonElement>('[data-rec="pause"]');
   const saved = root.querySelector<HTMLElement>('.rec-saved');
   let clock = 0;
+  let restart = 0;
   let seconds = 0;
   const stamp = () => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
   const showTime = () => time && (time.textContent = stamp());
@@ -216,14 +217,18 @@ export function initScene(openDemo: (view: string) => void): void {
   }
   function stopClock(): void {
     window.clearInterval(clock);
+    window.clearTimeout(restart);
     setPaused(false);
     root!.classList.remove('is-saved');
   }
   pause?.addEventListener('click', () => setPaused(!root.classList.contains('is-paused')));
   root.querySelector('[data-rec="stop"]')?.addEventListener('click', () => {
-    if (saved) saved.textContent = `${stamp()} · copied to your clipboard`;
+    window.clearTimeout(restart);
+    if (saved) saved.textContent = `${stamp()} · no file created`;
     root.classList.add('is-saved');
-    window.setTimeout(() => step === LAST && startClock(), 3200);
+    restart = window.setTimeout(() => {
+      if (step === LAST) startClock();
+    }, 3200);
   });
 
   /* Controls */

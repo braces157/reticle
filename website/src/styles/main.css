@@ -41,7 +41,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 svg { fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 ::selection { background: var(--vermilion); color: var(--ink); }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
-.hero :focus-visible, .top :focus-visible, .pin:focus-visible { outline-color: #fff; }
+.hero :focus-visible, .top :focus-visible, .pin:focus-visible, .cmd :focus-visible, .trybox :focus-visible { outline-color: #fff; }
 
 .wrap { max-width: 1440px; margin-inline: auto; padding-inline: var(--gutter); }
 .privacy h2, .get h2 {
@@ -164,7 +164,7 @@ kbd {
   cursor: move;
 }
 .sel:focus-visible { outline: 4px solid #fff; outline-offset: 0; }
-.hero[data-state="frozen"] .sel { animation: freeze 520ms var(--ease) backwards; }
+.hero[data-state="frozen"] .sel { touch-action: none; animation: freeze 520ms var(--ease) backwards; }
 @keyframes freeze { from { box-shadow: 0 0 0 200vmax rgb(2 7 12 / 0); outline-offset: 70px; outline-color: transparent; } }
 .is-gliding .sel, .is-gliding .bar { transition: transform 320ms var(--ease), width 320ms var(--ease), height 320ms var(--ease); }
 .sel-size {
@@ -389,13 +389,13 @@ button.bar { border: 0; cursor: pointer; }
 .try { margin-top: 26px; }
 .try p { margin-top: 12px; color: #a5adb5; font-size: 0.875rem; }
 
-.trybox { width: min(1280px, calc(100vw - 32px), calc((100svh - 100px) * 1.6)); max-width: none; max-height: none; padding: 0; border: 0; border-radius: 14px; overflow: hidden; background: var(--obsidian); color: #f5f5f7; box-shadow: 0 0 0 1px var(--hairline), 0 40px 120px #000; }
+.trybox { width: min(1280px, calc(100vw - 32px), calc((100svh - 100px) * 1.6)); max-width: none; max-height: calc(100dvh - 32px); padding: 0; border: 0; border-radius: 14px; overflow: hidden; background: var(--obsidian); color: #f5f5f7; box-shadow: 0 0 0 1px var(--hairline), 0 40px 120px #000; }
 .trybox::backdrop { background: rgb(3 5 8 / 0.8); }
 .trybox-head { display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 8px 0 18px; font-size: 0.9375rem; }
 .trybox-head button { display: grid; place-items: center; width: 38px; height: 38px; border: 0; border-radius: 9px; background: none; }
 .trybox-head button:hover { background: #2f2f35; }
 .trybox-head svg { width: 18px; }
-.trybox-stage { overflow: auto hidden; }
+.trybox-stage { overflow: auto; max-height: calc(100dvh - 84px); }
 .trybox iframe { display: block; width: 100%; aspect-ratio: 16 / 10; border: 0; background: #14161c; color-scheme: dark; }
 
 /* ---------- Privacy ---------- */
@@ -532,5 +532,7 @@ button.bar { border: 0; cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
+  :is([data-step="3"], [data-step="4"]) .before { opacity: 0; }
+  :is([data-step="3"], [data-step="4"]) .after { opacity: 1; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }

@@ -13,7 +13,10 @@ export function initTry(): (view: string) => void {
     (frame.contentWindow as DemoWindow | null)?.showReticle?.(wanted);
     // On phones the desktop is wider than the screen, so start where the action is.
     const pane = frame.parentElement;
-    if (pane) pane.scrollLeft = frame.clientWidth * (FOCUS[wanted] ?? 0.05);
+    if (pane) {
+      pane.scrollLeft = frame.clientWidth * (FOCUS[wanted] ?? 0.05);
+      pane.scrollTop = 0;
+    }
   };
 
   document.getElementById('try-close')?.addEventListener('click', () => box.close());
