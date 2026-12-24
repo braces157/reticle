@@ -13,6 +13,7 @@ use crate::capture::{
     visible_windows,
 };
 use crate::record::{MIN_RECORD_SIZE, RecordRequest, RecordSettings, RecordTarget};
+use crate::scroll::{MIN_SCROLL_HEIGHT, MIN_SCROLL_WIDTH, ScrollRequest};
 use crate::snip::annotate::{
     AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation, PALETTE, StrokeSize,
     phys_pt_to_logical, rgba_to_c32,
@@ -45,6 +46,7 @@ pub enum SnipOverlayResult {
         doc_revision: u64,
     },
     RecordRequested(RecordRequest),
+    ScrollRequested(ScrollRequest),
     DelayedRecapture {
         delay_secs: u8,
         mode: SnipMode,
@@ -146,7 +148,7 @@ impl SnipOverlaySession {
             active_idle_monitor,
             last_cursor_phys,
             mode_bar: FloatingBar::new("snip-capture-mode-bar", 420.0, 40.0),
-            actions_bar: FloatingBar::new("snip-actions-bar", 512.0, 40.0),
+            actions_bar: FloatingBar::new("snip-actions-bar", 590.0, 40.0),
             draw_bar: FloatingBar::new("snip-draw-tools-bar", 40.0, 334.0),
             color_popover: FloatingBar::new("snip-color-size-popover", 287.0, 40.0),
             record_settings_popover: FloatingBar::new("snip-record-settings-popover", 264.0, 202.0),
@@ -210,6 +212,18 @@ impl SnipOverlaySession {
         let mut cropped = self.capture.crop_to_rgba(rect).ok()?;
         composite_annotations(&mut cropped, &self.doc);
         Some((cropped, rev))
+    }
+
+    /// Why scrolling capture is unavailable for the current selection, if it is.
+    fn scroll_blocker(&self) -> Option<&'static str> {
+        let rect = self.stage.selection_rect()?;
+        if !self.doc.is_empty() || self.pending_text.is_some() {
+            Some("Scrolling capture can’t keep annotations. Undo them first.")
+        } else if rect.width < MIN_SCROLL_WIDTH || rect.height < MIN_SCROLL_HEIGHT {
+            Some("Select a larger area to use scrolling capture")
+        } else {
+            None
+        }
     }
 
     fn base_viewport_builder() -> ViewportBuilder {
@@ -776,6 +790,14 @@ impl SnipOverlaySession {
         let Some(rect) = self.stage.selection_rect() else {
             return SnipOverlayResult::Cancelled;
         };
+        // Scrolling capture grabs the live screen, not this frozen one.
+        if command == SnipCommand::ScrollCapture {
+            let bounds = self.capture.bounds();
+            return SnipOverlayResult::ScrollRequested(ScrollRequest {
+                region: rect.clamp_to(bounds),
+                monitor: active_monitor_for(rect, &self.monitors, bounds),
+            });
+        }
         match self.capture.crop_to_rgba(rect) {
             Ok(mut cropped) => {
                 composite_annotations(&mut cropped, &self.doc);

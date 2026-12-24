@@ -129,6 +129,7 @@ impl SnipPopupApp {
     }
 
     pub(super) fn begin_quit(&mut self, ctx: &egui::Context) {
+        self.scroll.cancel();
         if self.recorder.is_active() {
             if !self.quit_pending {
                 log::info!(
@@ -182,7 +183,7 @@ impl SnipPopupApp {
     }
 
     pub(super) fn handle_toggle_record(&mut self, ctx: &egui::Context) {
-        if self.quit_pending {
+        if self.quit_pending || self.scroll.is_active() {
             return;
         }
         if self.recorder.is_active() {

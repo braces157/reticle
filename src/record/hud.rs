@@ -361,7 +361,7 @@ impl RecordHudViewport {
 
                             hud_divider(ui);
 
-                            if hud_stop_btn(ui) {
+                            if hud_stop_btn(ui, "Stop and save") {
                                 pushed.push(RecordControl::Stop);
                             }
 
@@ -482,7 +482,7 @@ impl RecordHudViewport {
     }
 }
 
-fn hud_frame() -> Frame {
+pub(crate) fn hud_frame() -> Frame {
     Frame::new()
         .fill(SURFACE_BG)
         .stroke(Stroke::new(HUD_FRAME_STROKE, SURFACE_BORDER))
@@ -505,7 +505,7 @@ fn apply_hud_win32_style(st: &mut HudRuntimeState) {
     }
 }
 
-fn paint_status_dot(ui: &mut egui::Ui, color: Color32, alpha_factor: f32) {
+pub(crate) fn paint_status_dot(ui: &mut egui::Ui, color: Color32, alpha_factor: f32) {
     // Matches `.live`: 8px dot with `margin: 0 2px 0 10px`
     let (rect, _) = ui.allocate_exact_size(Vec2::new(20.0, HUD_CONTROL_HEIGHT), Sense::hover());
     let a = (alpha_factor.clamp(0.35, 1.0) * 255.0).round() as u8;
@@ -514,7 +514,7 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, alpha_factor: f32) {
         .circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 4.0, c);
 }
 
-fn hud_status_text(
+pub(crate) fn hud_status_text(
     ui: &mut egui::Ui,
     text: &str,
     font: FontId,
@@ -537,7 +537,7 @@ fn hud_status_text(
     );
 }
 
-fn hud_divider(ui: &mut egui::Ui) {
+pub(crate) fn hud_divider(ui: &mut egui::Ui) {
     // Matches `.sep`: 1px wide, 18px tall, `margin: 0 4px`
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, HUD_CONTROL_HEIGHT), Sense::hover());
     let cy = rect.center().y;
@@ -610,7 +610,7 @@ fn hud_icon_btn(
     resp.on_hover_text(tooltip).clicked() && enabled
 }
 
-fn hud_text_btn(ui: &mut egui::Ui, label: &str, danger: bool, tooltip: &str) -> bool {
+pub(crate) fn hud_text_btn(ui: &mut egui::Ui, label: &str, danger: bool, tooltip: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::proportional(12.5),
@@ -656,7 +656,7 @@ fn hud_text_btn(ui: &mut egui::Ui, label: &str, danger: bool, tooltip: &str) -> 
     resp.on_hover_text(tooltip).clicked()
 }
 
-fn hud_stop_btn(ui: &mut egui::Ui) -> bool {
+pub(crate) fn hud_stop_btn(ui: &mut egui::Ui, tooltip: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(
         "Stop".to_string(),
         FontId::proportional(13.0),
@@ -697,7 +697,7 @@ fn hud_stop_btn(ui: &mut egui::Ui) -> bool {
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.on_hover_text("Stop and save").clicked()
+    resp.on_hover_text(tooltip).clicked()
 }
 
 fn clamp_dragged_hud(position: Pos2, size: Vec2, work: Rect) -> Pos2 {

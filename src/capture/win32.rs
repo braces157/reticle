@@ -313,6 +313,26 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
         )
     };
 
+    let mut bgra = blit_screen(origin_x, origin_y, width, height)?;
+    super::hdr::replace_hdr_monitors_in_virtual_bgra(origin_x, origin_y, width, height, &mut bgra);
+
+    Ok(VirtualScreenCapture {
+        origin_x,
+        origin_y,
+        width,
+        height,
+        bgra,
+    })
+}
+
+/// Copies one physical screen rectangle as top-down BGRA through GDI, without HDR tone mapping.
+/// Cheap enough to poll, which scrolling capture does while content settles.
+pub fn blit_screen(
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> Result<Vec<u8>, CaptureError> {
     if width <= 0 || height <= 0 {
         return Err(CaptureError::InvalidScreenBounds { width, height });
     }
@@ -371,23 +391,7 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
         let _ = GdiFlush();
         let _ = SelectObject(mem_dc_guard.0, prev_obj);
         let byte_len = (width as usize) * (height as usize) * 4;
-        let mut bgra = std::slice::from_raw_parts(bits, byte_len).to_vec();
-
-        super::hdr::replace_hdr_monitors_in_virtual_bgra(
-            origin_x,
-            origin_y,
-            width,
-            height,
-            &mut bgra,
-        );
-
-        Ok(VirtualScreenCapture {
-            origin_x,
-            origin_y,
-            width,
-            height,
-            bgra,
-        })
+        Ok(std::slice::from_raw_parts(bits, byte_len).to_vec())
     }
 }
 

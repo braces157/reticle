@@ -1,6 +1,7 @@
 mod ocr;
 mod quick_ask;
 mod record;
+mod scroll;
 mod settings;
 mod thumbnails;
 
@@ -17,6 +18,7 @@ use crate::record::{
     RecordArtifact, RecordController, RecordHudViewport, collect_orphaned_partial_candidates,
     recover_orphaned_candidates,
 };
+use crate::scroll::{ScrollController, ScrollHud};
 use crate::snip::save;
 use crate::snip::{
     ActionOutcome, SnipCommand, SnipMode, SnipOverlayResult, SnipOverlaySession,
@@ -61,6 +63,8 @@ pub(crate) enum ToastKind {
         saved_path: Option<PathBuf>,
         cropped: Arc<CroppedImage>,
         thumb: egui::TextureHandle,
+        /// Replaces the usual title, to say how a scrolling capture ended.
+        headline: Option<&'static str>,
     },
     RecordingDone {
         artifact: RecordArtifact,
@@ -184,6 +188,8 @@ pub struct SnipPopupApp {
     prefetch: PrefetchManager,
     recorder: RecordController,
     record_hud: RecordHudViewport,
+    scroll: ScrollController,
+    scroll_hud: ScrollHud,
     settings: Option<settings::Settings>,
     unsaved_record_base: Option<crate::record::RecordSettings>,
     quit_pending: bool,
@@ -314,6 +320,8 @@ impl SnipPopupApp {
             prefetch: PrefetchManager::new(),
             recorder,
             record_hud,
+            scroll: ScrollController::default(),
+            scroll_hud: ScrollHud::default(),
             settings: None,
             unsaved_record_base: None,
             quit_pending: false,
@@ -445,6 +453,11 @@ impl SnipPopupApp {
     }
 
     pub(super) fn request_snip(&mut self, ctx: &egui::Context, mode: SnipMode) {
+        // The shortcut that starts a snip also ends a scrolling capture, keeping the result.
+        if self.scroll.is_active() {
+            self.scroll.finish();
+            return;
+        }
         if self.quit_pending || self.recorder.is_active() {
             log::info!("Recording or shutdown active; ignoring snip overlay request ({mode:?})");
             return;
@@ -625,6 +638,7 @@ impl SnipPopupApp {
             && self.snip_overlay.is_none()
             && self.pending_capture.is_none()
             && !self.recorder.is_active()
+            && !self.scroll.is_active()
     }
 
     fn show_or_defer_background_toast(
@@ -709,6 +723,7 @@ impl SnipPopupApp {
                 cropped,
                 thumb,
                 saved_path,
+                headline: None,
             },
             anchor,
             TOAST_HEIGHT,
@@ -730,6 +745,10 @@ impl SnipPopupApp {
             SnipOverlayResult::RecordRequested(request) => {
                 self.prefetch.cancel_all();
                 self.start_recording(ctx, request);
+            }
+            SnipOverlayResult::ScrollRequested(request) => {
+                self.prefetch.cancel_all();
+                self.start_scroll_capture(ctx, request);
             }
             SnipOverlayResult::Completed {
                 cropped,
@@ -978,7 +997,12 @@ impl SnipPopupApp {
                     }
                     TriggerSnip(mode) => self.request_snip(ctx, mode),
                     ToggleRecord => self.handle_toggle_record(ctx),
+                    // A window opening now would be stitched into the scrolling capture.
+                    TriggerQuickAsk | OpenSettings if self.scroll.is_active() => {
+                        log::info!("Scrolling capture active; ignoring window request");
+                    }
                     TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
+                    ScrollCaptureFinished(outcome) => self.handle_scroll_finished(ctx, outcome),
                     RecordingFinished(result) => {
                         match self.handle_recording_finished(ctx, result) {
                             record::RecordingTerminalAction::Shutdown => return,
@@ -1039,14 +1063,24 @@ impl SnipPopupApp {
                         title,
                         message,
                         is_warning,
-                    } => self.show_toast(ctx, title, message, is_warning, None),
+                    } => {
+                        // A toast now could end up inside a scrolling capture.
+                        if self.scroll.is_active() {
+                            self.show_or_defer_background_toast(ctx, title, message, is_warning)
+                        } else {
+                            self.show_toast(ctx, title, message, is_warning, None)
+                        }
+                    }
                     ShowBackgroundToast {
                         title,
                         message,
                         is_warning,
                     } => self.show_or_defer_background_toast(ctx, title, message, is_warning),
                     ScreenshotSaved { cropped, path } => {
-                        self.show_screenshot(ctx, cropped, Some(path))
+                        // Saved either way, so during a scrolling capture only the toast is lost.
+                        if !self.scroll.is_active() {
+                            self.show_screenshot(ctx, cropped, Some(path))
+                        }
                     }
                     CapturePrintScreen => {
                         if let Some(settings) = &mut self.settings {
@@ -1306,13 +1340,14 @@ impl SnipPopupApp {
         self.render_overlay_viewport(&ctx);
         self.render_settings(&ctx);
 
-        // Render capture-excluded recording HUD before `!self.visible` early return so the HUD
-        // stays live and interactive while the root popup window remains hidden.
+        // Render capture-excluded HUDs before the `!self.visible` early return so they stay live
+        // and interactive while the root popup window remains hidden.
         if self.record_hud.is_active() {
             for ctrl in self.record_hud.render_and_drain(&ctx) {
                 self.recorder.send_control(ctrl);
             }
         }
+        self.scroll_hud.render(&ctx);
 
         let pin_events = self.pins.render_all(&ctx);
         for ev in pin_events {

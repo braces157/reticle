@@ -28,7 +28,7 @@
 
 ---
 
-Reticle runs in the Windows system tray. Press **Alt+O** to freeze the desktop and select an area. Press **Enter** to copy it, or use the toolbar below the selection to save, pin, extract text, translate, ask a question, or explain code.
+Reticle runs in the Windows system tray. Press **Alt+O** to freeze the desktop and select an area. Press **Enter** to copy it, or use the toolbar below the selection to save, pin, capture a scrolling page, extract text, translate, ask a question, or explain code.
 
 **New in [v0.3.1](https://github.com/braces157/reticle/releases/tag/v0.3.1)** — Reticle now uses the display’s SDR white level and tone maps HDR highlights in screenshots and recordings. This update also fixes shortcut editing, keeps Settings controls accessible on smaller screens, and lets you retry failed Explain follow-ups without losing the conversation.
 
@@ -45,6 +45,15 @@ To upgrade, quit Reticle from the tray, replace `reticle.exe`, and launch the ne
 </p>
 
 By default, screenshots go to `%USERPROFILE%\Pictures\SnipTool` and recordings go to `%USERPROFILE%\Videos\Reticle`. Right-click the tray icon and choose **Open Screenshots** or **Open Recordings** to find them.
+
+## Scrolling capture
+
+Press **Alt+O**, select the part of a page or window that scrolls, then press `S` or choose **Scroll**. Reticle scrolls it for you, stitches the views into one tall image, and copies it when it reaches the end. To stop early and keep what you have, press `Esc` or choose **Stop**. **Cancel** discards it. Hover over the notification to save a PNG.
+
+- **Scroll speed follows the selection.** A small area advances about a third of its height per step, so consecutive views still overlap enough to line up. A tall one advances up to 60%, so a full screen does not crawl. Reticle also measures how far each app really moves, then adjusts the next step and backs off after an overshoot.
+- **Keep the pointer inside the selection.** The mouse wheel goes to whatever is under the pointer, so scrolling pauses while the pointer is elsewhere.
+- **Select only what scrolls.** Sticky headers and footers appear once and the scrollbar is left out, but a fixed sidebar inside the selection repeats down the image, and playing video can cut the capture short.
+- **Limits:** 30,000 px tall or 48 megapixels, whichever comes first. Windows does not let Reticle scroll apps that run as administrator, and a scrolling capture cannot carry annotations.
 
 ## Work with a selection
 
@@ -99,6 +108,8 @@ Right-click the tray icon, choose **Settings**, then select **Save** to apply ch
 | Snip Overlay | `Enter` / `Ctrl+C` | Copy annotated image to clipboard |
 | Snip Overlay | `Ctrl+S` | Save a PNG to the configured folder |
 | Snip Overlay | `P` | Pin floating screenshot on top |
+| Snip Overlay | `S` | Scrolling capture of the selection |
+| Scrolling capture | `Esc` | Stop and keep what was captured |
 | Snip Overlay | `O` | Extract text and open the editor |
 | Snip Overlay | `T` / `E` | Translate / Explain code |
 | Snip Overlay | `Q` | Ask about the selection |

@@ -93,6 +93,8 @@ pub enum SnipCommand {
     Translate,
     ExplainCode,
     QuickAsk,
+    /// Scroll the content under the selection and stitch it into one tall image.
+    ScrollCapture,
     Cancel,
 }
 

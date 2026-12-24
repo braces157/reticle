@@ -13,6 +13,7 @@ mod pin;
 mod prefetch;
 mod providers;
 mod record;
+mod scroll;
 mod snip;
 mod ssh_tunnel;
 mod ui;

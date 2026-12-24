@@ -34,7 +34,8 @@ pub fn execute_snip_command(
     egui_slot: &EguiContextSlot,
 ) -> ActionOutcome {
     match command {
-        SnipCommand::Cancel => ActionOutcome::None,
+        // Scrolling capture starts from the overlay; it never acts on an existing crop.
+        SnipCommand::Cancel | SnipCommand::ScrollCapture => ActionOutcome::None,
         SnipCommand::PinToScreen => ActionOutcome::PinImage(cropped),
         SnipCommand::CopyImage => match clipboard::copy_rgba_image(
             cropped.width as usize,

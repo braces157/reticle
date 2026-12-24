@@ -55,6 +55,7 @@ pub enum UiEvent {
     TriggerQuickAsk,
     RecordingFinished(Result<RecordArtifact, String>),
     RecordingDiscarded,
+    ScrollCaptureFinished(crate::scroll::ScrollOutcome),
     OcrCopyFinished {
         request_id: u64,
         screen_rect: ScreenRect,

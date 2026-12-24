@@ -77,6 +77,7 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
             cropped,
             thumb,
             saved_path,
+            headline,
         } => {
             paint_thumbnail(ui, visual, Some(thumb), false);
             if let Some(path) = saved_path {
@@ -89,7 +90,7 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
                 )
             } else {
                 (
-                    "Copied to clipboard",
+                    headline.unwrap_or("Copied to clipboard"),
                     format!("{} × {}", cropped.width, cropped.height),
                 )
             }
@@ -196,12 +197,17 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
     }
     match kind {
         ToastKind::Screenshot {
-            saved_path: None, ..
+            saved_path: None,
+            cropped,
+            ..
         } => {
             if icon_button(&mut actions, "Save PNG", paint_download_icon) {
                 return Some(Action::Screenshot(SnipCommand::SavePng));
             }
-            if icon_button(&mut actions, "Pin to screen", paint_pin_icon) {
+            // A pin shows the image at full size, so a stitched page would not fit on screen.
+            if cropped.height as i32 <= cropped.screen_rect.height
+                && icon_button(&mut actions, "Pin to screen", paint_pin_icon)
+            {
                 return Some(Action::Pin);
             }
         }
@@ -375,4 +381,69 @@ fn recording_can_be_copied_again_after_auto_copy() {
         out.textures_delta.clear();
     }
     assert!(matches!(action, Some(Action::CopyRecording)));
+}
+
+#[test]
+fn every_scrolling_capture_title_fits_the_notification() {
+    use crate::scroll::EndReason::*;
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx);
+    let thumb = ctx.load_texture(
+        "thumb",
+        egui::ColorImage::filled([4, 4], Color32::BLACK),
+        Default::default(),
+    );
+    let size = Vec2::new(
+        crate::ui::popup::TOAST_WIDTH,
+        crate::ui::popup::TOAST_HEIGHT,
+    );
+    for reason in [ReachedEnd, Stopped, SizeLimit, LostTrack, NothingScrolled] {
+        let kind = ToastKind::Screenshot {
+            // The widest region and tallest result a capture can report.
+            cropped: std::sync::Arc::new(crate::capture::CroppedImage {
+                width: 3840,
+                height: 30_000,
+                rgba: Vec::new(),
+                screen_rect: crate::capture::ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+            }),
+            thumb: thumb.clone(),
+            saved_path: None,
+            headline: Some(reason.headline()),
+        };
+        let mut shown = Vec::new();
+        // Fonts load on the first frame, so check the second.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw_card(ui, &kind, false);
+            });
+            out.textures_delta.clear();
+            shown = out
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.job.text.clone(), text.galley.elided))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        assert_eq!(
+            shown,
+            [
+                (reason.headline().to_owned(), false),
+                ("3840 × 30000".to_owned(), false)
+            ],
+            "{reason:?}"
+        );
+    }
 }
