@@ -1,7 +1,7 @@
 use crate::providers::{AskAttachment, AskRole, SnipAction};
 use crate::snip::toolbar::{
     paint_area_icon, paint_close_icon, paint_copy_icon, paint_download_icon,
-    paint_highlight_tool_icon, paint_pin_icon,
+    paint_highlight_tool_icon, paint_pin_icon, paint_play_icon, paint_video_icon,
 };
 use crate::ui::ocr_highlight;
 use crate::ui::popup::{
@@ -2011,6 +2011,9 @@ pub(crate) fn render_v2_toast(
     let mut trigger_new_snip = false;
     let mut pin_copied = false;
     let mut save_copied = false;
+    let mut copy_recording = false;
+    let mut open_recording = false;
+    let mut reveal_recording = false;
     let mut dismiss = false;
 
     let toast_bg = Color32::from_rgb(20, 20, 25); // #141419
@@ -2164,6 +2167,89 @@ pub(crate) fn render_v2_toast(
                                     });
                                 }
                             }
+                            ToastKind::RecordingDone { artifact, thumb } => {
+                                paint_recording_toast_badge(
+                                    ui,
+                                    thumb.as_ref(),
+                                    artifact.warning.is_some(),
+                                );
+
+                                let secs = artifact.duration.as_secs();
+                                let dur = format!("{:02}:{:02}", secs / 60, secs % 60);
+                                let size_str = format_file_size(artifact.size_bytes);
+                                let meta = format!(
+                                    "{dur} · {size_str} · {}×{}",
+                                    artifact.width, artifact.height
+                                );
+                                let title = if artifact.copied_to_clipboard {
+                                    "Recording copied"
+                                } else {
+                                    "Recording saved"
+                                };
+
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    if hovered || !artifact.copied_to_clipboard {
+                                        ui.label(
+                                            RichText::new(&meta)
+                                                .size(12.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                RichText::new(format!("{dur} · {size_str} ·"))
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                            paint_kbd_chip(ui, "Ctrl V");
+                                            ui.label(
+                                                RichText::new("to paste")
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        });
+                                    }
+                                    if let Some(ref warn) = artifact.warning {
+                                        ui.label(
+                                            RichText::new(warn)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(245, 194, 107)),
+                                        );
+                                    }
+                                });
+
+                                if hovered {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if toast_icon_btn(ui, true, "Dismiss", paint_close_icon) {
+                                            dismiss = true;
+                                        }
+                                        if toast_icon_btn(
+                                            ui,
+                                            false,
+                                            "Show in folder",
+                                            paint_folder_icon,
+                                        ) {
+                                            reveal_recording = true;
+                                        }
+                                        if toast_icon_btn(ui, false, "Open video", paint_play_icon)
+                                        {
+                                            open_recording = true;
+                                        }
+                                        if toast_icon_btn(ui, false, "Copy file", paint_copy_icon) {
+                                            copy_recording = true;
+                                        }
+                                    });
+                                }
+                            }
                             ToastKind::Notice {
                                 title,
                                 message,
@@ -2213,7 +2299,91 @@ pub(crate) fn render_v2_toast(
         app.save_copied_toast_image(ctx);
     } else if trigger_new_snip {
         app.trigger_snip_overlay(ctx);
+    } else if copy_recording {
+        app.copy_recording_toast_file(ctx);
+    } else if open_recording {
+        app.open_recording_toast_file(ctx);
+    } else if reveal_recording {
+        app.reveal_recording_toast_file(ctx);
     }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{:.0} KB", (bytes as f64 / KIB).max(1.0))
+    }
+}
+
+fn paint_recording_toast_badge(
+    ui: &mut egui::Ui,
+    thumb: Option<&egui::TextureHandle>,
+    has_warning: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+    let p = ui.painter();
+    let r = CornerRadius::same(theme::RADIUS_MD);
+    p.rect_filled(rect, r, Color32::from_rgb(24, 24, 30));
+    if let Some(tex) = thumb {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        p.image(tex.id(), rect.shrink(1.0), uv, Color32::WHITE);
+        // Subtle dark scrim + mini play mark so the thumbnail immediately reads as a video frame.
+        p.circle_filled(rect.center(), 9.0, Color32::from_black_alpha(135));
+        let c = rect.center();
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(c.x - 2.6, c.y - 4.0),
+                Pos2::new(c.x - 2.6, c.y + 4.0),
+                Pos2::new(c.x + 4.2, c.y),
+            ],
+            Color32::from_white_alpha(235),
+            Stroke::NONE,
+        ));
+    } else {
+        paint_video_icon(p, rect.center(), Color32::from_rgb(255, 77, 46));
+    }
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        StrokeKind::Inside,
+    );
+    if has_warning {
+        let badge = Pos2::new(rect.max.x - 5.0, rect.max.y - 5.0);
+        p.circle_filled(badge, 6.0, Color32::from_rgb(245, 194, 107));
+    } else {
+        paint_toast_ok_badge(p, rect);
+    }
+}
+
+fn paint_folder_icon(p: &egui::Painter, c: Pos2, color: Color32) {
+    let st = Stroke::new(1.4, color);
+    let body = Rect::from_center_size(c + Vec2::new(0.0, 1.5), Vec2::new(13.0, 9.0));
+    p.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
+    p.line_segment(
+        [
+            Pos2::new(body.min.x + 1.0, body.min.y),
+            Pos2::new(body.min.x + 3.0, body.min.y - 2.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(body.min.x + 3.0, body.min.y - 2.5),
+            Pos2::new(body.min.x + 6.5, body.min.y - 2.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(body.min.x + 6.5, body.min.y - 2.5),
+            Pos2::new(body.min.x + 8.0, body.min.y),
+        ],
+        st,
+    );
 }
 
 fn paint_ready_toast_badge(ui: &mut egui::Ui) {

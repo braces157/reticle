@@ -8,6 +8,13 @@ pub struct ScreenPt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayIntent {
+    #[default]
+    Still,
+    Record,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaptureShape {
     /// Drag any custom rectangle (default).
     #[default]
@@ -49,6 +56,20 @@ impl CaptureShape {
             },
         }
     }
+
+    /// Cycles capture shape on `Tab` / `Shift+Tab` respecting overlay intent.
+    /// In `Record` intent, `AllDisplays` is always excluded (only `Area ↔ Window ↔ FullScreen`).
+    pub fn cycle_for_intent(
+        self,
+        intent: OverlayIntent,
+        multi_monitor: bool,
+        reverse: bool,
+    ) -> Self {
+        match intent {
+            OverlayIntent::Still => self.cycle(multi_monitor, reverse),
+            OverlayIntent::Record => self.cycle(false, reverse),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +80,8 @@ pub enum SnipMode {
     QuickCopy,
     /// Optional 1-step shortcut: drag & release immediately triggers Translate.
     QuickTranslate,
+    /// Opens the unified overlay directly in video Record mode.
+    Record,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +513,7 @@ mod tests {
     #[test]
     fn window_under_point_respects_z_order() {
         let front = WindowCandidate {
+            hwnd: 1,
             rect: ScreenRect {
                 x: 100,
                 y: 100,
@@ -499,6 +523,7 @@ mod tests {
             title: "Front".to_string(),
         };
         let back = WindowCandidate {
+            hwnd: 2,
             rect: ScreenRect {
                 x: 0,
                 y: 0,
@@ -604,5 +629,49 @@ mod tests {
         assert_eq!(multi, CaptureShape::Window);
         multi = multi.cycle(true, true);
         assert_eq!(multi, CaptureShape::Area);
+    }
+
+    #[test]
+    fn cycle_for_intent_respects_still_and_excludes_all_displays_for_record() {
+        // Still intent delegates to cycle()
+        assert_eq!(
+            CaptureShape::FullScreen.cycle_for_intent(OverlayIntent::Still, true, false),
+            CaptureShape::AllDisplays
+        );
+        assert_eq!(
+            CaptureShape::Area.cycle_for_intent(OverlayIntent::Still, true, true),
+            CaptureShape::AllDisplays
+        );
+        assert_eq!(
+            CaptureShape::FullScreen.cycle_for_intent(OverlayIntent::Still, false, false),
+            CaptureShape::Area
+        );
+
+        // Record intent always skips AllDisplays even on multi-monitor setups
+        let mut rec = CaptureShape::Area;
+        rec = rec.cycle_for_intent(OverlayIntent::Record, true, false);
+        assert_eq!(rec, CaptureShape::Window);
+        rec = rec.cycle_for_intent(OverlayIntent::Record, true, false);
+        assert_eq!(rec, CaptureShape::FullScreen);
+        rec = rec.cycle_for_intent(OverlayIntent::Record, true, false);
+        assert_eq!(rec, CaptureShape::Area);
+
+        // Record reverse (Shift+Tab)
+        rec = rec.cycle_for_intent(OverlayIntent::Record, true, true);
+        assert_eq!(rec, CaptureShape::FullScreen);
+        rec = rec.cycle_for_intent(OverlayIntent::Record, true, true);
+        assert_eq!(rec, CaptureShape::Window);
+        rec = rec.cycle_for_intent(OverlayIntent::Record, true, true);
+        assert_eq!(rec, CaptureShape::Area);
+
+        // If somehow starting on AllDisplays in Record mode, wraps safely away from AllDisplays
+        assert_eq!(
+            CaptureShape::AllDisplays.cycle_for_intent(OverlayIntent::Record, true, false),
+            CaptureShape::Area
+        );
+        assert_eq!(
+            CaptureShape::AllDisplays.cycle_for_intent(OverlayIntent::Record, true, true),
+            CaptureShape::Window
+        );
     }
 }

@@ -9,6 +9,10 @@ use crate::providers::{
     build_http_client, try_build_http_client, AskAttachment, AskRequest, AskRole, AskTurn,
     SnipAction, SnipError, SnipOutput,
 };
+use crate::record::{
+    recover_orphaned_recordings, resolve_recordings_dir, RecordArtifact, RecordControl,
+    RecordController, RecordHudViewport, RecordRequest,
+};
 use crate::snip::save;
 use crate::snip::{
     execute_snip_command, hide_overlay_viewport, overlay_viewport_id,
@@ -46,6 +50,10 @@ pub(crate) enum ToastKind {
     },
     CopiedImage {
         cropped: CroppedImage,
+        thumb: Option<egui::TextureHandle>,
+    },
+    RecordingDone {
+        artifact: RecordArtifact,
         thumb: Option<egui::TextureHandle>,
     },
     Notice {
@@ -155,6 +163,10 @@ pub struct SnipPopupApp {
     snip_overlay: Option<SnipOverlaySession>,
     pins: PinManager,
     prefetch: PrefetchManager,
+    recorder: RecordController,
+    record_hud: RecordHudViewport,
+    record_settings_dirty: bool,
+    quit_pending: bool,
     overlay_vp_registered: bool,
     pending_capture: Option<(SnipMode, Instant)>,
     visible: bool,
@@ -192,6 +204,19 @@ impl SnipPopupApp {
         egui_slot: EguiContextSlot,
         tray_controller: TrayController,
     ) -> Self {
+        // Run orphaned recording recovery ONLY in production startup (never in unit tests).
+        let recovered = recover_orphaned_recordings(config.record.save_dir.as_deref());
+        if !recovered.is_empty() {
+            log::info!("Recovered {} orphaned recording(s) at startup", recovered.len());
+            let _ = ui_tx.send(UiEvent::ShowToast {
+                title: "Recovered Recording".to_string(),
+                message: format!(
+                    "Recovered {} interrupted recording(s) in your Recordings folder.",
+                    recovered.len()
+                ),
+                is_warning: false,
+            });
+        }
         Self::with_context(
             &cc.egui_ctx,
             config,
@@ -252,6 +277,8 @@ impl SnipPopupApp {
         let http = build_http_client(config.effective_proxy().as_deref());
 
         let config_mtime = std::fs::metadata(&config_path).ok().and_then(|m| m.modified().ok());
+        let recorder = RecordController::new();
+        let record_hud = RecordHudViewport::new(recorder.snapshot());
 
         Self {
             config,
@@ -266,6 +293,10 @@ impl SnipPopupApp {
             snip_overlay: None,
             pins: PinManager::default(),
             prefetch: PrefetchManager::new(),
+            recorder,
+            record_hud,
+            record_settings_dirty: false,
+            quit_pending: false,
             overlay_vp_registered: false,
             pending_capture: None,
             visible: false,
@@ -426,6 +457,10 @@ impl SnipPopupApp {
     }
 
     fn request_snip(&mut self, ctx: &egui::Context, mode: SnipMode) {
+        if self.quit_pending || self.recorder.is_active() {
+            log::info!("Recording or shutdown active; ignoring snip overlay request ({mode:?})");
+            return;
+        }
         if self.snip_overlay.is_some() || self.pending_capture.is_some() {
             log::info!("Snip overlay already active or pending; ignoring duplicate trigger");
             return;
@@ -492,7 +527,7 @@ impl SnipPopupApp {
                 // never flashes white and mixed-DPI winit logical commands never shift Monitor 2
                 // onto Monitor 1.
                 prepare_overlay_window_cloaked(b);
-                let session = SnipOverlaySession::new(ctx, capture, mode);
+                let session = SnipOverlaySession::new(ctx, capture, mode, self.config.record.clone());
                 self.snip_overlay = Some(session);
                 let vp = overlay_viewport_id();
                 ctx.send_viewport_cmd_to(vp, ViewportCommand::Visible(true));
@@ -628,6 +663,177 @@ impl SnipPopupApp {
         }
     }
 
+    fn show_recording_done_toast(&mut self, ctx: &egui::Context, artifact: RecordArtifact) {
+        self.abort_active_ask();
+        let total = Duration::from_secs(8);
+        let h = if artifact.warning.is_some() { 76.0 } else { TOAST_HEIGHT };
+        let thumb = artifact.poster.as_ref().map(|p| {
+            ctx.load_texture(
+                "toast-record-thumb",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [p.width as usize, p.height as usize],
+                    &p.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        self.content = PopupContent::Toast {
+            kind: ToastKind::RecordingDone { artifact, thumb },
+            total,
+            remaining: total,
+            last_tick: Instant::now(),
+        };
+        let pos = window::compute_toast_pos(ctx, None, TOAST_WIDTH, h);
+        self.show_popup_at(ctx, pos, Vec2::new(TOAST_WIDTH, h));
+    }
+
+    pub(crate) fn copy_recording_toast_file(&mut self, ctx: &egui::Context) {
+        let path = match &self.content {
+            PopupContent::Toast {
+                kind: ToastKind::RecordingDone { artifact, .. },
+                ..
+            } => Some(artifact.path.clone()),
+            _ => None,
+        };
+        if let Some(path) = path {
+            match clipboard::copy_file_path(&path) {
+                Ok(()) => {
+                    if let PopupContent::Toast {
+                        kind: ToastKind::RecordingDone { artifact, .. },
+                        remaining,
+                        total,
+                        ..
+                    } = &mut self.content
+                    {
+                        artifact.copied_to_clipboard = true;
+                        *remaining = *total;
+                    }
+                    self.copied_at = Some(Instant::now());
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    self.show_toast(ctx, "Clipboard Busy", err.to_string(), true, None);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_recording_toast_file(&mut self, ctx: &egui::Context) {
+        let path = match &self.content {
+            PopupContent::Toast {
+                kind: ToastKind::RecordingDone { artifact, .. },
+                ..
+            } => Some(artifact.path.clone()),
+            _ => None,
+        };
+        if let Some(path) = path {
+            window::open_path_in_shell(&path);
+            self.hide_popup(ctx);
+        }
+    }
+
+    pub(crate) fn reveal_recording_toast_file(&mut self, ctx: &egui::Context) {
+        let path = match &self.content {
+            PopupContent::Toast {
+                kind: ToastKind::RecordingDone { artifact, .. },
+                ..
+            } => Some(artifact.path.clone()),
+            _ => None,
+        };
+        if let Some(path) = path {
+            window::reveal_in_explorer(&path);
+            self.hide_popup(ctx);
+        }
+    }
+
+    fn persist_record_settings(&mut self, updated: crate::record::RecordSettings) {
+        if self.config.record == updated && !self.record_settings_dirty {
+            return;
+        }
+        self.config.record = updated.clone();
+        self.record_settings_dirty = true;
+        match config::update_config_file(&self.config_path, &self.config, |cfg| {
+            cfg.record = updated;
+        }) {
+            Ok(merged) => {
+                self.config = merged;
+                self.record_settings_dirty = false;
+                self.config_mtime = std::fs::metadata(&self.config_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+            }
+            Err(err) => {
+                log::warn!("Failed to persist updated record settings (will retry): {err}");
+            }
+        }
+    }
+
+    fn complete_shutdown(&mut self, ctx: &egui::Context) {
+        self.quit_pending = false;
+        self.record_hud.hide(ctx);
+        self.ssh_tunnel.stop();
+        self.pins.close_all(ctx);
+        self.tray_controller.request_shutdown();
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.recorder.is_active() {
+            if !self.quit_pending {
+                log::info!("Quit requested while recording; stopping and waiting for MP4 finalization");
+                self.quit_pending = true;
+                self.snip_overlay = None;
+                hide_overlay_viewport(ctx);
+                self.recorder.send_control(RecordControl::Stop);
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            self.complete_shutdown(ctx);
+        }
+    }
+
+    fn start_recording(&mut self, ctx: &egui::Context, request: RecordRequest) {
+        self.persist_record_settings(request.settings.clone());
+        let target_bounds = request.target.bounds_phys();
+        let monitor_bounds = request.target.monitor_rect_phys();
+        let hud_ready = self.record_hud.show(ctx, target_bounds, monitor_bounds);
+        match self.recorder.start(
+            request,
+            Some(hud_ready),
+            self.ui_tx.clone(),
+            Arc::clone(&self.egui_slot),
+        ) {
+            Ok(()) => {
+                self.tray_controller.set_recording(true);
+            }
+            Err(err) => {
+                log::error!("Failed to start recording: {err}");
+                self.tray_controller.set_recording(false);
+                self.record_hud.hide(ctx);
+                self.show_toast(ctx, "Recording Unavailable", err, true, None);
+            }
+        }
+    }
+
+    fn handle_toggle_record(&mut self, ctx: &egui::Context) {
+        if self.quit_pending {
+            return;
+        }
+        if self.recorder.is_active() {
+            self.recorder.send_control(RecordControl::Stop);
+            ctx.request_repaint();
+            return;
+        }
+        if self.snip_overlay.is_some() {
+            // Dismiss open overlay cleanly if toggle hotkey is pressed while armed.
+            self.snip_overlay = None;
+            hide_overlay_viewport(ctx);
+            self.prefetch.cancel_all();
+            return;
+        }
+        self.request_snip(ctx, SnipMode::Record);
+    }
+
     fn handle_overlay_result(&mut self, ctx: &egui::Context, result: SnipOverlayResult) {
         match result {
             SnipOverlayResult::Cancelled => {
@@ -638,6 +844,10 @@ impl SnipPopupApp {
                 let delay = Duration::from_secs(u64::from(delay_secs));
                 self.pending_capture = Some((mode, Instant::now() + delay));
                 ctx.request_repaint_after(delay);
+            }
+            SnipOverlayResult::RecordRequested(request) => {
+                self.prefetch.cancel_all();
+                self.start_recording(ctx, request);
             }
             SnipOverlayResult::Completed {
                 cropped,
@@ -984,6 +1194,13 @@ impl SnipPopupApp {
             let outcome = ctx.show_viewport_immediate(overlay_viewport_id(), builder, |ui, _| {
                 self.snip_overlay.as_mut().and_then(|s| s.ui(ui))
             });
+            if let Some(updated_rec) = self
+                .snip_overlay
+                .as_mut()
+                .and_then(|s| s.take_updated_record_settings())
+            {
+                self.persist_record_settings(updated_rec);
+            }
             if let Some(result) = outcome {
                 self.snip_overlay = None;
                 hide_overlay_viewport(ctx);
@@ -1097,7 +1314,44 @@ impl SnipPopupApp {
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
                 UiEvent::TriggerSnip(mode) => self.request_snip(ctx, mode),
+                UiEvent::ToggleRecord => self.handle_toggle_record(ctx),
                 UiEvent::TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
+                UiEvent::RecordingFinished(result) => {
+                    self.record_hud.hide(ctx);
+                    self.tray_controller.set_recording(false);
+                    self.recorder.poll_finished_worker();
+                    match result {
+                        Ok(artifact) => {
+                            if self.quit_pending {
+                                self.complete_shutdown(ctx);
+                                return;
+                            }
+                            self.show_recording_done_toast(ctx, artifact);
+                        }
+                        Err(err) => {
+                            // Never silently vanish if finalization failed during Quit — show error
+                            // so the user sees any preserved `.part` path.
+                            self.quit_pending = false;
+                            self.show_toast(ctx, "Recording Failed", err, true, None);
+                        }
+                    }
+                }
+                UiEvent::RecordingDiscarded => {
+                    self.record_hud.hide(ctx);
+                    self.tray_controller.set_recording(false);
+                    self.recorder.poll_finished_worker();
+                    if self.quit_pending {
+                        self.complete_shutdown(ctx);
+                        return;
+                    }
+                    self.show_toast(
+                        ctx,
+                        "Recording Discarded",
+                        "Recording cancelled and temporary file removed.",
+                        false,
+                        None,
+                    );
+                }
                 UiEvent::AskDelta {
                     request_id,
                     provider_label,
@@ -1249,6 +1503,7 @@ impl SnipPopupApp {
                     }
                 }
                 UiEvent::ConfigUpdated { config, toast } => {
+                    let config = *config;
                     let mut warnings = Vec::new();
                     if let Err(err) = self.ssh_tunnel.sync(config.ssh_tunnel.as_ref()) {
                         log::warn!("SSH tunnel sync failed: {err}");
@@ -1326,14 +1581,22 @@ impl SnipPopupApp {
                         ),
                     }
                 }
+                UiEvent::OpenRecordingsFolder => {
+                    match resolve_recordings_dir(self.config.record.save_dir.as_deref()) {
+                        Ok(dir) => {
+                            let _ = std::fs::create_dir_all(&dir);
+                            window::open_path_in_shell(&dir);
+                        }
+                        Err(err) => {
+                            self.show_toast(ctx, "Recordings Folder", err, true, None);
+                        }
+                    }
+                }
                 UiEvent::CloseAllPins => {
                     self.pins.close_all(ctx);
                 }
                 UiEvent::Quit => {
-                    self.ssh_tunnel.stop();
-                    self.pins.close_all(ctx);
-                    self.tray_controller.request_shutdown();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.request_quit(ctx);
                 }
             }
         }
@@ -1894,6 +2157,18 @@ impl eframe::App for SnipPopupApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
         self.poll_pending_capture(ctx);
+        self.recorder.poll_finished_worker();
+        if ctx.input(|i| i.viewport().close_requested()) && self.recorder.is_active() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.request_quit(ctx);
+        }
+        if self.quit_pending {
+            if self.recorder.is_active() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.complete_shutdown(ctx);
+            }
+        }
         let pin_events = self.pins.drain_pending_events(ctx);
         for ev in pin_events {
             self.execute_cropped_command(ctx, ev.cropped, ev.command, 0);
@@ -1910,7 +2185,16 @@ impl SnipPopupApp {
         let ctx = ui.ctx().clone();
         self.process_events(&ctx);
         self.poll_pending_capture(&ctx);
+        self.recorder.poll_finished_worker();
         self.render_overlay_viewport(&ctx);
+
+        // Render capture-excluded recording HUD before `!self.visible` early return so the HUD
+        // stays live and interactive while the root popup window remains hidden.
+        if self.record_hud.is_active() {
+            for ctrl in self.record_hud.render_and_drain(&ctx) {
+                self.recorder.send_control(ctrl);
+            }
+        }
 
         let pin_events = self.pins.render_all(&ctx);
         for ev in pin_events {

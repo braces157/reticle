@@ -1,0 +1,588 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+/// Minimum free disk space required before starting a new recording (100 MiB).
+pub const MIN_FREE_DISK_BYTES: u64 = 100 * 1024 * 1024;
+
+const MAX_COLLISION_SUFFIX: u32 = 999;
+
+/// Resolves the recordings directory from config, defaulting to `%USERPROFILE%\Videos\Reticle`.
+pub fn resolve_recordings_dir(configured: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(raw) = configured {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return Ok(PathBuf::from(profile).join("Videos").join("Reticle"));
+    }
+
+    std::env::current_dir()
+        .map_err(|e| format!("could not determine a default recordings directory: {e}"))
+}
+
+/// Returns free bytes available to the caller on the volume backing `dir`.
+///
+/// If `dir` does not yet exist, walks up to the nearest existing ancestor so the check
+/// works before directory creation without modifying the filesystem.
+pub fn check_free_disk_space(dir: &Path) -> Result<u64, String> {
+    let mut probe = dir;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => break,
+        }
+    }
+
+    let fallback;
+    let query_path = if probe.as_os_str().is_empty() {
+        fallback = std::env::current_dir()
+            .map_err(|e| format!("failed to resolve directory for disk space check: {e}"))?;
+        fallback.as_path()
+    } else {
+        probe
+    };
+
+    let wide = to_wide_null(query_path.as_os_str());
+    let mut free_available: u64 = 0;
+
+    // SAFETY: `wide` is null-terminated and lives for the duration of the call;
+    // `free_available` is a valid aligned stack `u64`.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_available),
+            None,
+            None,
+        )
+    }
+    .map_err(|e| format!("failed to check free disk space for {}: {e}", dir.display()))?;
+
+    Ok(free_available)
+}
+
+/// Prepares unique `(partial_path, final_path)` output paths for a new recording.
+///
+/// Creates the recordings directory if needed and verifies at least
+/// [`MIN_FREE_DISK_BYTES`] are available before returning.
+pub fn prepare_output_paths(configured_dir: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    let dir = resolve_recordings_dir(configured_dir)?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "failed to create recordings directory {}: {e}",
+            dir.display()
+        )
+    })?;
+
+    let free_bytes = check_free_disk_space(&dir)?;
+    if free_bytes < MIN_FREE_DISK_BYTES {
+        let free_mib = free_bytes / (1024 * 1024);
+        let min_mib = MIN_FREE_DISK_BYTES / (1024 * 1024);
+        return Err(format!(
+            "not enough free disk space in {} ({free_mib} MiB available, need at least {min_mib} MiB)",
+            dir.display()
+        ));
+    }
+
+    unique_output_paths_in_dir(&dir, &local_timestamp_stem())
+}
+
+/// Atomically renames `partial_path` to `final_path`, verifies non-zero size, and returns byte size.
+pub fn finalize_partial_file(partial_path: &Path, final_path: &Path) -> Result<u64, String> {
+    let meta = fs::metadata(partial_path).map_err(|e| {
+        format!(
+            "failed to stat partial recording {}: {e}",
+            partial_path.display()
+        )
+    })?;
+    if meta.len() == 0 {
+        return Err(format!(
+            "partial recording {} is empty (0 bytes)",
+            partial_path.display()
+        ));
+    }
+
+    fs::rename(partial_path, final_path).map_err(|e| {
+        format!(
+            "failed to finalize recording {} -> {}: {e}",
+            partial_path.display(),
+            final_path.display()
+        )
+    })?;
+
+    let final_meta = fs::metadata(final_path).map_err(|e| {
+        format!(
+            "failed to stat finalized recording {}: {e}",
+            final_path.display()
+        )
+    })?;
+    let size = final_meta.len();
+    if size == 0 {
+        return Err(format!(
+            "finalized recording {} is empty (0 bytes)",
+            final_path.display()
+        ));
+    }
+
+    Ok(size)
+}
+
+/// Best-effort deletion of a partial recording file.
+pub fn discard_partial_file(partial_path: &Path) {
+    let _ = fs::remove_file(partial_path);
+}
+
+/// Scans the recordings directory for orphaned Reticle `.mp4.part` files left by a crash.
+///
+/// Only touches files matching Reticle's `Reticle_YYYYMMDD_HHMMSS[_N].mp4.part` naming pattern:
+/// - Deletes 0-byte empty partials.
+/// - Validates ISO BMFF box structure (`ftyp` + `moov` + at least one complete `moof`/`mdat`
+///   fragment pair) before recovering to a unique `Recovered_<stem>.mp4`.
+/// - Leaves unrelated files and unrecoverable/non-fragmented `.part` files untouched.
+pub fn recover_orphaned_recordings(configured_dir: Option<&str>) -> Vec<PathBuf> {
+    let Ok(dir) = resolve_recordings_dir(configured_dir) else {
+        return Vec::new();
+    };
+    recover_orphaned_in_dir(&dir)
+}
+
+fn recover_orphaned_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut recovered = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(base_stem) = parse_reticle_partial_stem(name_str) else {
+            continue;
+        };
+
+        if meta.len() == 0 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+
+        let Some(valid_len) = validate_recoverable_fmp4(&path, meta.len()) else {
+            log::warn!(
+                "Leaving unrecoverable partial recording untouched: {}",
+                path.display()
+            );
+            continue;
+        };
+
+        let recovered_stem = format!("Recovered_{base_stem}");
+        let Some(target) = unique_mp4_path(dir, &recovered_stem) else {
+            continue;
+        };
+
+        if valid_len == meta.len() {
+            if fs::rename(&path, &target).is_ok() {
+                recovered.push(target);
+            }
+        } else if salvage_file_prefix(&path, &target, valid_len).is_ok() {
+            // Preserve the original `.part` ONLY if salvage failed; once complete fragments are
+            // durably copied to `target`, remove `.part` so subsequent startups don't duplicate it.
+            let _ = fs::remove_file(&path);
+            recovered.push(target);
+        }
+    }
+
+    recovered
+}
+
+/// Parses strictly Reticle-owned partial names: `Reticle_YYYYMMDD_HHMMSS[_1..999].mp4.part`.
+///
+/// ASCII-only check guarantees UTF-8 safety on arbitrary Unicode filenames in the same directory.
+fn parse_reticle_partial_stem(name: &str) -> Option<&str> {
+    if !name.is_ascii() {
+        return None;
+    }
+    const SUFFIX: &str = ".mp4.part";
+    let stem_len = name.len().checked_sub(SUFFIX.len())?;
+    let suffix = name.get(stem_len..)?;
+    if !suffix.eq_ignore_ascii_case(SUFFIX) {
+        return None;
+    }
+    let stem = name.get(..stem_len)?;
+    let rest = stem.strip_prefix("Reticle_")?;
+    let bytes = rest.as_bytes();
+    // Expect `YYYYMMDD_HHMMSS` (15 bytes), optionally followed by `_<digits>`
+    if bytes.len() < 15 {
+        return None;
+    }
+    if !bytes[..8].iter().all(u8::is_ascii_digit)
+        || bytes[8] != b'_'
+        || !bytes[9..15].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    if bytes.len() > 15 {
+        if bytes[15] != b'_' {
+            return None;
+        }
+        let col = &bytes[16..];
+        if col.is_empty() || col.len() > 4 || !col.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    Some(stem)
+}
+
+/// Walks top-level ISO BMFF boxes and returns the byte offset of the end of the last complete
+/// `moof` + non-empty `mdat` fragment pair when `ftyp`, `moov`, and at least one complete
+/// fragment are present. Returns `None` for non-fragmented/incomplete/corrupt files.
+fn validate_recoverable_fmp4(path: &Path, file_len: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut offset: u64 = 0;
+    let mut saw_ftyp = false;
+    let mut saw_moov = false;
+    let mut prev_was_moof = false;
+    let mut complete_fragments: u32 = 0;
+    let mut last_complete_end: u64 = 0;
+
+    while offset < file_len {
+        let remaining = file_len - offset;
+        if remaining < 8 {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).ok()?;
+
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+
+        let (box_size, header_len): (u64, u64) = match size32 {
+            0 => (remaining, 8),
+            1 => {
+                if remaining < 16 {
+                    break;
+                }
+                let mut ext = [0u8; 8];
+                file.read_exact(&mut ext).ok()?;
+                let s64 = u64::from_be_bytes(ext);
+                if s64 < 16 {
+                    return None;
+                }
+                (s64, 16)
+            }
+            n if n >= 8 => (u64::from(n), 8),
+            _ => return None,
+        };
+
+        let box_end = offset.checked_add(box_size)?;
+        if box_end > file_len {
+            // Trailing box is truncated — stop walking; any prior complete fragments are salvageable.
+            break;
+        }
+
+        match &box_type {
+            b"ftyp" => {
+                saw_ftyp = true;
+                prev_was_moof = false;
+            }
+            b"moov" => {
+                saw_moov = true;
+                prev_was_moof = false;
+            }
+            b"moof" => {
+                prev_was_moof = true;
+            }
+            b"mdat" => {
+                if prev_was_moof && box_size > header_len {
+                    complete_fragments += 1;
+                    last_complete_end = box_end;
+                }
+                prev_was_moof = false;
+            }
+            _ => {
+                prev_was_moof = false;
+            }
+        }
+
+        offset = box_end;
+    }
+
+    if saw_ftyp && saw_moov && complete_fragments > 0 && last_complete_end > 0 {
+        Some(last_complete_end)
+    } else {
+        None
+    }
+}
+
+fn salvage_file_prefix(src: &Path, dst: &Path, len: u64) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let mut reader = fs::File::open(src).map_err(|e| format!("open partial failed: {e}"))?;
+    let mut writer = fs::File::create(dst).map_err(|e| format!("create salvaged failed: {e}"))?;
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = reader
+            .read(&mut buf[..to_read])
+            .map_err(|e| format!("read partial failed: {e}"))?;
+        if n == 0 {
+            let _ = fs::remove_file(dst);
+            return Err("unexpected EOF while salvaging recording".to_string());
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("write salvaged failed: {e}"))?;
+        remaining -= n as u64;
+    }
+    writer.flush().map_err(|e| format!("flush salvaged failed: {e}"))?;
+    Ok(())
+}
+
+fn unique_output_paths_in_dir(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf), String> {
+    let first_final = dir.join(format!("{stem}.mp4"));
+    let first_partial = partial_path_for(&first_final);
+    if !first_final.exists() && !first_partial.exists() {
+        return Ok((first_partial, first_final));
+    }
+
+    for idx in 1..=MAX_COLLISION_SUFFIX {
+        let final_path = dir.join(format!("{stem}_{idx}.mp4"));
+        let partial_path = partial_path_for(&final_path);
+        if !final_path.exists() && !partial_path.exists() {
+            return Ok((partial_path, final_path));
+        }
+    }
+
+    Err(format!(
+        "could not allocate a unique filename for {stem} in {}",
+        dir.display()
+    ))
+}
+
+fn unique_mp4_path(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let first = dir.join(format!("{stem}.mp4"));
+    if !first.exists() {
+        return Some(first);
+    }
+    for idx in 1..=MAX_COLLISION_SUFFIX {
+        let candidate = dir.join(format!("{stem}_{idx}.mp4"));
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn partial_path_for(final_path: &Path) -> PathBuf {
+    let mut os = final_path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn local_timestamp_stem() -> String {
+    // SAFETY: GetLocalTime writes into a valid stack-allocated SYSTEMTIME.
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "Reticle_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "reticle_record_save_test_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_recordings_dir_trims_configured_value() {
+        let dir = resolve_recordings_dir(Some("  C:\\Temp\\Recordings  ")).expect("configured");
+        assert_eq!(dir, PathBuf::from(r"C:\Temp\Recordings"));
+    }
+
+    #[test]
+    fn resolve_recordings_dir_ignores_blank_configured_value() {
+        let dir = resolve_recordings_dir(Some("   ")).expect("default");
+        assert!(dir.ends_with(Path::new("Videos").join("Reticle")) || dir.is_absolute());
+    }
+
+    #[test]
+    fn unique_naming_avoids_final_and_part_collisions() {
+        let dir = make_temp_dir("collisions");
+        let stem = "Reticle_20261224_061800";
+
+        let (p0, f0) = unique_output_paths_in_dir(&dir, stem).expect("first");
+        assert_eq!(f0.file_name().unwrap(), "Reticle_20261224_061800.mp4");
+        assert_eq!(p0.file_name().unwrap(), "Reticle_20261224_061800.mp4.part");
+
+        // Block base via final .mp4
+        fs::write(&f0, b"video").unwrap();
+        let (p1, f1) = unique_output_paths_in_dir(&dir, stem).expect("second");
+        assert_eq!(f1.file_name().unwrap(), "Reticle_20261224_061800_1.mp4");
+        assert_eq!(p1.file_name().unwrap(), "Reticle_20261224_061800_1.mp4.part");
+
+        // Block _1 via leftover .mp4.part
+        fs::write(&p1, b"partial").unwrap();
+        let (_, f2) = unique_output_paths_in_dir(&dir, stem).expect("third");
+        assert_eq!(f2.file_name().unwrap(), "Reticle_20261224_061800_2.mp4");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_partial_file_renames_and_returns_size() {
+        let dir = make_temp_dir("finalize");
+        let final_path = dir.join("clip.mp4");
+        let partial_path = partial_path_for(&final_path);
+
+        fs::write(&partial_path, b"mp4payload").unwrap();
+        let size = finalize_partial_file(&partial_path, &final_path).expect("finalize");
+        assert_eq!(size, 10);
+        assert!(!partial_path.exists());
+        assert_eq!(fs::read(&final_path).unwrap(), b"mp4payload");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_partial_file_rejects_empty_file() {
+        let dir = make_temp_dir("empty");
+        let final_path = dir.join("clip.mp4");
+        let partial_path = partial_path_for(&final_path);
+
+        fs::write(&partial_path, b"").unwrap();
+        assert!(finalize_partial_file(&partial_path, &final_path).is_err());
+        assert!(!final_path.exists());
+
+        discard_partial_file(&partial_path);
+        assert!(!partial_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_bmff_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_valid_fmp4_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&make_bmff_box(b"ftyp", b"isom\0\0\0\x01"));
+        bytes.extend_from_slice(&make_bmff_box(b"moov", b"moovdata"));
+        bytes.extend_from_slice(&make_bmff_box(b"moof", b"moofdata"));
+        bytes.extend_from_slice(&make_bmff_box(b"mdat", b"video-samples-payload"));
+        bytes
+    }
+
+    #[test]
+    fn recover_orphaned_handles_unicode_unrelated_unfinalized_and_valid_fmp4() {
+        let dir = make_temp_dir("recover");
+
+        // Regression for A1: Unicode filenames must never panic during suffix checks.
+        let unicode_mp4 = dir.join("中文视频.mp4");
+        let unicode_part = dir.join("测试录像.mp4.part");
+        let unrelated_part = dir.join("browser_download.mp4.part");
+        let empty_reticle = dir.join("Reticle_20261224_060000.mp4.part");
+        let non_fmp4_reticle = dir.join("Reticle_20261224_060100.mp4.part");
+        let valid_fmp4_reticle = dir.join("Reticle_20261224_060200.mp4.part");
+        let truncated_fmp4_reticle = dir.join("Reticle_20261224_060300.mp4.part");
+        let existing_recovered = dir.join("Recovered_Reticle_20261224_060200.mp4");
+
+        let valid_bytes = make_valid_fmp4_bytes();
+        let mut truncated_bytes = valid_bytes.clone();
+        // Append an incomplete second moof box declaring 500 bytes when only 10 exist.
+        truncated_bytes.extend_from_slice(&500u32.to_be_bytes());
+        truncated_bytes.extend_from_slice(b"moof");
+        truncated_bytes.extend_from_slice(b"ab");
+
+        let mut regular_unfinalized = Vec::new();
+        regular_unfinalized.extend_from_slice(&make_bmff_box(b"ftyp", b"isom\0\0\0\x01"));
+        regular_unfinalized.extend_from_slice(&make_bmff_box(b"mdat", b"raw-no-moov-or-moof"));
+
+        fs::write(&unicode_mp4, b"ok").unwrap();
+        fs::write(&unicode_part, b"leave-me").unwrap();
+        fs::write(&unrelated_part, &valid_bytes).unwrap();
+        fs::write(&empty_reticle, b"").unwrap();
+        fs::write(&non_fmp4_reticle, &regular_unfinalized).unwrap();
+        fs::write(&valid_fmp4_reticle, &valid_bytes).unwrap();
+        fs::write(&truncated_fmp4_reticle, &truncated_bytes).unwrap();
+        fs::write(&existing_recovered, b"older").unwrap();
+
+        let mut recovered = recover_orphaned_in_dir(&dir);
+        recovered.sort();
+        assert_eq!(recovered.len(), 2);
+
+        let names: Vec<String> = recovered
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Recovered_Reticle_20261224_060200_1.mp4",
+                "Recovered_Reticle_20261224_060300.mp4",
+            ]
+        );
+
+        // Both recovered files contain exact complete fMP4 bytes (truncated tail stripped).
+        assert_eq!(fs::read(&recovered[0]).unwrap(), valid_bytes);
+        assert_eq!(fs::read(&recovered[1]).unwrap(), valid_bytes);
+
+        // Empty Reticle partial deleted; unrelated/unicode/unfinalized files untouched.
+        assert!(!empty_reticle.exists());
+        assert!(!valid_fmp4_reticle.exists());
+        assert!(!truncated_fmp4_reticle.exists());
+        assert!(unicode_mp4.exists());
+        assert!(unicode_part.exists());
+        assert!(unrelated_part.exists());
+        assert!(non_fmp4_reticle.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_free_disk_space_walks_up_missing_subdirs() {
+        let dir = make_temp_dir("diskspace");
+        let nested = dir.join("does_not_exist").join("deeper");
+        let free = check_free_disk_space(&nested).expect("disk space");
+        assert!(free > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

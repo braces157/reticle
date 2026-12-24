@@ -38,6 +38,11 @@ fn main() {
     fs::write(&res_path, res_bytes).expect("write reticle_icon.res");
 
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    // Delay-load Media Foundation DLLs so Reticle still launches cleanly for screenshots/OCR
+    // on Windows N editions without the Media Feature Pack installed.
+    println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
+    println!("cargo:rustc-link-arg=/DELAYLOAD:mfreadwrite.dll");
+    println!("cargo:rustc-link-lib=delayimp");
 }
 
 fn read_asset(manifest_dir: &Path, rel: &str) -> Vec<u8> {

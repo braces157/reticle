@@ -12,6 +12,7 @@ mod ocr_format;
 mod pin;
 mod prefetch;
 mod providers;
+mod record;
 mod snip;
 mod ssh_tunnel;
 mod ui;
