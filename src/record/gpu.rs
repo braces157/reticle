@@ -1332,13 +1332,89 @@ mod tests {
             knee: 0.85,
             peak_limit: 0.0,
         };
-        let mut gpu_nv12 = Vec::new();
         let bgra_tex = pipeline
             .run_gpu_hdr_tonemap(&src_tex, w, h, params)
             .expect("GPU HLSL tonemap shader must compile and run");
-        pipeline
-            .try_gpu_convert_to_nv12(&bgra_tex, w, h, None, w, h, &mut gpu_nv12)
-            .expect("GPU VideoProcessorBlt must succeed without silently falling back to CPU");
+
+        // Verify the HLSL shader's BGRA8 output directly on every D3D11 adapter (including WARP).
+        let bgra_staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut bgra_staging: Option<ID3D11Texture2D> = None;
+        // SAFETY: Valid BGRA8 staging texture matching `bgra_tex` dimensions/format.
+        unsafe {
+            pipeline
+                .device()
+                .CreateTexture2D(&bgra_staging_desc, None, Some(&mut bgra_staging))
+                .expect("CreateTexture2D(bgra_staging)");
+        }
+        let bgra_staging = bgra_staging.expect("bgra staging texture");
+        // SAFETY: Copies shader output to CPU-readable staging texture and unmaps before returning.
+        unsafe {
+            pipeline.context.CopyResource(&bgra_staging, &bgra_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            pipeline
+                .context
+                .Map(&bgra_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("Map(bgra_staging)");
+            assert!(!mapped.pData.is_null());
+            let base = mapped.pData.cast::<u8>();
+            let pitch = mapped.RowPitch as usize;
+            let sample_rgb = |band_idx: usize| -> (u8, u8, u8, u8) {
+                let off = 32 * pitch + (band_idx * 16 + 8) * 4;
+                (
+                    *base.add(off + 2),
+                    *base.add(off + 1),
+                    *base.add(off),
+                    *base.add(off + 3),
+                )
+            };
+            let s0 = sample_rgb(0);
+            let s1 = sample_rgb(1);
+            let s2 = sample_rgb(2);
+            let s3 = sample_rgb(3);
+            pipeline.context.Unmap(&bgra_staging, 0);
+
+            assert_eq!(s0, (0, 0, 0, 255), "shader black band mismatch");
+            assert!(
+                (s1.0 as i32 - 128).abs() <= 1 && s1.0 == s1.1 && s1.1 == s1.2 && s1.3 == 255,
+                "shader mid-gray band mismatch: {s1:?}"
+            );
+            assert!(
+                (244..=248).contains(&s2.0) && s2.0 == s2.1 && s2.1 == s2.2 && s2.3 == 255,
+                "shader SDR white band mismatch: {s2:?}"
+            );
+            assert!(
+                s3.0 > s2.0 && s3.0 == s3.1 && s3.1 == s3.2 && s3.3 == 255,
+                "shader HDR highlight band mismatch: {s3:?} vs SDR white {s2:?}"
+            );
+        }
+
+        // On adapters with `ID3D11VideoDevice` (hardware GPUs), require GPU `VideoProcessorBlt`
+        // to succeed with zero silent CPU fallback; on WARP (headless CI without DXVA video),
+        // exercise the full `convert_to_nv12` fallback path instead.
+        let mut gpu_nv12 = Vec::new();
+        if pipeline.device().cast::<ID3D11VideoDevice>().is_ok() {
+            pipeline
+                .try_gpu_convert_to_nv12(&bgra_tex, w, h, None, w, h, &mut gpu_nv12)
+                .expect("GPU VideoProcessorBlt must succeed without silently falling back to CPU");
+        } else {
+            pipeline
+                .convert_to_nv12(&src_tex, w, h, None, w, h, Some(params), &mut gpu_nv12)
+                .expect("WARP FP16 -> NV12 fallback");
+        }
 
         let mut cpu_nv12 = Vec::new();
         pipeline
