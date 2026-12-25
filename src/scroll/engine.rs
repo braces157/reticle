@@ -20,6 +20,10 @@ const POLL: Duration = Duration::from_millis(40);
 /// Some apps wait a moment before their smooth scroll starts.
 const NO_MOTION_GRACE: Duration = Duration::from_millis(400);
 const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
+/// How long a view that only nearly stands still is given to stop for good.
+const NEARLY_STILL_GRACE: Duration = Duration::from_millis(500);
+/// Most that one step's smooth scroll teaches the following ones to wait.
+const MAX_LEARNT_WAIT: Duration = Duration::from_millis(500);
 const PAUSE_POLL: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +62,19 @@ pub trait ScrollSurface {
     }
     /// Scrolls towards the end of the content for positive `delta`, in wheel units.
     fn scroll(&mut self, delta: i32) -> Result<(), String>;
+    /// The display scale of the region, 1.0 for 100%.
+    fn scale(&self) -> f32 {
+        1.0
+    }
+    /// Called when a step moved nothing and nothing ever has. `true` if there is another way of
+    /// scrolling to try.
+    fn switch_method(&mut self) -> bool {
+        false
+    }
     fn sleep(&mut self, duration: Duration);
     fn control(&mut self) -> Control;
-    fn progress(&mut self, _rows: usize, _paused: bool) {}
+    /// Told how far the capture has got, before each step and while paused.
+    fn progress(&mut self, _stitcher: &Stitcher, _paused: bool) {}
 }
 
 /// Whether two views show the same picture, ignoring a caret or other tiny animation.
@@ -74,26 +88,49 @@ fn similar(a: &Frame, b: &Frame) -> bool {
         .is_none()
 }
 
-/// Waits for smooth scrolling and lazy loading to finish. Returns the view to stitch and the grab
-/// it came from, against which the next step's movement shows.
+/// Waits for smooth scrolling and lazy loading to finish.
+struct Settled {
+    /// The view to stitch.
+    frame: Frame,
+    /// The grab it came from, against which the next step's movement shows.
+    grab: Frame,
+    /// How long the view kept changing.
+    moving: Duration,
+}
+
+/// A view that is all one color looks still while it moves, so none is accepted sooner than
+/// `floor`: as long as content has been seen to keep moving.
 fn settle(
     surface: &mut impl ScrollSurface,
     before: Option<&Frame>,
-) -> Result<(Frame, Frame), String> {
+    floor: Duration,
+) -> Result<Settled, String> {
     surface.sleep(FIRST_LOOK);
     let mut waited = FIRST_LOOK;
+    let mut moving = Duration::ZERO;
     let mut last = surface.grab()?;
     loop {
         surface.sleep(POLL);
         waited += POLL;
         let grab = surface.grab()?;
         let moved = before.is_none_or(|before| !similar(before, &grab));
-        let settled = similar(&last, &grab) && (moved || waited >= NO_MOTION_GRACE);
+        let same = last.pixels == grab.pixels;
+        if !same {
+            moving = waited;
+        }
+        // Mostly blank content barely differs while it is still moving, so wait for two views
+        // that are the same; only something that keeps animating is let through as similar.
+        let still = same || (waited >= NEARLY_STILL_GRACE && similar(&last, &grab));
+        let settled = still && (moved || waited >= NO_MOTION_GRACE) && waited >= floor;
         if settled
             || waited >= SETTLE_LIMIT
             || matches!(surface.control(), Control::Finish | Control::Cancel)
         {
-            return Ok((surface.grab_final(&grab)?, grab));
+            return Ok(Settled {
+                frame: surface.grab_final(&grab)?,
+                grab,
+                moving,
+            });
         }
         last = grab;
     }
@@ -104,10 +141,13 @@ pub fn run(
     surface: &mut impl ScrollSurface,
     max_pixels: usize,
 ) -> Result<Option<Captured>, String> {
-    let (first, mut seen) = settle(surface, None)?;
+    let first = settle(surface, None, Duration::ZERO)?;
+    let (first, mut seen) = (first.frame, first.grab);
+    // How long this app's scrolling takes to come to rest.
+    let mut wait = Duration::ZERO;
     let max_rows = MAX_ROWS.min(max_pixels / first.width).max(first.height);
     let mut stitcher = Stitcher::new(first);
-    let mut pacer = Pacer::default();
+    let mut pacer = Pacer::new(surface.scale());
     let (mut stalls, mut misses) = (0, 0);
     // The step to take back after it overshot.
     let mut rewind: Option<i32> = None;
@@ -117,28 +157,35 @@ pub fn run(
             Control::Cancel => return Ok(None),
             Control::Finish => break EndReason::Stopped,
             Control::Paused => {
-                surface.progress(stitcher.rows(), true);
+                surface.progress(&stitcher, true);
                 surface.sleep(PAUSE_POLL);
                 continue;
             }
             Control::Run => {}
         }
-        surface.progress(stitcher.rows(), false);
+        surface.progress(&stitcher, false);
         if let Some(delta) = rewind.take() {
             // Line up with what is already captured before carrying on.
+            log::info!("Scroll step: rewinding {delta}");
             surface.scroll(-delta)?;
-            let (frame, grab) = settle(surface, Some(&seen))?;
-            seen = grab;
-            stitcher.push(frame, 0);
+            let back = settle(surface, Some(&seen), wait)?;
+            seen = back.grab;
+            stitcher.push(back.frame, 0);
             continue;
         }
 
         let delta = pacer.next_delta(stitcher.band());
         surface.scroll(delta)?;
-        let (frame, grab) = settle(surface, Some(&seen))?;
-        seen = grab;
+        let next = settle(surface, Some(&seen), wait)?;
+        seen = next.grab;
+        wait = wait.max(next.moving).min(MAX_LEARNT_WAIT);
 
-        match stitcher.push(frame, pacer.expected_shift(delta)) {
+        let step = stitcher.push(next.frame, pacer.expected_shift(delta));
+        log::info!(
+            "Scroll step: wheel {delta} gave {step:?}, {} rows",
+            stitcher.rows()
+        );
+        match step {
             Step::Advanced { dy, blind } => {
                 (stalls, misses) = (0, 0);
                 if !blind {
@@ -148,6 +195,7 @@ pub fn run(
                     break EndReason::ReachedEnd;
                 }
             }
+            Step::Unchanged if !stitcher.has_measured_movement() && surface.switch_method() => {}
             Step::Unchanged | Step::Retreated => {
                 stalls += 1;
                 if stalls >= MAX_STALLS {
@@ -229,6 +277,17 @@ mod tests {
         cancel: bool,
         caret: bool,
         grabs: usize,
+        /// Largest preview to ask for; none unless the width is set.
+        preview_limits: (usize, usize),
+        preview: Option<Frame>,
+        /// Ignores scrolling until another method is tried.
+        deaf: bool,
+        /// A picture that stays put behind light text, as in chat apps.
+        wallpaper: bool,
+        /// A back-to-top button floating over the bottom right corner.
+        button: bool,
+        /// Views stitched while the page was still moving.
+        early: usize,
     }
 
     impl Page {
@@ -252,6 +311,12 @@ mod tests {
                 cancel: false,
                 caret: false,
                 grabs: 0,
+                preview_limits: (0, 0),
+                preview: None,
+                deaf: false,
+                wallpaper: false,
+                button: false,
+                early: 0,
             }
         }
 
@@ -261,6 +326,11 @@ mod tests {
 
         fn band(&self) -> usize {
             self.view - self.header - self.footer
+        }
+
+        fn on_button(&self, x: usize, y: usize) -> bool {
+            let (dx, dy) = (x as isize - 205, y as isize - (self.view as isize - 30));
+            self.button && dx * dx + dy * dy <= 144
         }
 
         fn chrome(&self, seed: usize, x: usize, y: usize) -> u8 {
@@ -339,6 +409,8 @@ mod tests {
                 for x in 0..W {
                     let gray = if x >= W - self.scrollbar {
                         self.bar(x, y)
+                    } else if self.on_button(x, y) {
+                        120
                     } else if y < self.header {
                         self.chrome(1_000_000, x, self.header - 1 - y)
                     } else if y >= self.view - self.footer {
@@ -352,7 +424,12 @@ mod tests {
                     {
                         0
                     } else {
-                        self.body(x, self.shown + y - self.header)
+                        let content = self.body(x, self.shown + y - self.header);
+                        match (self.wallpaper, content < 128) {
+                            (false, _) => content,
+                            (true, true) => 200,
+                            (true, false) => (20 + (y % 150) / 3 + x / 12) as u8,
+                        }
                     };
                     rgba.extend_from_slice(&[gray, gray, gray, 255]);
                 }
@@ -364,7 +441,19 @@ mod tests {
             })
         }
 
+        fn grab_final(&mut self, settled: &Frame) -> Result<Frame, String> {
+            self.early += usize::from(self.shown != self.target);
+            Ok(settled.clone())
+        }
+
+        fn switch_method(&mut self) -> bool {
+            std::mem::take(&mut self.deaf)
+        }
+
         fn scroll(&mut self, delta: i32) -> Result<(), String> {
+            if self.deaf {
+                return Ok(());
+            }
             let ppn = self.px_per_notch as isize;
             let moved = if self.notch_only {
                 (delta / 120) as isize * ppn
@@ -390,6 +479,64 @@ mod tests {
             } else {
                 Control::Run
             }
+        }
+
+        fn progress(&mut self, stitcher: &Stitcher, _paused: bool) {
+            let (width, height) = self.preview_limits;
+            if width > 0 {
+                self.preview = Some(stitcher.preview(width, height));
+            }
+        }
+    }
+
+    #[test]
+    fn text_over_a_still_wallpaper_is_stitched_whole() {
+        for view in [300, 600] {
+            let mut page = Page::new(view, 2400);
+            page.wallpaper = true;
+            let out = page.capture(EndReason::ReachedEnd);
+            assert_eq!(out.height, page.len(), "view {view}");
+            // The wallpaper lands wherever it was on screen; the text must be exactly right.
+            for (i, pixel) in out.rgba.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(
+                    pixel[0] == 200,
+                    page.content[i] < 128,
+                    "view {view}, pixel {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_that_ignores_one_way_of_scrolling_gets_the_other() {
+        let mut page = Page::new(300, 2400);
+        page.deaf = true;
+        page.assert_complete("after switching");
+    }
+
+    #[test]
+    fn the_preview_shows_the_image_built_so_far() {
+        let mut page = Page::new(300, 2400);
+        page.preview_limits = (W, usize::MAX);
+        let out = page.capture(EndReason::ReachedEnd);
+        let preview = page.preview.expect("previewed");
+        assert_eq!((preview.width, preview.height), (W, out.height));
+        assert!(preview.pixels == out.rgba);
+
+        // Shrunk to half size and limited to the newest rows.
+        let mut page = Page::new(300, 2400);
+        page.preview_limits = (W / 2, 100);
+        let out = page.capture(EndReason::ReachedEnd);
+        let preview = page.preview.expect("previewed");
+        assert_eq!((preview.width, preview.height), (W / 2, 100));
+        let first = out.height - 200;
+        for (i, pixel) in preview.pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % (W / 2), i / (W / 2));
+            let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .map(|(dx, dy)| u32::from(out.rgba[((first + 2 * y + dy) * W + 2 * x + dx) * 4]))
+                .iter()
+                .sum();
+            assert_eq!(u32::from(pixel[0]), sum / 4, "at ({x}, {y})");
         }
     }
 
@@ -484,6 +631,79 @@ mod tests {
             .map(|row| row.to_vec()));
         assert_eq!(got.len(), want.len());
         assert!(got == want);
+    }
+
+    /// Rows with anything on them, which is what has to survive estimated offsets.
+    fn inked(rows: &[u8], width: usize) -> Vec<&[u8]> {
+        rows.chunks(width)
+            .filter(|row| row.iter().any(|&v| v != 250))
+            .collect()
+    }
+
+    #[test]
+    fn a_blank_view_is_not_mistaken_for_a_still_one() {
+        let mut page = Page::new(300, 4000);
+        page.content[1200 * W..3000 * W].fill(250);
+        page.capture(EndReason::ReachedEnd);
+        assert_eq!(page.early, 0);
+    }
+
+    /// A panel of one color taller than the selection, and white space under sticky bars: nothing
+    /// in either says how far the page moved, and neither may end the capture or move the bars.
+    #[test]
+    fn flat_stretches_keep_the_capture_going() {
+        for (shade, bars) in [(60, (0, 0)), (250, (44, 30)), (60, (44, 30))] {
+            let mut page = Page::new(300, 2400);
+            (page.header, page.footer) = bars;
+            page.content[800 * W..1500 * W].fill(shade);
+            let out = page.capture(EndReason::ReachedEnd);
+            let gray: Vec<u8> = out.rgba.iter().step_by(4).copied().collect();
+            assert_eq!(
+                out.height,
+                bars.0 + 2400 + bars.1,
+                "shade {shade}, {bars:?}"
+            );
+            let want: Vec<u8> = (0..out.height)
+                .flat_map(|y| (0..W).map(move |x| (x, y)))
+                .map(|(x, y)| page.ideal(x, y, out.height))
+                .collect();
+            assert!(
+                inked(&gray, W) == inked(&want, W),
+                "shade {shade}, {bars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_floating_button_appears_once() {
+        for view in [220, 500, 900] {
+            let mut page = Page::new(view, 2400);
+            page.button = true;
+            let out = page.capture(EndReason::ReachedEnd);
+            assert_eq!(out.height, page.len(), "view {view}");
+            // Where the last view has it; everywhere else is the page without it.
+            let end = page.len() - view;
+            for (i, pixel) in out.rgba.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i % W, i / W);
+                let there = y >= end && page.on_button(x, y - end);
+                let want = if there { 120 } else { page.content[i] };
+                assert_eq!(pixel[0], want, "view {view}, at ({x}, {y})");
+            }
+        }
+    }
+
+    /// Identical rules down the page line up in many places. All that can be told apart must be;
+    /// only how often they repeat at the very end cannot be known.
+    #[test]
+    fn identical_thin_lines_do_not_drift() {
+        let mut page = Page::new(400, 3000);
+        for (row, line) in page.content.chunks_mut(W).enumerate() {
+            line.fill(if row % 42 >= 40 { 200 } else { 250 });
+        }
+        let out = page.capture(EndReason::ReachedEnd);
+        assert!(out.height >= page.len(), "{}", out.height);
+        let gray: Vec<u8> = out.rgba.iter().step_by(4).copied().collect();
+        assert!(gray[..page.content.len()] == page.content);
     }
 
     #[test]

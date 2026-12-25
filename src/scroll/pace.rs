@@ -8,12 +8,17 @@
 //! - Tall regions advance up to 60%, so a full screen does not crawl.
 //! - Every confirmed shift recalibrates pixels-per-wheel-unit for the app under the pointer.
 //! - An overshoot halves the step and measures afresh; a stall grows it to whole notches.
+//! - The size that overshot is not tried again straight away, or the page would bounce back and
+//!   forth. The cap loosens only after a run of steps that lined up, longer each time it fails.
 
 pub const WHEEL_DELTA: i32 = 120;
 const MIN_DELTA: i32 = 8;
 const MAX_DELTA: i32 = 40 * WHEEL_DELTA;
 /// A browser at 100% scaling travels about 100px per notch.
 const TYPICAL_PX_PER_UNIT: f32 = 100.0 / 120.0;
+/// Good steps needed after an overshoot before a bigger one is tried, doubling with each overshoot.
+const PATIENCE: u32 = 6;
+const MAX_PATIENCE: u32 = 96;
 
 /// Fraction of the scrolling height to advance per step.
 pub fn step_fraction(band: usize) -> f32 {
@@ -22,17 +27,31 @@ pub fn step_fraction(band: usize) -> f32 {
 
 #[derive(Default)]
 pub struct Pacer {
+    /// Display scale, which browsers apply to each notch. Zero stands for 100%.
+    scale: f32,
     px_per_unit: Option<f32>,
     last_delta: i32,
     stalls: i32,
-    /// Cap left by an overshoot, until a step is measured again.
+    /// Cap left by overshoots.
     ceiling: Option<i32>,
+    /// The latest step that lined up.
+    good: i32,
+    /// Steps that have lined up under the cap, and how many it takes to raise it.
+    streak: u32,
+    patience: u32,
     sub_notch_stall: bool,
     notch_only: bool,
     outlier: bool,
 }
 
 impl Pacer {
+    pub fn new(scale: f32) -> Self {
+        Self {
+            scale,
+            ..Self::default()
+        }
+    }
+
     /// Wheel delta for the next step, given the height of the scrolling band in pixels.
     pub fn next_delta(&mut self, band: usize) -> i32 {
         let mut delta = match self.px_per_unit {
@@ -58,8 +77,11 @@ impl Pacer {
         self.last_delta
     }
 
+    /// Where repeating content could line up in several places, the closest to this is taken, so
+    /// the first guess matters.
     pub fn expected_shift(&self, delta: i32) -> usize {
-        (delta as f32 * self.px_per_unit.unwrap_or(TYPICAL_PX_PER_UNIT)).round() as usize
+        let typical = TYPICAL_PX_PER_UNIT * self.scale.max(1.0);
+        (delta as f32 * self.px_per_unit.unwrap_or(typical)).round() as usize
     }
 
     /// Records that `delta` moved the content `dy` pixels.
@@ -77,7 +99,14 @@ impl Pacer {
         self.notch_only |= self.sub_notch_stall && delta >= WHEEL_DELTA;
         self.sub_notch_stall = false;
         self.stalls = 0;
-        self.ceiling = None;
+        self.good = delta;
+        if let Some(ceiling) = self.ceiling {
+            self.streak += 1;
+            if self.streak >= self.patience {
+                self.ceiling = Some((ceiling * 3 / 2).min(MAX_DELTA));
+                self.streak = 0;
+            }
+        }
     }
 
     /// The last step moved nothing.
@@ -88,7 +117,14 @@ impl Pacer {
 
     /// The last step jumped further than the views overlap, so the estimate was wrong.
     pub fn back_off(&mut self) {
-        self.ceiling = Some((self.last_delta / 2).max(MIN_DELTA));
+        // Half the failed step, but no lower than one that is known to work.
+        let mut ceiling = self.last_delta / 2;
+        if self.good < self.last_delta {
+            ceiling = ceiling.max(self.good);
+        }
+        self.ceiling = Some(ceiling.max(MIN_DELTA));
+        self.streak = 0;
+        self.patience = (self.patience * 2).clamp(PATIENCE, MAX_PATIENCE);
         self.px_per_unit = None;
         self.notch_only = false;
         self.stalls = 0;
@@ -127,6 +163,23 @@ mod tests {
         assert!(step_fraction(150) < step_fraction(1440));
     }
 
+    /// An app where only small steps ever line up must not keep bouncing off the big ones.
+    #[test]
+    fn steps_that_keep_failing_are_tried_less_and_less() {
+        let mut pacer = Pacer::default();
+        let mut overshoots = 0;
+        for _ in 0..200 {
+            let delta = pacer.next_delta(347);
+            if delta > 30 {
+                overshoots += 1;
+                pacer.back_off();
+            } else {
+                pacer.observe(delta, delta as usize * 3 / 2);
+            }
+        }
+        assert!(overshoots <= 8, "{overshoots} overshoots in 200 steps");
+    }
+
     #[test]
     fn overshoot_halves_the_step_and_a_stall_reaches_a_whole_notch() {
         let mut pacer = Pacer::default();
@@ -138,8 +191,15 @@ mod tests {
         assert!(retry <= long / 2, "{long} then {retry}");
         pacer.observe(retry, retry as usize);
         assert!(
-            pacer.next_delta(900) > retry,
-            "measuring again lifts the cap"
+            pacer.next_delta(900) <= long / 2,
+            "one good step is no reason to overshoot again"
+        );
+        for _ in 0..PATIENCE {
+            pacer.observe(retry, retry as usize);
+        }
+        assert!(
+            pacer.next_delta(900) > long / 2,
+            "a run of them raises the cap"
         );
 
         let mut small = Pacer::default();

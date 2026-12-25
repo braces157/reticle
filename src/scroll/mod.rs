@@ -2,6 +2,7 @@
 //! into view, and stop at the end of the content or when the user says so.
 
 mod engine;
+mod frame;
 mod hud;
 mod pace;
 mod stitch;
@@ -12,8 +13,9 @@ pub use hud::ScrollHud;
 
 use crate::capture::{CroppedImage, ScreenRect};
 use crate::ui::{UiEvent, UiSender};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use stitch::Frame;
 
 /// Smallest selection with enough rows left over to line consecutive views up.
 pub const MIN_SCROLL_WIDTH: i32 = 40;
@@ -48,6 +50,10 @@ pub struct ScrollStatus {
     signal: AtomicU8,
     rows: AtomicUsize,
     paused: AtomicBool,
+    /// Whether the app being captured only takes the wheel from the pointer.
+    pointer_needed: AtomicBool,
+    /// The latest preview of the image and its version number.
+    preview: Mutex<(u64, Option<Arc<Frame>>)>,
 }
 
 impl ScrollStatus {
@@ -84,6 +90,26 @@ impl ScrollStatus {
             self.rows.load(Ordering::Relaxed),
             self.paused.load(Ordering::Relaxed),
         )
+    }
+
+    fn set_pointer_needed(&self, needed: bool) {
+        self.pointer_needed.store(needed, Ordering::Relaxed);
+    }
+
+    fn pointer_needed(&self) -> bool {
+        self.pointer_needed.load(Ordering::Relaxed)
+    }
+
+    fn set_preview(&self, frame: Frame) {
+        let mut slot = self.preview.lock().unwrap_or_else(|err| err.into_inner());
+        *slot = (slot.0 + 1, Some(Arc::new(frame)));
+    }
+
+    /// The preview and its version, if it is newer than version `seen`.
+    fn preview_after(&self, seen: u64) -> Option<(u64, Arc<Frame>)> {
+        let slot = self.preview.lock().unwrap_or_else(|err| err.into_inner());
+        let frame = slot.1.as_ref().filter(|_| slot.0 > seen)?;
+        Some((slot.0, Arc::clone(frame)))
     }
 }
 

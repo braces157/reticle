@@ -50,9 +50,12 @@ By default, screenshots go to `%USERPROFILE%\Pictures\SnipTool` and recordings g
 
 Press **Alt+O**, select the part of a page or window that scrolls, then press `S` or choose **Scroll**. Reticle scrolls it for you, stitches the views into one tall image, and copies it when it reaches the end. To stop early and keep what you have, press `Esc` or choose **Stop**. **Cancel** discards it. Hover over the notification to save a PNG.
 
-- **Scroll speed follows the selection.** A small area advances about a third of its height per step, so consecutive views still overlap enough to line up. A tall one advances up to 60%, so a full screen does not crawl. Reticle also measures how far each app really moves, then adjusts the next step and backs off after an overshoot.
-- **Keep the pointer inside the selection.** The mouse wheel goes to whatever is under the pointer, so scrolling pauses while the pointer is elsewhere.
-- **Select only what scrolls.** Sticky headers and footers appear once and the scrollbar is left out, but a fixed sidebar inside the selection repeats down the image, and playing video can cut the capture short.
+While it runs, the rest of the screen dims, the selection is outlined, and a panel beside it previews the image as it grows.
+
+- **Scroll speed follows the selection.** A small area advances about a third of its height per step, so consecutive views still overlap enough to line up. A tall one advances up to 60%, so a full screen does not crawl. Reticle also measures how far each app really moves, then adjusts the next step. After an overshoot it takes smaller steps and does not retry the failed size straight away.
+- **Your mouse stays free.** Reticle sends the scroll straight to the window under the selection, and pauses only while you move the pointer over it. An app that ignores this gets real wheel input instead; then the pointer has to stay on the selection, and the panel says so.
+- **Select only what scrolls.** Sticky headers and footers appear once, the scrollbar is left out, and a small floating button (back to top, chat) appears once at the bottom. A fixed sidebar inside the selection repeats down the image, and a wallpaper behind the content repeats too. A video that fills the selection cuts the capture short.
+- **It only scrolls up and down.** A reader that flips whole pages instead of scrolling cannot be stitched, and rows that are all exactly identical can come out with extra copies at the bottom.
 - **Limits:** 30,000 px tall or 48 megapixels, whichever comes first. Windows does not let Reticle scroll apps that run as administrator, and a scrolling capture cannot carry annotations.
 
 ## Work with a selection
