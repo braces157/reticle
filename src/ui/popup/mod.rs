@@ -207,8 +207,8 @@ pub struct SnipPopupApp {
     pending_capture: Option<(SnipMode, Instant)>,
     pending_background_toast: Option<(String, String, bool)>,
     pending_config_warning: Option<(String, String)>,
-    /// A screenshot that is not on disk or the clipboard, and why.
-    unsaved: Option<(Arc<CroppedImage>, String)>,
+    /// Screenshots that are not on disk or the clipboard, and why, oldest first.
+    unsaved: Vec<(Arc<CroppedImage>, String)>,
     visible: bool,
     needs_initial_hide: bool,
     dwm_styled: bool,
@@ -341,7 +341,7 @@ impl SnipPopupApp {
             pending_capture: None,
             pending_background_toast: None,
             pending_config_warning: None,
-            unsaved: None,
+            unsaved: Vec::new(),
             visible: false,
             needs_initial_hide: true,
             dwm_styled: false,
@@ -391,7 +391,7 @@ impl SnipPopupApp {
         window::restore_foreground_window(self.prev_foreground_hwnd.take());
         if (self.pending_background_toast.is_some()
             || self.pending_config_warning.is_some()
-            || self.unsaved.is_some())
+            || !self.unsaved.is_empty())
             && !self.quit_pending
         {
             ctx.request_repaint();
@@ -674,7 +674,7 @@ impl SnipPopupApp {
         if self.can_show_background_toast_now() {
             if let Some((title, message)) = self.pending_config_warning.take() {
                 self.show_toast(ctx, title, message, true, None);
-            } else if self.unsaved.is_some() {
+            } else if !self.unsaved.is_empty() {
                 self.present_unsaved(ctx);
             } else if let Some((title, message, is_warning)) = self.pending_background_toast.take()
             {
@@ -739,18 +739,35 @@ impl SnipPopupApp {
             &cropped.rgba,
         ) {
             Ok(()) => {
-                self.unsaved = None;
+                self.release_unsaved(&cropped);
                 self.show_screenshot(ctx, cropped, None);
             }
             Err(err) => {
-                self.unsaved = Some((cropped, err.to_string()));
+                self.keep_unsaved(cropped, err.to_string());
                 self.present_unsaved(ctx);
             }
         }
     }
 
+    /// Adds `cropped` to the screenshots still to be delivered, or updates why it is one.
+    fn keep_unsaved(&mut self, cropped: Arc<CroppedImage>, error: String) {
+        match self
+            .unsaved
+            .iter_mut()
+            .find(|(kept, _)| Arc::ptr_eq(kept, &cropped))
+        {
+            Some(entry) => entry.1 = error,
+            None => self.unsaved.push((cropped, error)),
+        }
+    }
+
+    fn release_unsaved(&mut self, cropped: &Arc<CroppedImage>) {
+        self.unsaved.retain(|(kept, _)| !Arc::ptr_eq(kept, cropped));
+    }
+
+    /// Offers the oldest undelivered screenshot; the next follows once that one is dealt with.
     fn present_unsaved(&mut self, ctx: &egui::Context) {
-        let Some((cropped, error)) = &self.unsaved else {
+        let Some((cropped, error)) = self.unsaved.first() else {
             return;
         };
         let (cropped, error) = (Arc::clone(cropped), error.clone());
@@ -776,14 +793,13 @@ impl SnipPopupApp {
     }
 
     fn forget_dismissed(&mut self) {
-        if matches!(
-            self.content,
-            PopupContent::Toast {
-                kind: ToastKind::Unsaved { .. },
-                ..
-            }
-        ) {
-            self.unsaved = None;
+        if let PopupContent::Toast {
+            kind: ToastKind::Unsaved { cropped, .. },
+            ..
+        } = &self.content
+        {
+            let cropped = Arc::clone(cropped);
+            self.release_unsaved(&cropped);
         }
     }
 
@@ -1156,7 +1172,7 @@ impl SnipPopupApp {
                     } => self.show_or_defer_background_toast(ctx, title, message, is_warning),
                     ScreenshotSaveFailed { cropped, message } => {
                         log::warn!("Could not save a screenshot: {message}");
-                        self.unsaved = Some((cropped, message));
+                        self.keep_unsaved(cropped, message);
                         // Over a capture the toast could end up in it, and it must not replace
                         // anything being worked on. It shows once the popup is free.
                         let free =
@@ -1171,13 +1187,7 @@ impl SnipPopupApp {
                         }
                     }
                     ScreenshotSaved { cropped, path } => {
-                        if self
-                            .unsaved
-                            .as_ref()
-                            .is_some_and(|(kept, _)| Arc::ptr_eq(kept, &cropped))
-                        {
-                            self.unsaved = None;
-                        }
+                        self.release_unsaved(&cropped);
                         // Saved either way, so during a scrolling capture only the toast is lost.
                         if !self.scroll.is_active() {
                             self.show_screenshot(ctx, cropped, Some(path))
@@ -1648,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn a_screenshot_that_cannot_be_saved_is_kept_until_dismissed() {
+    fn screenshots_that_cannot_be_saved_are_all_kept_until_dismissed() {
         // A file where the folder should be makes every save fail.
         let blocked = std::env::temp_dir().join(format!("reticle-unsaved-{}", std::process::id()));
         std::fs::write(&blocked, b"").expect("blocking file");
@@ -1668,22 +1678,25 @@ mod tests {
             slot,
             TrayController::noop(),
         );
-        let image = Arc::new(CroppedImage {
-            width: 2,
-            height: 2,
-            rgba: vec![255; 16],
-            screen_rect: ScreenRect {
-                x: 0,
-                y: 0,
+        let image = || {
+            Arc::new(CroppedImage {
                 width: 2,
                 height: 2,
-            },
-        });
-        let offered = |app: &SnipPopupApp| {
+                rgba: vec![255; 16],
+                screen_rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+            })
+        };
+        let (first, second) = (image(), image());
+        let offered = |app: &SnipPopupApp, wanted: &Arc<CroppedImage>| {
             matches!(
                 &app.content,
                 PopupContent::Toast { kind: ToastKind::Unsaved { cropped, .. }, .. }
-                    if Arc::ptr_eq(cropped, &image)
+                    if Arc::ptr_eq(cropped, wanted)
             )
         };
         let frame = |app: &mut SnipPopupApp| {
@@ -1691,24 +1704,30 @@ mod tests {
             out.textures_delta.clear();
         };
 
-        app.execute_cropped_command(&ctx, Arc::clone(&image), SnipCommand::SavePng, 0);
-        // The save happens on a worker thread.
-        let until = Instant::now() + Duration::from_secs(10);
-        while app.unsaved.is_none() {
-            assert!(Instant::now() < until, "the failed save was never reported");
-            std::thread::sleep(Duration::from_millis(5));
-            app.process_events(&ctx);
+        for (waiting, image) in [&first, &second].into_iter().enumerate() {
+            app.execute_cropped_command(&ctx, Arc::clone(image), SnipCommand::SavePng, 0);
+            // The save happens on a worker thread.
+            let until = Instant::now() + Duration::from_secs(10);
+            while app.unsaved.len() <= waiting {
+                assert!(Instant::now() < until, "the failed save was never reported");
+                std::thread::sleep(Duration::from_millis(5));
+                app.process_events(&ctx);
+            }
+            assert!(offered(&app, &first), "the older one stays on offer");
         }
-        assert!(offered(&app));
 
         // A popup closed to make way for something else comes back.
         app.hide_popup(&ctx);
         frame(&mut app);
-        assert!(offered(&app));
+        assert!(offered(&app, &first));
 
         app.dismiss_popup(&ctx);
         frame(&mut app);
-        assert!(app.unsaved.is_none() && !app.visible);
+        assert!(offered(&app, &second));
+
+        app.dismiss_popup(&ctx);
+        frame(&mut app);
+        assert!(app.unsaved.is_empty() && !app.visible);
         let _ = std::fs::remove_file(&blocked);
     }
 
