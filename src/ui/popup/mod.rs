@@ -273,6 +273,7 @@ impl SnipPopupApp {
                 log::warn!("Failed to spawn orphan recording recovery thread: {err}");
             }
         }
+        window::remember_root_window();
         Self::with_context(
             &cc.egui_ctx,
             config,

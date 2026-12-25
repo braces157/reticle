@@ -188,6 +188,24 @@ pub struct CapturedRegion {
     pub screen_rect: ScreenRect,
 }
 
+/// Copies `tile`, the BGRA pixels of `rect`, into `bgra`, which covers `bounds`.
+pub(super) fn copy_tile(bgra: &mut [u8], bounds: ScreenRect, rect: ScreenRect, tile: &[u8]) {
+    let shared = rect.clamp_to(bounds);
+    let row_len = shared.width as usize * 4;
+    for row in 0..shared.height {
+        let offset = |of: ScreenRect| {
+            ((shared.y - of.y + row) as usize * of.width as usize + (shared.x - of.x) as usize) * 4
+        };
+        let (from, to) = (offset(rect), offset(bounds));
+        if let (Some(src), Some(dst)) = (
+            tile.get(from..from + row_len),
+            bgra.get_mut(to..to + row_len),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
 pub(crate) fn swap_red_blue_opaque([r, g, b, _]: [u8; 4]) -> [u8; 4] {
     [b, g, r, 255]
 }

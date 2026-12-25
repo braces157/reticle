@@ -5,7 +5,7 @@ use crate::ocr;
 use crate::providers::SnipAction;
 use crate::snip::SnipCommand;
 use crate::snip::save;
-use crate::ui::{EguiContextSlot, UiEvent, wake_ui};
+use crate::ui::{EguiContextSlot, UiEvent, wake_ui_now};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -63,7 +63,7 @@ pub fn execute_snip_command(
                     Err(message) => UiEvent::ScreenshotSaveFailed { cropped, message },
                 };
                 let _ = tx.send(event);
-                wake_ui(&slot);
+                wake_ui_now(&slot);
             });
             ActionOutcome::None
         }
@@ -79,7 +79,7 @@ pub fn execute_snip_command(
                     screen_rect,
                     result: res,
                 });
-                wake_ui(&slot);
+                wake_ui_now(&slot);
             });
             ActionOutcome::None
         }

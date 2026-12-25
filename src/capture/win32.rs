@@ -313,8 +313,31 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
         )
     };
 
-    let mut bgra = blit_screen(origin_x, origin_y, width, height)?;
-    super::hdr::replace_hdr_monitors_in_virtual_bgra(origin_x, origin_y, width, height, &mut bgra);
+    let bounds = ScreenRect {
+        x: origin_x,
+        y: origin_y,
+        width,
+        height,
+    };
+
+    // HDR monitors come from Windows Graphics Capture, which works while GDI copies the others.
+    let monitors = super::hdr::query_monitor_color_infos();
+    let hdr = super::hdr::HdrSnapshot::start(&monitors);
+    let sdr_regions: Vec<ScreenRect> = match hdr {
+        Some(_) => monitors
+            .iter()
+            .filter(|m| !m.is_hdr)
+            .map(|m| m.rect)
+            .collect(),
+        None => vec![bounds],
+    };
+    let mut bgra = blit_regions(bounds, &sdr_regions)?;
+    if let Some(hdr) = hdr {
+        for rect in hdr.finish(bounds, &mut bgra) {
+            let gdi = blit_screen(rect.x, rect.y, rect.width, rect.height)?;
+            super::copy_tile(&mut bgra, bounds, rect, &gdi);
+        }
+    }
 
     Ok(VirtualScreenCapture {
         origin_x,
@@ -333,6 +356,19 @@ pub fn blit_screen(
     width: i32,
     height: i32,
 ) -> Result<Vec<u8>, CaptureError> {
+    let rect = ScreenRect {
+        x: origin_x,
+        y: origin_y,
+        width,
+        height,
+    };
+    blit_regions(rect, &[rect])
+}
+
+/// Copies `regions` through GDI into one top-down BGRA buffer covering `bounds`. Pixels outside
+/// every region stay zero.
+fn blit_regions(bounds: ScreenRect, regions: &[ScreenRect]) -> Result<Vec<u8>, CaptureError> {
+    let ScreenRect { width, height, .. } = bounds;
     if width <= 0 || height <= 0 {
         return Err(CaptureError::InvalidScreenBounds { width, height });
     }
@@ -365,27 +401,29 @@ pub fn blit_screen(
                 detail: std::io::Error::last_os_error().to_string(),
             });
         }
-        let blit = |flags| {
-            BitBlt(
-                mem_dc_guard.0,
-                0,
-                0,
-                width,
-                height,
-                Some(screen_dc_guard.0),
-                origin_x,
-                origin_y,
-                flags,
-            )
-        };
-        // Some drivers reject CAPTUREBLT for layered windows.
-        let blt_res = blit(SRCCOPY | CAPTUREBLT).or_else(|_| blit(SRCCOPY));
-        if let Err(err) = blt_res {
-            let _ = SelectObject(mem_dc_guard.0, prev_obj);
-            return Err(CaptureError::GdiFailed {
-                call: "BitBlt",
-                detail: err.to_string(),
-            });
+        for region in regions {
+            let blit = |flags| {
+                BitBlt(
+                    mem_dc_guard.0,
+                    region.x - bounds.x,
+                    region.y - bounds.y,
+                    region.width,
+                    region.height,
+                    Some(screen_dc_guard.0),
+                    region.x,
+                    region.y,
+                    flags,
+                )
+            };
+            // Some drivers reject CAPTUREBLT for layered windows.
+            let blt_res = blit(SRCCOPY | CAPTUREBLT).or_else(|_| blit(SRCCOPY));
+            if let Err(err) = blt_res {
+                let _ = SelectObject(mem_dc_guard.0, prev_obj);
+                return Err(CaptureError::GdiFailed {
+                    call: "BitBlt",
+                    detail: err.to_string(),
+                });
+            }
         }
 
         let _ = GdiFlush();

@@ -6,7 +6,8 @@ use crate::ui::popup::POPUP_WIDTH;
 use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, QUICK_ASK_POPUP_WIDTH};
 use egui::Pos2;
 use std::path::Path;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -21,12 +22,13 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    WDA_EXCLUDEFROMCAPTURE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    IsWindow, IsWindowVisible, PostMessageW, SIZE_RESTORED, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WM_SIZE,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -41,6 +43,43 @@ pub(crate) fn compute_popup_window_ex_style(cur_ex_style: u32) -> u32 {
 
 pub fn apply_popup_dwm_styling() -> bool {
     apply_tool_window_dwm_styling("Reticle")
+}
+
+static ROOT_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// Records the root window, for [`nudge_hidden_root`]. Call on the UI thread once it exists.
+pub fn remember_root_window() {
+    if let Some(hwnd) = find_own_window_by_title("Reticle") {
+        ROOT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+    }
+}
+
+/// Sends the hidden root window its current size. eframe holds a hidden window's repaint request
+/// back by 100 ms, but handles a window event at once. Never blocks, so it is safe to call from
+/// the keyboard hook.
+pub fn nudge_hidden_root() {
+    let hwnd = HWND(ROOT_WINDOW.load(Ordering::Relaxed) as *mut std::ffi::c_void);
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut client = RECT::default();
+    // SAFETY: Read-only window queries, then `PostMessageW`, which only enqueues.
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool()
+            || GetClientRect(hwnd, &mut client).is_err()
+            || client.right <= 0
+            || client.bottom <= 0
+        {
+            return;
+        }
+        let size = ((client.bottom as u32 & 0xFFFF) << 16) | (client.right as u32 & 0xFFFF);
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_SIZE,
+            WPARAM(SIZE_RESTORED as usize),
+            LPARAM(size as isize),
+        );
+    }
 }
 
 /// Cloaks or uncloaks the root Reticle popup/toast HWND via `DWMWA_CLOAK` so `ShowWindow` +

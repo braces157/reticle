@@ -22,6 +22,13 @@ pub fn wake_ui(slot: &EguiContextSlot) {
     }
 }
 
+/// [`wake_ui`] for something the user is waiting on, such as a hotkey press or a finished result,
+/// which would otherwise wait 100 ms while the popup is hidden. Not for frequent progress updates.
+pub fn wake_ui_now(slot: &EguiContextSlot) {
+    wake_ui(slot);
+    window::nudge_hidden_root();
+}
+
 #[derive(Clone)]
 pub(crate) struct UiSender {
     pub(crate) tx: Sender<UiEvent>,
@@ -36,7 +43,7 @@ impl UiSender {
 
     pub(crate) fn send(&self, event: UiEvent) {
         let _ = self.tx.send(event);
-        wake_ui(&self.slot);
+        wake_ui_now(&self.slot);
     }
 
     pub(crate) fn toast(&self, title: &str, message: impl Into<String>, is_warning: bool) {
