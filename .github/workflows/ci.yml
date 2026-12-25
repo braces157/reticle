@@ -47,13 +47,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      # Optimizing only this crate keeps the cached dependencies and speeds up the
-      # image stitching tests, which otherwise take most of the test run.
       - name: Run unit & real PNG image tests
-        run: cargo test --config profile.test.package.reticle.opt-level=2 -- --nocapture
-
-      # Temporary, to compare timings on one machine. Removed before merge.
-      - name: Compare without optimization
         run: cargo test -- --nocapture
 
   website:
