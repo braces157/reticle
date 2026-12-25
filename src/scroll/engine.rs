@@ -145,7 +145,8 @@ pub fn run(
     let (first, mut seen) = (first.frame, first.grab);
     // How long this app's scrolling takes to come to rest.
     let mut wait = Duration::ZERO;
-    let max_rows = MAX_ROWS.min(max_pixels / first.width).max(first.height);
+    // A selection bigger than the limit is cut to it.
+    let max_rows = MAX_ROWS.min(max_pixels / first.width).max(1);
     let mut stitcher = Stitcher::new(first);
     let mut pacer = Pacer::new(surface.scale());
     let (mut stalls, mut misses) = (0, 0);
@@ -732,6 +733,45 @@ mod tests {
         assert_eq!(out.reason, EndReason::SizeLimit);
         assert_eq!(out.height, 1000);
         page.assert_exact(&out, "size limit");
+    }
+
+    #[test]
+    fn a_selection_bigger_than_the_size_limit_is_cut_to_it() {
+        let mut page = Page::new(400, 6000);
+        let out = run(&mut page, W * 300).unwrap().unwrap();
+        assert_eq!(out.reason, EndReason::SizeLimit);
+        assert_eq!(out.height, 300);
+        page.assert_exact(&out, "cut selection");
+    }
+
+    /// Recovering from an overshoot can scroll back above where the capture started.
+    #[test]
+    fn going_back_above_the_start_keeps_the_view_it_started_on() {
+        let mut page = Page::new(300, 2000);
+        let mut view_at = |row| {
+            (page.shown, page.target) = (row, row);
+            page.grab().expect("view")
+        };
+        let (first, above, below) = (view_at(500), view_at(430), view_at(590));
+
+        let mut stitcher = Stitcher::new(first.clone());
+        assert_eq!(stitcher.push(above.clone(), 0), Step::Retreated);
+        assert!(stitcher.finish(MAX_ROWS).2 == first.pixels, "stopped there");
+
+        let mut stitcher = Stitcher::new(first);
+        stitcher.push(above, 0);
+        let step = stitcher.push(below, 160);
+        assert_eq!(
+            step,
+            Step::Advanced {
+                dy: 160,
+                blind: false
+            }
+        );
+        let (_, height, rgba) = stitcher.finish(MAX_ROWS);
+        assert_eq!(height, 390);
+        let gray: Vec<u8> = rgba.iter().step_by(4).copied().collect();
+        assert!(gray == page.content[500 * W..890 * W]);
     }
 
     #[test]

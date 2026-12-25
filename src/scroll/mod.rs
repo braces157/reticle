@@ -15,6 +15,8 @@ use crate::capture::{CroppedImage, ScreenRect};
 use crate::ui::{UiEvent, UiSender};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use stitch::Frame;
 
 /// Smallest selection with enough rows left over to line consecutive views up.
@@ -156,6 +158,7 @@ fn capture(request: ScrollRequest, status: Arc<ScrollStatus>) -> ScrollOutcome {
 #[derive(Default)]
 pub struct ScrollController {
     active: Option<Arc<ScrollStatus>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl ScrollController {
@@ -167,10 +170,11 @@ impl ScrollController {
         let status = Arc::new(ScrollStatus::default());
         let worker_status = Arc::clone(&status);
         let reporter = Reporter(Some(ui));
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("scroll-capture".to_string())
             .spawn(move || reporter.send(capture(request, worker_status)))
             .map_err(|err| format!("could not start the capture thread: {err}"))?;
+        self.worker = Some(worker);
         self.active = Some(Arc::clone(&status));
         Ok(status)
     }
@@ -191,8 +195,26 @@ impl ScrollController {
         }
     }
 
+    /// Whether the user has discarded the capture, even if it has since finished.
+    pub fn cancel_requested(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|status| status.signal() == Signal::Cancel)
+    }
+
     /// Call once the outcome has arrived.
     pub fn clear(&mut self) {
         self.active = None;
+    }
+
+    /// Gives a stopped capture a moment to put the pointer back before the process exits.
+    pub fn wait(&mut self, limit: Duration) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let until = Instant::now() + limit;
+        while !worker.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

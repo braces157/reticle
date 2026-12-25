@@ -121,6 +121,7 @@ impl SnipPopupApp {
 
     pub(super) fn complete_shutdown(&mut self, ctx: &egui::Context) {
         self.quit_pending = false;
+        self.scroll.wait(Duration::from_secs(1));
         self.record_hud.hide(ctx);
         self.ssh_tunnel.stop();
         self.pins.close_all(ctx);

@@ -416,6 +416,9 @@ pub struct Stitcher {
     height: usize,
     reference: Frame,
     profile: Profile,
+    /// The view the capture began on, kept while nothing has been stitched and recovery has moved
+    /// `reference` above it.
+    origin: Option<Frame>,
     /// Committed rows above the sticky footer. Empty until the view first moves.
     rows: Vec<u8>,
     /// Sticky footer of the newest appended view.
@@ -460,6 +463,7 @@ impl Stitcher {
             height: first.height,
             reference: first,
             profile,
+            origin: None,
             rows: Vec::new(),
             tail: Vec::new(),
             position: 0,
@@ -590,7 +594,11 @@ impl Stitcher {
             Shift::By { dy: 0, .. } => Step::Unchanged,
             Shift::By { dy, .. } if dy < 0 => {
                 self.position += dy as i64;
-                self.reference = frame;
+                let left = std::mem::replace(&mut self.reference, frame);
+                if self.rows.is_empty() {
+                    // With nothing stitched yet, the first retreat is the one leaving the start.
+                    self.origin.get_or_insert(left);
+                }
                 self.profile = cur;
                 self.aligned = true;
                 self.unsure = false;
@@ -661,9 +669,14 @@ impl Stitcher {
         let stride = self.width * 4;
         let end = self.height - footer;
         if self.rows.is_empty() {
-            self.rows
-                .extend_from_slice(&self.reference.pixels[..end * stride]);
-            self.covered = self.position + end as i64;
+            // The image starts where the capture did, not where recovery went back to.
+            let (top, view) = match &self.origin {
+                Some(origin) => (0, origin),
+                None => (self.position, &self.reference),
+            };
+            self.rows.extend_from_slice(&view.pixels[..end * stride]);
+            self.covered = top + end as i64;
+            self.origin = None;
         }
         if measured {
             let floating = self.find_floating(&frame, dy, self.header..end);
@@ -933,7 +946,7 @@ impl Stitcher {
     fn row(&self, y: usize) -> &[u8] {
         let stride = self.width * 4;
         let (source, y) = if self.rows.is_empty() {
-            (&self.reference.pixels, y)
+            (&self.origin.as_ref().unwrap_or(&self.reference).pixels, y)
         } else {
             let committed = self.rows.len() / stride;
             if y < committed {
@@ -953,7 +966,7 @@ impl Stitcher {
             self.end_with_last_view();
         }
         let mut rgba = if self.rows.is_empty() {
-            self.reference.pixels
+            self.origin.unwrap_or(self.reference).pixels
         } else {
             // Assumed shifts that never reached more content are blank overscan.
             if let Some(mark) = self.blind_mark {

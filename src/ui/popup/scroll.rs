@@ -27,9 +27,14 @@ impl SnipPopupApp {
     }
 
     pub(super) fn handle_scroll_finished(&mut self, ctx: &egui::Context, outcome: ScrollOutcome) {
+        // Cancel still counts when it is clicked after the worker has finished the image.
+        let discarded = self.scroll.cancel_requested();
         self.scroll.clear();
         self.scroll_hud.hide(ctx);
         match outcome {
+            ScrollOutcome::Captured { .. } if discarded => {
+                log::info!("Scrolling capture cancelled");
+            }
             ScrollOutcome::Captured { image, reason } => {
                 log::info!(
                     "Scrolling capture finished: {}x{} ({reason:?})",

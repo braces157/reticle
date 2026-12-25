@@ -104,6 +104,11 @@ pub enum UiEvent {
         cropped: Arc<crate::capture::CroppedImage>,
         path: PathBuf,
     },
+    /// The image comes back, so a failed save does not lose it.
+    ScreenshotSaveFailed {
+        cropped: Arc<crate::capture::CroppedImage>,
+        message: String,
+    },
     CapturePrintScreen,
     OpenSettings,
     OpenConfigRequested(PathBuf),

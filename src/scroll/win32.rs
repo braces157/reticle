@@ -49,6 +49,8 @@ pub struct DesktopSurface {
     wheel: Wheel,
     /// The point in the selection that the wheel is aimed at.
     aim: POINT,
+    /// The top-level window that was there when the capture began.
+    target: Option<HWND>,
     home: POINT,
     /// Where this capture put the pointer, if it moved it.
     placed: Option<POINT>,
@@ -96,6 +98,7 @@ impl DesktopSurface {
             status,
             wheel: Wheel::Pointer,
             aim,
+            target: target_at(aim).map(top_level),
             home,
             placed: None,
             last_cursor: home,
@@ -147,6 +150,12 @@ impl DesktopSurface {
         }
     }
 
+    /// Whether the window at `point` is still the one being captured.
+    fn on_target(&self, point: POINT) -> bool {
+        self.target
+            .is_none_or(|target| target_at(point).map(top_level) == Some(target))
+    }
+
     /// Why scrolling should wait, if it should. Messages only wait while the pointer moves over the
     /// selection, where its hover effects would be stitched in. Real input also needs the pointer
     /// to stay on the selection.
@@ -166,6 +175,7 @@ impl DesktopSurface {
             Wheel::Window(_) => (inside && moving).then_some("the pointer is moving over it"),
             Wheel::Pointer if !inside => Some("the pointer is outside the selection"),
             Wheel::Pointer if own_window_at(now) => Some("the pointer is over a Reticle window"),
+            Wheel::Pointer if !self.on_target(now) => Some("another window is under the pointer"),
             Wheel::Pointer => moving.then_some("the pointer is moving"),
         }
     }
@@ -244,6 +254,10 @@ impl ScrollSurface for DesktopSurface {
                     // Windows refuses messages to apps running as administrator, among others.
                     log::warn!("Scrolling capture could not message the window: {err}");
                     self.use_pointer()?;
+                    // The window may have closed; `control` pauses until it is back.
+                    if !self.on_target(self.aim) {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -383,6 +397,11 @@ fn owned_by_us(window: HWND) -> bool {
     }
 }
 
+fn top_level(window: HWND) -> HWND {
+    // SAFETY: Read-only window lookup; a stale handle gives a null one.
+    unsafe { GetAncestor(window, GA_ROOT) }
+}
+
 /// The innermost window drawing `point`, unless it is one of Reticle's.
 fn target_at(point: POINT) -> Option<HWND> {
     // SAFETY: Read-only window lookup.
@@ -409,7 +428,7 @@ fn focus_window_at(point: POINT) {
     if let Some(window) = target_at(point) {
         // SAFETY: A valid window from the lookup above; failure is harmless.
         unsafe {
-            let _ = SetForegroundWindow(GetAncestor(window, GA_ROOT));
+            let _ = SetForegroundWindow(top_level(window));
         }
     }
 }

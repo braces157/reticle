@@ -60,11 +60,7 @@ pub fn execute_snip_command(
                         save::save_png_bytes(save_dir.as_deref(), &png).map_err(|e| e.to_string())
                     }) {
                     Ok(path) => UiEvent::ScreenshotSaved { cropped, path },
-                    Err(message) => UiEvent::ShowToast {
-                        title: "Couldn’t save screenshot".into(),
-                        message,
-                        is_warning: true,
-                    },
+                    Err(message) => UiEvent::ScreenshotSaveFailed { cropped, message },
                 };
                 let _ = tx.send(event);
                 wake_ui(&slot);
