@@ -1445,11 +1445,7 @@ impl HdrSnapshot {
             monitors: monitors.clone(),
             reply,
         };
-        if snapshot_worker()?.send(request).is_err() {
-            log::warn!("HDR screenshot thread is gone; keeping GDI fallback");
-            return None;
-        }
-        Some(Self { monitors, tiles })
+        send_to_snapshot_worker(request).then_some(Self { monitors, tiles })
     }
 
     /// Writes each captured monitor into `bgra`, which covers `bounds`, and returns the monitors
@@ -1473,19 +1469,30 @@ impl HdrSnapshot {
     }
 }
 
-fn snapshot_worker() -> Option<&'static mpsc::Sender<SnapshotRequest>> {
-    static WORKER: OnceLock<Option<mpsc::Sender<SnapshotRequest>>> = OnceLock::new();
-    WORKER
-        .get_or_init(|| {
-            let (sender, requests) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("reticle-hdr-snip".to_string())
-                .spawn(move || run_snapshot_worker(requests))
-                .map_err(|err| log::warn!("Failed to start the HDR screenshot thread: {err}"))
-                .ok()?;
-            Some(sender)
-        })
-        .as_ref()
+/// Hands `request` to the screenshot thread, starting one if there is none or it has died.
+/// False when that fails, so the next screenshot tries again.
+fn send_to_snapshot_worker(request: SnapshotRequest) -> bool {
+    static WORKER: Mutex<Option<mpsc::Sender<SnapshotRequest>>> = Mutex::new(None);
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    // A dead thread hands the request back.
+    let request = match worker.as_ref() {
+        Some(sender) => match sender.send(request) {
+            Ok(()) => return true,
+            Err(mpsc::SendError(request)) => request,
+        },
+        None => request,
+    };
+    let (sender, requests) = mpsc::channel();
+    if let Err(err) = std::thread::Builder::new()
+        .name("reticle-hdr-snip".to_string())
+        .spawn(move || run_snapshot_worker(requests))
+    {
+        log::warn!("Failed to start the HDR screenshot thread: {err}");
+        return false;
+    }
+    let sent = sender.send(request).is_ok();
+    *worker = Some(sender);
+    sent
 }
 
 struct SnapshotDevice {
@@ -1560,10 +1567,15 @@ impl SnapshotDevice {
             }
         }
         let deadline = Instant::now() + WGC_SCREENSHOT_TIMEOUT;
-        pending
+        // Finishing closes a session. Close them all before the slower tone mapping, because an
+        // open one keeps copying new frames only to drop them.
+        let frames: Vec<_> = pending
             .into_iter()
-            .filter_map(|capture| {
-                let (index, frame) = capture.finish_before(deadline);
+            .map(|capture| capture.finish_before(deadline))
+            .collect();
+        frames
+            .into_iter()
+            .filter_map(|(index, frame)| {
                 let monitor = &monitors[index];
                 frame
                     .and_then(|frame| self.tone_map(monitor, frame))

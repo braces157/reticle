@@ -320,18 +320,24 @@ pub fn capture_virtual_screen() -> Result<VirtualScreenCapture, CaptureError> {
         height,
     };
 
-    // HDR monitors come from Windows Graphics Capture, which works while GDI copies the others.
+    // HDR monitors come from Windows Graphics Capture. GDI meanwhile copies the other monitors,
+    // each whole because parts of one can come out a shade off, and any area that no monitor was
+    // found for.
     let monitors = super::hdr::query_monitor_color_infos();
     let hdr = super::hdr::HdrSnapshot::start(&monitors);
-    let sdr_regions: Vec<ScreenRect> = match hdr {
-        Some(_) => monitors
-            .iter()
-            .filter(|m| !m.is_hdr)
-            .map(|m| m.rect)
-            .collect(),
+    let gdi_regions: Vec<ScreenRect> = match hdr {
+        Some(_) => {
+            let found: Vec<ScreenRect> = monitors.iter().map(|m| m.rect).collect();
+            monitors
+                .iter()
+                .filter(|m| !m.is_hdr)
+                .map(|m| m.rect)
+                .chain(super::subtract_rects(bounds, &found))
+                .collect()
+        }
         None => vec![bounds],
     };
-    let mut bgra = blit_regions(bounds, &sdr_regions)?;
+    let mut bgra = blit_regions(bounds, &gdi_regions)?;
     if let Some(hdr) = hdr {
         for rect in hdr.finish(bounds, &mut bgra) {
             let gdi = blit_screen(rect.x, rect.y, rect.width, rect.height)?;
@@ -365,8 +371,8 @@ pub fn blit_screen(
     blit_regions(rect, &[rect])
 }
 
-/// Copies `regions` through GDI into one top-down BGRA buffer covering `bounds`. Pixels outside
-/// every region stay zero.
+/// Copies `regions` through GDI into one top-down BGRA buffer covering `bounds`. The caller
+/// fills whatever lies outside them.
 fn blit_regions(bounds: ScreenRect, regions: &[ScreenRect]) -> Result<Vec<u8>, CaptureError> {
     let ScreenRect { width, height, .. } = bounds;
     if width <= 0 || height <= 0 {
