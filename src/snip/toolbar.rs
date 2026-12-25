@@ -324,7 +324,11 @@ pub fn render_record_confirm_bar(ui: &mut egui::Ui, mon_logical: Rect) -> Option
 }
 
 /// Bottom capture actions bar matching preview `captureView` `.bar.actions`.
-pub fn render_actions_bar(ui: &mut egui::Ui) -> Option<ActionsBarEvent> {
+/// `scroll_blocker` disables scrolling capture and becomes its tooltip.
+pub fn render_actions_bar(
+    ui: &mut egui::Ui,
+    scroll_blocker: Option<&str>,
+) -> Option<ActionsBarEvent> {
     let mut ev = None;
     bar_row(ui, 2.0, |ui| {
         if icon_btn(
@@ -348,6 +352,17 @@ pub fn render_actions_bar(ui: &mut egui::Ui) -> Option<ActionsBarEvent> {
             None,
         ) {
             ev = Some(ActionsBarEvent::Command(SnipCommand::SavePng));
+        }
+        if icon_btn(
+            ui,
+            paint_scroll_icon,
+            scroll_blocker.unwrap_or("Scrolling capture (S)"),
+            false,
+            scroll_blocker.is_none(),
+            Some("Scroll"),
+            None,
+        ) {
+            ev = Some(ActionsBarEvent::Command(SnipCommand::ScrollCapture));
         }
 
         toolbar_divider_v(ui);

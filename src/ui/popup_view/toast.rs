@@ -16,7 +16,7 @@ pub(crate) fn render_v2_toast(
         .show(ui, |ui| draw_card(ui, kind, hovered))
         .inner;
     match action {
-        Some(Action::Dismiss) => app.hide_popup(ctx),
+        Some(Action::Dismiss) => app.dismiss_popup(ctx),
         Some(Action::Screenshot(command)) => app.screenshot_action(ctx, command),
         Some(Action::Pin) => app.pin_copied_toast_image(ctx),
         Some(Action::CopyRecording) => app.copy_recording_toast_file(ctx),
@@ -34,7 +34,7 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
     let rect = ui.max_rect();
     let media = matches!(
         kind,
-        ToastKind::Screenshot { .. } | ToastKind::RecordingDone { .. }
+        ToastKind::Screenshot { .. } | ToastKind::Unsaved { .. } | ToastKind::RecordingDone { .. }
     );
     let origin = if media {
         Pos2::new(rect.left() + 12., rect.center().y - 23.)
@@ -77,6 +77,7 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
             cropped,
             thumb,
             saved_path,
+            headline,
         } => {
             paint_thumbnail(ui, visual, Some(thumb), false);
             if let Some(path) = saved_path {
@@ -89,10 +90,15 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
                 )
             } else {
                 (
-                    "Copied to clipboard",
+                    headline.unwrap_or("Copied to clipboard"),
                     format!("{} × {}", cropped.width, cropped.height),
                 )
             }
+        }
+        ToastKind::Unsaved { thumb, error, .. } => {
+            paint_thumbnail(ui, visual, Some(thumb), false);
+            warning = true;
+            ("Screenshot not saved", error.clone())
         }
         ToastKind::RecordingDone { artifact, thumb } => {
             paint_thumbnail(ui, visual, thumb.as_ref(), true);
@@ -196,12 +202,17 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
     }
     match kind {
         ToastKind::Screenshot {
-            saved_path: None, ..
+            saved_path: None,
+            cropped,
+            ..
         } => {
             if icon_button(&mut actions, "Save PNG", paint_download_icon) {
                 return Some(Action::Screenshot(SnipCommand::SavePng));
             }
-            if icon_button(&mut actions, "Pin to screen", paint_pin_icon) {
+            // A pin shows the image at full size, so a stitched page would not fit on screen.
+            if cropped.height as i32 <= cropped.screen_rect.height
+                && icon_button(&mut actions, "Pin to screen", paint_pin_icon)
+            {
                 return Some(Action::Pin);
             }
         }
@@ -211,6 +222,14 @@ fn draw_card(ui: &mut egui::Ui, kind: &ToastKind, hovered: bool) -> Option<Actio
         } => {
             if icon_button(&mut actions, "Show in folder", paint_folder_icon) {
                 return Some(Action::Reveal(path.clone()));
+            }
+            if icon_button(&mut actions, "Copy image", paint_copy_icon) {
+                return Some(Action::Screenshot(SnipCommand::CopyImage));
+            }
+        }
+        ToastKind::Unsaved { .. } => {
+            if icon_button(&mut actions, "Save PNG", paint_download_icon) {
+                return Some(Action::Screenshot(SnipCommand::SavePng));
             }
             if icon_button(&mut actions, "Copy image", paint_copy_icon) {
                 return Some(Action::Screenshot(SnipCommand::CopyImage));
@@ -375,4 +394,132 @@ fn recording_can_be_copied_again_after_auto_copy() {
         out.textures_delta.clear();
     }
     assert!(matches!(action, Some(Action::CopyRecording)));
+}
+
+#[test]
+fn an_unsaved_screenshot_offers_both_ways_to_keep_it() {
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx);
+    let kind = ToastKind::Unsaved {
+        cropped: std::sync::Arc::new(crate::capture::CroppedImage {
+            width: 2,
+            height: 2,
+            rgba: Vec::new(),
+            screen_rect: crate::capture::ScreenRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        }),
+        thumb: ctx.load_texture(
+            "thumb",
+            egui::ColorImage::filled([4, 4], Color32::BLACK),
+            Default::default(),
+        ),
+        error: "failed to write the screenshot".into(),
+    };
+    let screen = Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(
+            crate::ui::popup::TOAST_WIDTH,
+            crate::ui::popup::TOAST_HEIGHT,
+        ),
+    );
+    // Dismiss is at the right end, then these two.
+    for (places, wanted) in [(1.5, SnipCommand::SavePng), (2.5, SnipCommand::CopyImage)] {
+        let pos = Pos2::new(screen.right() - 10. - places * 28., screen.center().y);
+        let mut action = None;
+        let mut title_elided = None;
+        for press in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = press {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| action = draw_card(ui, &kind, true));
+            out.textures_delta.clear();
+            title_elided = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Screenshot not saved" => {
+                    Some(text.galley.elided)
+                }
+                _ => None,
+            });
+        }
+        assert!(matches!(action, Some(Action::Screenshot(command)) if command == wanted));
+        assert_eq!(title_elided, Some(false));
+    }
+}
+
+#[test]
+fn every_scrolling_capture_title_fits_the_notification() {
+    use crate::scroll::EndReason::*;
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx);
+    let thumb = ctx.load_texture(
+        "thumb",
+        egui::ColorImage::filled([4, 4], Color32::BLACK),
+        Default::default(),
+    );
+    let size = Vec2::new(
+        crate::ui::popup::TOAST_WIDTH,
+        crate::ui::popup::TOAST_HEIGHT,
+    );
+    for reason in [ReachedEnd, Stopped, SizeLimit, LostTrack, NothingScrolled] {
+        let kind = ToastKind::Screenshot {
+            // The widest region and tallest result a capture can report.
+            cropped: std::sync::Arc::new(crate::capture::CroppedImage {
+                width: 3840,
+                height: 30_000,
+                rgba: Vec::new(),
+                screen_rect: crate::capture::ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                },
+            }),
+            thumb: thumb.clone(),
+            saved_path: None,
+            headline: Some(reason.headline()),
+        };
+        let mut shown = Vec::new();
+        // Fonts load on the first frame, so check the second.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw_card(ui, &kind, false);
+            });
+            out.textures_delta.clear();
+            shown = out
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.job.text.clone(), text.galley.elided))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        assert_eq!(
+            shown,
+            [
+                (reason.headline().to_owned(), false),
+                ("3840 × 30000".to_owned(), false)
+            ],
+            "{reason:?}"
+        );
+    }
 }

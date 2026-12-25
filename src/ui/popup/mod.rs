@@ -1,6 +1,7 @@
 mod ocr;
 mod quick_ask;
 mod record;
+mod scroll;
 mod settings;
 mod thumbnails;
 
@@ -17,6 +18,7 @@ use crate::record::{
     RecordArtifact, RecordController, RecordHudViewport, collect_orphaned_partial_candidates,
     recover_orphaned_candidates,
 };
+use crate::scroll::{ScrollController, ScrollHud};
 use crate::snip::save;
 use crate::snip::{
     ActionOutcome, SnipCommand, SnipMode, SnipOverlayResult, SnipOverlaySession,
@@ -61,6 +63,14 @@ pub(crate) enum ToastKind {
         saved_path: Option<PathBuf>,
         cropped: Arc<CroppedImage>,
         thumb: egui::TextureHandle,
+        /// Replaces the usual title, to say how a scrolling capture ended.
+        headline: Option<&'static str>,
+    },
+    /// A screenshot that could not be saved, offered again until it is delivered or dismissed.
+    Unsaved {
+        cropped: Arc<CroppedImage>,
+        thumb: egui::TextureHandle,
+        error: String,
     },
     RecordingDone {
         artifact: RecordArtifact,
@@ -164,6 +174,10 @@ impl PopupContent {
                 theme::ensure_script_fonts_for_text(ctx, title);
                 theme::ensure_script_fonts_for_text(ctx, message);
             }
+            PopupContent::Toast {
+                kind: ToastKind::Unsaved { error, .. },
+                ..
+            } => theme::ensure_script_fonts_for_text(ctx, error),
             _ => {}
         }
     }
@@ -184,6 +198,8 @@ pub struct SnipPopupApp {
     prefetch: PrefetchManager,
     recorder: RecordController,
     record_hud: RecordHudViewport,
+    scroll: ScrollController,
+    scroll_hud: ScrollHud,
     settings: Option<settings::Settings>,
     unsaved_record_base: Option<crate::record::RecordSettings>,
     quit_pending: bool,
@@ -191,6 +207,8 @@ pub struct SnipPopupApp {
     pending_capture: Option<(SnipMode, Instant)>,
     pending_background_toast: Option<(String, String, bool)>,
     pending_config_warning: Option<(String, String)>,
+    /// Screenshots that are not on disk or the clipboard, and why, oldest first.
+    unsaved: Vec<(Arc<CroppedImage>, String)>,
     visible: bool,
     needs_initial_hide: bool,
     dwm_styled: bool,
@@ -314,6 +332,8 @@ impl SnipPopupApp {
             prefetch: PrefetchManager::new(),
             recorder,
             record_hud,
+            scroll: ScrollController::default(),
+            scroll_hud: ScrollHud::default(),
             settings: None,
             unsaved_record_base: None,
             quit_pending: false,
@@ -321,6 +341,7 @@ impl SnipPopupApp {
             pending_capture: None,
             pending_background_toast: None,
             pending_config_warning: None,
+            unsaved: Vec::new(),
             visible: false,
             needs_initial_hide: true,
             dwm_styled: false,
@@ -368,7 +389,9 @@ impl SnipPopupApp {
         window::set_popup_cloaked(true);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         window::restore_foreground_window(self.prev_foreground_hwnd.take());
-        if (self.pending_background_toast.is_some() || self.pending_config_warning.is_some())
+        if (self.pending_background_toast.is_some()
+            || self.pending_config_warning.is_some()
+            || !self.unsaved.is_empty())
             && !self.quit_pending
         {
             ctx.request_repaint();
@@ -445,6 +468,11 @@ impl SnipPopupApp {
     }
 
     pub(super) fn request_snip(&mut self, ctx: &egui::Context, mode: SnipMode) {
+        // The shortcut that starts a snip also ends a scrolling capture, keeping the result.
+        if self.scroll.is_active() {
+            self.scroll.finish();
+            return;
+        }
         if self.quit_pending || self.recorder.is_active() {
             log::info!("Recording or shutdown active; ignoring snip overlay request ({mode:?})");
             return;
@@ -625,6 +653,7 @@ impl SnipPopupApp {
             && self.snip_overlay.is_none()
             && self.pending_capture.is_none()
             && !self.recorder.is_active()
+            && !self.scroll.is_active()
     }
 
     fn show_or_defer_background_toast(
@@ -645,6 +674,8 @@ impl SnipPopupApp {
         if self.can_show_background_toast_now() {
             if let Some((title, message)) = self.pending_config_warning.take() {
                 self.show_toast(ctx, title, message, true, None);
+            } else if !self.unsaved.is_empty() {
+                self.present_unsaved(ctx);
             } else if let Some((title, message, is_warning)) = self.pending_background_toast.take()
             {
                 self.show_toast(ctx, title, message, is_warning, None);
@@ -686,12 +717,89 @@ impl SnipPopupApp {
     }
 
     pub(crate) fn screenshot_action(&mut self, ctx: &egui::Context, command: SnipCommand) {
+        let PopupContent::Toast { kind, .. } = &self.content else {
+            return;
+        };
+        match kind {
+            // A clipboard that is still busy must not replace the only offer of this image.
+            ToastKind::Unsaved { cropped, .. } if command == SnipCommand::CopyImage => {
+                self.copy_unsaved(ctx, Arc::clone(cropped));
+            }
+            ToastKind::Screenshot { cropped, .. } | ToastKind::Unsaved { cropped, .. } => {
+                self.execute_cropped_command(ctx, Arc::clone(cropped), command, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_unsaved(&mut self, ctx: &egui::Context, cropped: Arc<CroppedImage>) {
+        match clipboard::copy_rgba_image(
+            cropped.width as usize,
+            cropped.height as usize,
+            &cropped.rgba,
+        ) {
+            Ok(()) => {
+                self.release_unsaved(&cropped);
+                self.show_screenshot(ctx, cropped, None);
+            }
+            Err(err) => {
+                self.keep_unsaved(cropped, err.to_string());
+                self.present_unsaved(ctx);
+            }
+        }
+    }
+
+    /// Adds `cropped` to the screenshots still to be delivered, or updates why it is one.
+    fn keep_unsaved(&mut self, cropped: Arc<CroppedImage>, error: String) {
+        match self
+            .unsaved
+            .iter_mut()
+            .find(|(kept, _)| Arc::ptr_eq(kept, &cropped))
+        {
+            Some(entry) => entry.1 = error,
+            None => self.unsaved.push((cropped, error)),
+        }
+    }
+
+    fn release_unsaved(&mut self, cropped: &Arc<CroppedImage>) {
+        self.unsaved.retain(|(kept, _)| !Arc::ptr_eq(kept, cropped));
+    }
+
+    /// Offers the oldest undelivered screenshot; the next follows once that one is dealt with.
+    fn present_unsaved(&mut self, ctx: &egui::Context) {
+        let Some((cropped, error)) = self.unsaved.first() else {
+            return;
+        };
+        let (cropped, error) = (Arc::clone(cropped), error.clone());
+        let anchor = Some(cropped.screen_rect);
+        let thumb = build_toast_thumbnail(ctx, &cropped);
+        self.present_toast(
+            ctx,
+            ToastKind::Unsaved {
+                cropped,
+                thumb,
+                error,
+            },
+            anchor,
+            TOAST_HEIGHT,
+            Duration::MAX,
+        );
+    }
+
+    /// Closes the popup because the user asked to, which also gives up on an unsaved screenshot.
+    pub(crate) fn dismiss_popup(&mut self, ctx: &egui::Context) {
+        self.forget_dismissed();
+        self.hide_popup(ctx);
+    }
+
+    fn forget_dismissed(&mut self) {
         if let PopupContent::Toast {
-            kind: ToastKind::Screenshot { cropped, .. },
+            kind: ToastKind::Unsaved { cropped, .. },
             ..
         } = &self.content
         {
-            self.execute_cropped_command(ctx, Arc::clone(cropped), command, 0);
+            let cropped = Arc::clone(cropped);
+            self.release_unsaved(&cropped);
         }
     }
 
@@ -709,6 +817,7 @@ impl SnipPopupApp {
                 cropped,
                 thumb,
                 saved_path,
+                headline: None,
             },
             anchor,
             TOAST_HEIGHT,
@@ -730,6 +839,10 @@ impl SnipPopupApp {
             SnipOverlayResult::RecordRequested(request) => {
                 self.prefetch.cancel_all();
                 self.start_recording(ctx, request);
+            }
+            SnipOverlayResult::ScrollRequested(request) => {
+                self.prefetch.cancel_all();
+                self.start_scroll_capture(ctx, request);
             }
             SnipOverlayResult::Completed {
                 cropped,
@@ -978,7 +1091,12 @@ impl SnipPopupApp {
                     }
                     TriggerSnip(mode) => self.request_snip(ctx, mode),
                     ToggleRecord => self.handle_toggle_record(ctx),
+                    // A window opening now would be stitched into the scrolling capture.
+                    TriggerQuickAsk | OpenSettings if self.scroll.is_active() => {
+                        log::info!("Scrolling capture active; ignoring window request");
+                    }
                     TriggerQuickAsk => self.open_quick_ask_standalone(ctx),
+                    ScrollCaptureFinished(outcome) => self.handle_scroll_finished(ctx, outcome),
                     RecordingFinished(result) => {
                         match self.handle_recording_finished(ctx, result) {
                             record::RecordingTerminalAction::Shutdown => return,
@@ -1039,14 +1157,41 @@ impl SnipPopupApp {
                         title,
                         message,
                         is_warning,
-                    } => self.show_toast(ctx, title, message, is_warning, None),
+                    } => {
+                        // A toast now could end up inside a scrolling capture.
+                        if self.scroll.is_active() {
+                            self.show_or_defer_background_toast(ctx, title, message, is_warning)
+                        } else {
+                            self.show_toast(ctx, title, message, is_warning, None)
+                        }
+                    }
                     ShowBackgroundToast {
                         title,
                         message,
                         is_warning,
                     } => self.show_or_defer_background_toast(ctx, title, message, is_warning),
+                    ScreenshotSaveFailed { cropped, message } => {
+                        log::warn!("Could not save a screenshot: {message}");
+                        self.keep_unsaved(cropped, message);
+                        // Over a capture the toast could end up in it, and it must not replace
+                        // anything being worked on. It shows once the popup is free.
+                        let free =
+                            !self.visible || matches!(self.content, PopupContent::Toast { .. });
+                        if free
+                            && !self.quit_pending
+                            && self.snip_overlay.is_none()
+                            && !self.recorder.is_active()
+                            && !self.scroll.is_active()
+                        {
+                            self.present_unsaved(ctx);
+                        }
+                    }
                     ScreenshotSaved { cropped, path } => {
-                        self.show_screenshot(ctx, cropped, Some(path))
+                        self.release_unsaved(&cropped);
+                        // Saved either way, so during a scrolling capture only the toast is lost.
+                        if !self.scroll.is_active() {
+                            self.show_screenshot(ctx, cropped, Some(path))
+                        }
                     }
                     CapturePrintScreen => {
                         if let Some(settings) = &mut self.settings {
@@ -1306,13 +1451,14 @@ impl SnipPopupApp {
         self.render_overlay_viewport(&ctx);
         self.render_settings(&ctx);
 
-        // Render capture-excluded recording HUD before `!self.visible` early return so the HUD
-        // stays live and interactive while the root popup window remains hidden.
+        // Render capture-excluded HUDs before the `!self.visible` early return so they stay live
+        // and interactive while the root popup window remains hidden.
         if self.record_hud.is_active() {
             for ctrl in self.record_hud.render_and_drain(&ctx) {
                 self.recorder.send_control(ctrl);
             }
         }
+        self.scroll_hud.render(&ctx);
 
         let pin_events = self.pins.render_all(&ctx);
         for ev in pin_events {
@@ -1354,6 +1500,7 @@ impl SnipPopupApp {
             && !matches!(self.content, PopupContent::QuickAsk(_))
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
+            self.forget_dismissed();
             return true;
         }
         if !editing_text
@@ -1508,6 +1655,80 @@ mod tests {
             matches!(&app.content, PopupContent::Ocr {text,raw_text,ai_enhancing:false,..}
             if text.is_empty() && raw_text == "original")
         );
+    }
+
+    #[test]
+    fn screenshots_that_cannot_be_saved_are_all_kept_until_dismissed() {
+        // A file where the folder should be makes every save fail.
+        let blocked = std::env::temp_dir().join(format!("reticle-unsaved-{}", std::process::id()));
+        std::fs::write(&blocked, b"").expect("blocking file");
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<UiEvent>();
+        let slot = Arc::new(OnceLock::new());
+        let _ = slot.set(ctx.clone());
+        let mut app = SnipPopupApp::with_context(
+            &ctx,
+            AppConfig {
+                save_dir: Some(blocked.to_string_lossy().into_owned()),
+                ..AppConfig::default()
+            },
+            std::env::temp_dir().join("reticle-unsaved-test-config.json"),
+            tx,
+            rx,
+            slot,
+            TrayController::noop(),
+        );
+        let image = || {
+            Arc::new(CroppedImage {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+                screen_rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+            })
+        };
+        let (first, second) = (image(), image());
+        let offered = |app: &SnipPopupApp, wanted: &Arc<CroppedImage>| {
+            matches!(
+                &app.content,
+                PopupContent::Toast { kind: ToastKind::Unsaved { cropped, .. }, .. }
+                    if Arc::ptr_eq(cropped, wanted)
+            )
+        };
+        let frame = |app: &mut SnipPopupApp| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_frame(ui));
+            out.textures_delta.clear();
+        };
+
+        for (waiting, image) in [&first, &second].into_iter().enumerate() {
+            app.execute_cropped_command(&ctx, Arc::clone(image), SnipCommand::SavePng, 0);
+            // The save happens on a worker thread.
+            let until = Instant::now() + Duration::from_secs(10);
+            while app.unsaved.len() <= waiting {
+                assert!(Instant::now() < until, "the failed save was never reported");
+                std::thread::sleep(Duration::from_millis(5));
+                app.process_events(&ctx);
+            }
+            assert!(offered(&app, &first), "the older one stays on offer");
+        }
+
+        // A popup closed to make way for something else comes back.
+        app.hide_popup(&ctx);
+        frame(&mut app);
+        assert!(offered(&app, &first));
+
+        app.dismiss_popup(&ctx);
+        frame(&mut app);
+        assert!(offered(&app, &second));
+
+        app.dismiss_popup(&ctx);
+        frame(&mut app);
+        assert!(app.unsaved.is_empty() && !app.visible);
+        let _ = std::fs::remove_file(&blocked);
     }
 
     #[test]

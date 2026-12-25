@@ -34,7 +34,8 @@ pub fn execute_snip_command(
     egui_slot: &EguiContextSlot,
 ) -> ActionOutcome {
     match command {
-        SnipCommand::Cancel => ActionOutcome::None,
+        // Scrolling capture starts from the overlay; it never acts on an existing crop.
+        SnipCommand::Cancel | SnipCommand::ScrollCapture => ActionOutcome::None,
         SnipCommand::PinToScreen => ActionOutcome::PinImage(cropped),
         SnipCommand::CopyImage => match clipboard::copy_rgba_image(
             cropped.width as usize,
@@ -59,11 +60,7 @@ pub fn execute_snip_command(
                         save::save_png_bytes(save_dir.as_deref(), &png).map_err(|e| e.to_string())
                     }) {
                     Ok(path) => UiEvent::ScreenshotSaved { cropped, path },
-                    Err(message) => UiEvent::ShowToast {
-                        title: "Couldn’t save screenshot".into(),
-                        message,
-                        is_warning: true,
-                    },
+                    Err(message) => UiEvent::ScreenshotSaveFailed { cropped, message },
                 };
                 let _ = tx.send(event);
                 wake_ui(&slot);

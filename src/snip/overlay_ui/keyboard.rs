@@ -112,6 +112,8 @@ impl SnipOverlaySession {
             return Some(KeyOutcome::Command(SnipCommand::CopyImage));
         } else if ctrl && pressed(Key::S) {
             return Some(KeyOutcome::Command(SnipCommand::SavePng));
+        } else if plain && pressed(Key::S) && self.scroll_blocker().is_none() {
+            return Some(KeyOutcome::Command(SnipCommand::ScrollCapture));
         } else if plain && pressed(Key::P) {
             return Some(KeyOutcome::Command(SnipCommand::PinToScreen));
         } else if plain && pressed(Key::O) {

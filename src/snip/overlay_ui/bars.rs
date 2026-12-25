@@ -220,9 +220,12 @@ impl SnipOverlaySession {
             monitor,
             chrome,
         );
-        let (_, actions_ev) =
-            self.actions_bar
-                .show(ctx, Order::Foreground, actions_pos, render_actions_bar);
+        let blocker = self.scroll_blocker();
+        let (_, actions_ev) = self
+            .actions_bar
+            .show(ctx, Order::Foreground, actions_pos, |ui| {
+                render_actions_bar(ui, blocker)
+            });
         let command = actions_ev.map(|ActionsBarEvent::Command(cmd)| KeyOutcome::Command(cmd));
 
         if self.color_popover_open {

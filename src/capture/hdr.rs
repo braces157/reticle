@@ -24,9 +24,10 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
@@ -678,7 +679,7 @@ struct ScopedComMta {
 
 impl ScopedComMta {
     fn init() -> Self {
-        // SAFETY: Runs on a short-lived helper thread dedicated to WGC HDR screenshot capture.
+        // SAFETY: Called only on our own capture threads, never winit's; `drop` pairs it.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self {
             should_uninit: hr.is_ok(),
@@ -905,6 +906,264 @@ impl PendingMonitorCapture {
             None => Err("timed out waiting for HDR WGC screenshot frame".into()),
         };
         (self.mon_idx, res)
+    }
+}
+
+/// Repeated grabs of one rectangle on an HDR monitor, for scrolling capture. A Windows Graphics
+/// Capture session stays open between grabs, so each costs milliseconds instead of the setup a
+/// single screenshot pays. The tone curve is chosen from the first frame and then kept, so strips
+/// taken moments apart match.
+pub struct HdrRegionCapture {
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    token: i64,
+    /// The newest frame of the whole monitor, and whether one has arrived.
+    latest: Arc<(Mutex<(ID3D11Texture2D, bool)>, Condvar)>,
+    staging: ID3D11Texture2D,
+    /// The rectangle, relative to the monitor.
+    area: D3D11_BOX,
+    monitor_size: (usize, usize),
+    sdr_white_scale: f32,
+    params: Option<HdrTonemapParams>,
+    /// Last, so every interface above is released before COM is.
+    _com: ScopedComMta,
+}
+
+impl HdrRegionCapture {
+    /// `None` when `region` is not wholly on one HDR monitor. Use and drop the result on the
+    /// calling thread.
+    pub fn start(region: super::ScreenRect) -> Result<Option<Self>, String> {
+        let Some(monitor) = query_monitor_color_infos().into_iter().find(|m| {
+            m.is_hdr
+                && region.x >= m.rect.x
+                && region.y >= m.rect.y
+                && region.right() <= m.rect.right()
+                && region.bottom() <= m.rect.bottom()
+        }) else {
+            return Ok(None);
+        };
+        let com = ScopedComMta::init();
+        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+            return Err("Windows Graphics Capture is unavailable".into());
+        }
+        let (device, context) = create_screenshot_d3d11_device()?;
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("cast IDXGIDevice: {e}"))?;
+        // SAFETY: `dxgi_device` belongs to our valid local `ID3D11Device`.
+        let winrt_device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?
+                .cast()
+                .map_err(|e| format!("cast IDirect3DDevice: {e}"))?;
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop: {e}"))?;
+        // SAFETY: `hmonitor` comes from `EnumDisplayMonitors`.
+        let item: GraphicsCaptureItem = unsafe {
+            interop.CreateForMonitor(HMONITOR(monitor.hmonitor as *mut std::ffi::c_void))
+        }
+        .map_err(|e| format!("CreateForMonitor: {e}"))?;
+        let size = item.Size().map_err(|e| format!("Size: {e}"))?;
+        if (size.Width, size.Height) != (monitor.rect.width, monitor.rect.height) {
+            return Err("capture size differs from the monitor".into());
+        }
+        let (width, height) = (size.Width as u32, size.Height as u32);
+
+        let texture = |usage: D3D11_USAGE, cpu_access: u32| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: usage,
+                BindFlags: 0,
+                CPUAccessFlags: cpu_access,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            // SAFETY: Valid descriptor and out-parameter.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+                .map_err(|e| format!("CreateTexture2D: {e}"))?;
+            texture.ok_or_else(|| "CreateTexture2D returned null".to_string())
+        };
+        let newest = texture(D3D11_USAGE_DEFAULT, 0)?;
+        let staging = texture(D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)?;
+
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::R16G16B16A16Float,
+            2,
+            size,
+        )
+        .map_err(|e| format!("CreateFreeThreaded(FP16): {e}"))?;
+        let latest = Arc::new((Mutex::new((newest, false)), Condvar::new()));
+        let (slot, copier) = (Arc::clone(&latest), context.clone());
+        // Frames are taken as they come; a full pool would otherwise hold on to old ones.
+        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+            move |sender: Ref<Direct3D11CaptureFramePool>, _| {
+                let Some(pool) = sender.as_ref() else {
+                    return Ok(());
+                };
+                let Ok(frame) = pool.TryGetNextFrame() else {
+                    return Ok(());
+                };
+                if let Ok(surface) = frame.Surface()
+                    && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
+                    // SAFETY: WGC frame surfaces are backed by `ID3D11Texture2D`.
+                    && let Ok(source) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
+                {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    // SAFETY: Valid stack descriptor out-parameter.
+                    unsafe { source.GetDesc(&mut desc) };
+                    if (desc.Width, desc.Height, desc.Format)
+                        == (width, height, DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    {
+                        let (lock, arrived) = &*slot;
+                        let mut latest = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: Same size and format; the device is multithread protected.
+                        unsafe { copier.CopyResource(&latest.0, &source) };
+                        latest.1 = true;
+                        arrived.notify_all();
+                    }
+                }
+                let _ = frame.Close();
+                Ok(())
+            },
+        );
+        let token = pool
+            .FrameArrived(&handler)
+            .map_err(|e| format!("FrameArrived: {e}"))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| format!("CreateCaptureSession: {e}"))?;
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        let _ = session.SetIsBorderRequired(false);
+
+        let left = (region.x - monitor.rect.x) as u32;
+        let top = (region.y - monitor.rect.y) as u32;
+        // From here on, dropping `capture` closes the session.
+        let capture = Self {
+            context,
+            pool,
+            session,
+            token,
+            latest,
+            staging,
+            area: D3D11_BOX {
+                left,
+                top,
+                front: 0,
+                right: left + region.width as u32,
+                bottom: top + region.height as u32,
+                back: 1,
+            },
+            monitor_size: (width as usize, height as usize),
+            sdr_white_scale: monitor.sdr_white_scale,
+            params: None,
+            _com: com,
+        };
+        capture
+            .session
+            .StartCapture()
+            .map_err(|e| format!("StartCapture: {e}"))?;
+        {
+            let (lock, arrived) = &*capture.latest;
+            let latest = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (latest, _) = arrived
+                .wait_timeout_while(latest, WGC_SCREENSHOT_TIMEOUT, |latest| !latest.1)
+                .unwrap_or_else(|e| e.into_inner());
+            if !latest.1 {
+                return Err("timed out waiting for the first HDR frame".into());
+            }
+        }
+        Ok(Some(capture))
+    }
+
+    /// The region as it looks now, tone mapped to RGBA.
+    pub fn grab(&mut self) -> Result<Vec<u8>, String> {
+        let area = self.area;
+        {
+            let (lock, _) = &*self.latest;
+            let latest = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Both textures are monitor sized and `area` lies inside them.
+            unsafe {
+                if self.params.is_none() {
+                    // The curve comes from the whole monitor, as it does for a screenshot.
+                    self.context.CopyResource(&self.staging, &latest.0);
+                } else {
+                    self.context.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        area.left,
+                        area.top,
+                        0,
+                        &latest.0,
+                        0,
+                        Some(&area),
+                    );
+                }
+            }
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` is a CPU-readable staging texture on this device.
+        unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|e| format!("Map: {e}"))?;
+        if mapped.pData.is_null() {
+            // SAFETY: Mapped above.
+            unsafe { self.context.Unmap(&self.staging, 0) };
+            return Err("Map returned no data".into());
+        }
+        let (monitor_width, monitor_height) = self.monitor_size;
+        let pitch = mapped.RowPitch as usize;
+        // SAFETY: The mapping spans every row of the texture until `Unmap` below.
+        let fp16 = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * monitor_height)
+        };
+        let white = self.sdr_white_scale;
+        let params = *self.params.get_or_insert_with(|| {
+            let peak =
+                estimate_fp16_normalized_peak(fp16, pitch, monitor_width, monitor_height, white);
+            HdrTonemapParams::for_screenshot_peak(white, peak)
+        });
+        let width = (area.right - area.left) as usize;
+        let height = (area.bottom - area.top) as usize;
+        let mut pixels = vec![0u8; width * height * 4];
+        blit_fp16_into_virtual_bgra(
+            &fp16[area.top as usize * pitch + area.left as usize * 8..],
+            pitch,
+            params,
+            &mut pixels,
+            BlitTarget {
+                full_w: width,
+                dst_x: 0,
+                dst_y: 0,
+                copy_w: width,
+                copy_h: height,
+            },
+        );
+        // SAFETY: Mapped above.
+        unsafe { self.context.Unmap(&self.staging, 0) };
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Ok(pixels)
+    }
+}
+
+impl Drop for HdrRegionCapture {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
     }
 }
 

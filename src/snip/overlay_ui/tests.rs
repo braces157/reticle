@@ -18,6 +18,7 @@ fn adjustment_shortcuts_dispatch_commands_and_toggle_each_tool() {
         (Key::Enter, Modifiers::NONE, SnipCommand::CopyImage),
         (Key::C, Modifiers::CTRL, SnipCommand::CopyImage),
         (Key::S, Modifiers::CTRL, SnipCommand::SavePng),
+        (Key::S, Modifiers::NONE, SnipCommand::ScrollCapture),
         (Key::P, Modifiers::NONE, SnipCommand::PinToScreen),
         (Key::O, Modifiers::NONE, SnipCommand::OcrCopy),
         (Key::T, Modifiers::NONE, SnipCommand::Translate),
@@ -40,6 +41,45 @@ fn adjustment_shortcuts_dispatch_commands_and_toggle_each_tool() {
         assert_eq!(press_key(&ctx, &mut session, key, Modifiers::NONE), None);
         assert_eq!(session.active_tool, None);
     }
+}
+
+#[test]
+fn scrolling_capture_takes_the_selected_region_and_refuses_what_it_cannot_keep() {
+    let ctx = egui::Context::default();
+    let mut session = make_test_session(&ctx, vec![], vec![], SnipMode::Interactive);
+    let rect = ScreenRect {
+        x: 20,
+        y: 30,
+        width: 120,
+        height: 100,
+    };
+    session.finish_selection(rect);
+    let press =
+        |session: &mut SnipOverlaySession| press_key(&ctx, session, Key::S, Modifiers::NONE);
+    assert_eq!(press(&mut session), Some(SnipCommand::ScrollCapture));
+    let SnipOverlayResult::ScrollRequested(request) =
+        session.finalize_command(SnipCommand::ScrollCapture)
+    else {
+        panic!("expected a scrolling capture request");
+    };
+    assert_eq!(request.region, rect);
+    assert_eq!(request.monitor, session.capture.bounds());
+
+    session.doc.push(crate::snip::annotate::AnnotationOp::Rect {
+        from: ScreenPt { x: 30, y: 40 },
+        to: ScreenPt { x: 60, y: 70 },
+        color: session.active_color,
+        stroke_px: 4.0,
+    });
+    assert_eq!(
+        press(&mut session),
+        None,
+        "annotations cannot follow a scroll"
+    );
+
+    session.doc.undo();
+    session.finish_selection(ScreenRect { height: 60, ..rect });
+    assert_eq!(press(&mut session), None, "too short to stitch");
 }
 
 #[test]

@@ -55,6 +55,7 @@ pub enum UiEvent {
     TriggerQuickAsk,
     RecordingFinished(Result<RecordArtifact, String>),
     RecordingDiscarded,
+    ScrollCaptureFinished(crate::scroll::ScrollOutcome),
     OcrCopyFinished {
         request_id: u64,
         screen_rect: ScreenRect,
@@ -102,6 +103,11 @@ pub enum UiEvent {
     ScreenshotSaved {
         cropped: Arc<crate::capture::CroppedImage>,
         path: PathBuf,
+    },
+    /// The image comes back, so a failed save does not lose it.
+    ScreenshotSaveFailed {
+        cropped: Arc<crate::capture::CroppedImage>,
+        message: String,
     },
     CapturePrintScreen,
     OpenSettings,

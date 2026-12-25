@@ -152,6 +152,13 @@ pub(crate) fn paint_download_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     );
 }
 
+pub(super) fn paint_scroll_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
+    let s = icon_stroke(fg);
+    polyline(p, c, &[(7.0, 5.0), (12.0, 10.0), (17.0, 5.0)], s);
+    polyline(p, c, &[(7.0, 12.0), (12.0, 17.0), (17.0, 12.0)], s);
+    p.line_segment([g(c, 5.0, 21.0), g(c, 19.0, 21.0)], s);
+}
+
 pub(super) fn paint_text_scan_icon(p: &egui::Painter, c: Pos2, fg: Color32) {
     paint_area_icon(p, c, fg);
     let s = icon_stroke(fg);
