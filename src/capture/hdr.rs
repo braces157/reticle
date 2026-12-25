@@ -1,6 +1,6 @@
 use super::ScreenRect;
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -57,6 +57,10 @@ const SCREENSHOT_HDR_PEAK_THRESHOLD: f32 = 1.02;
 const SCREENSHOT_HDR_KNEE: f32 = 0.80;
 const VIDEO_HDR_KNEE: f32 = 0.85;
 const WGC_SCREENSHOT_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Covers a first capture and the retry, each waiting out `WGC_SCREENSHOT_TIMEOUT`.
+const SNAPSHOT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Below this many pixels, threads cost more than they save.
+const PARALLEL_PIXEL_THRESHOLD: usize = 256 * 1024;
 
 /// Windows 11 24H2+ `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` layout (not yet in `windows 0.62`).
 #[repr(C)]
@@ -751,14 +755,9 @@ impl PendingMonitorCapture {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         winrt_device: &IDirect3DDevice,
-        interop: &IGraphicsCaptureItemInterop,
+        item: &GraphicsCaptureItem,
         mon_idx: usize,
-        hmonitor: isize,
     ) -> Result<Self, String> {
-        // SAFETY: `hmonitor` comes from `EnumDisplayMonitors`.
-        let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForMonitor(HMONITOR(hmonitor as *mut std::ffi::c_void)) }
-                .map_err(|e| format!("CreateForMonitor: {e}"))?;
         let size = item.Size().map_err(|e| format!("Size: {e}"))?;
         if size.Width <= 0 || size.Height <= 0 {
             return Err(format!("invalid capture size {}x{}", size.Width, size.Height));
@@ -857,7 +856,7 @@ impl PendingMonitorCapture {
             .FrameArrived(&handler)
             .map_err(|e| format!("FrameArrived: {e}"))?;
         let session = pool
-            .CreateCaptureSession(&item)
+            .CreateCaptureSession(item)
             .map_err(|e| format!("CreateCaptureSession: {e}"))?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
@@ -1204,50 +1203,81 @@ pub fn estimate_fp16_normalized_peak(
     }
     let inv_scale = 1.0 / sanitize_sdr_white_scale(sdr_white_scale);
     let step = if width * height > 256 * 256 { 2 } else { 1 };
-    let mut coherent_peak = 0.0f32;
-
-    for y in (0..height).step_by(step) {
-        let row_off = y * row_pitch;
-        let Some(row_bytes) = fp16_bytes.get(row_off..row_off + width * 8) else {
-            break;
-        };
-        for x in (0..width).step_by(step) {
-            let val = fp16_pixel_norm_peak(row_bytes, x, inv_scale);
-            if val <= SCREENSHOT_HDR_PEAK_THRESHOLD {
-                if val > coherent_peak {
+    // The result is the largest sample that counts, so row bands can be scanned in any order.
+    let scan = |rows: std::ops::Range<usize>| {
+        let mut coherent_peak = 0.0f32;
+        for y in rows.step_by(step) {
+            let row_off = y * row_pitch;
+            let Some(row_bytes) = fp16_bytes.get(row_off..row_off + width * 8) else {
+                break;
+            };
+            for x in (0..width).step_by(step) {
+                let val = fp16_pixel_norm_peak(row_bytes, x, inv_scale);
+                if val <= SCREENSHOT_HDR_PEAK_THRESHOLD {
+                    if val > coherent_peak {
+                        coherent_peak = val;
+                    }
+                    continue;
+                }
+                if val <= coherent_peak {
+                    continue;
+                }
+                // Confirm at least one immediate 4-neighbor is also above the HDR threshold.
+                let has_hdr_neighbor = (x + 1 < width
+                    && fp16_pixel_norm_peak(row_bytes, x + 1, inv_scale)
+                        > SCREENSHOT_HDR_PEAK_THRESHOLD)
+                    || (x > 0
+                        && fp16_pixel_norm_peak(row_bytes, x - 1, inv_scale)
+                            > SCREENSHOT_HDR_PEAK_THRESHOLD)
+                    || (y + 1 < height
+                        && fp16_bytes
+                            .get((y + 1) * row_pitch..(y + 1) * row_pitch + width * 8)
+                            .is_some_and(|next_row| {
+                                fp16_pixel_norm_peak(next_row, x, inv_scale)
+                                    > SCREENSHOT_HDR_PEAK_THRESHOLD
+                            }))
+                    || (y > 0
+                        && fp16_bytes
+                            .get((y - 1) * row_pitch..(y - 1) * row_pitch + width * 8)
+                            .is_some_and(|prev_row| {
+                                fp16_pixel_norm_peak(prev_row, x, inv_scale)
+                                    > SCREENSHOT_HDR_PEAK_THRESHOLD
+                            }));
+                if has_hdr_neighbor {
                     coherent_peak = val;
                 }
-                continue;
-            }
-            if val <= coherent_peak {
-                continue;
-            }
-            // Confirm at least one immediate 4-neighbor is also above the HDR threshold.
-            let has_hdr_neighbor = (x + 1 < width
-                && fp16_pixel_norm_peak(row_bytes, x + 1, inv_scale) > SCREENSHOT_HDR_PEAK_THRESHOLD)
-                || (x > 0
-                    && fp16_pixel_norm_peak(row_bytes, x - 1, inv_scale)
-                        > SCREENSHOT_HDR_PEAK_THRESHOLD)
-                || (y + 1 < height
-                    && fp16_bytes
-                        .get((y + 1) * row_pitch..(y + 1) * row_pitch + width * 8)
-                        .is_some_and(|next_row| {
-                            fp16_pixel_norm_peak(next_row, x, inv_scale)
-                                > SCREENSHOT_HDR_PEAK_THRESHOLD
-                        }))
-                || (y > 0
-                    && fp16_bytes
-                        .get((y - 1) * row_pitch..(y - 1) * row_pitch + width * 8)
-                        .is_some_and(|prev_row| {
-                            fp16_pixel_norm_peak(prev_row, x, inv_scale)
-                                > SCREENSHOT_HDR_PEAK_THRESHOLD
-                        }));
-            if has_hdr_neighbor {
-                coherent_peak = val;
             }
         }
-    }
-    coherent_peak
+        coherent_peak
+    };
+
+    let workers = if width * height >= PARALLEL_PIXEL_THRESHOLD {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    } else {
+        1
+    };
+    // Bands start on a sampled row, so every worker samples the same rows a single scan would.
+    let band = height.div_ceil(workers).next_multiple_of(step);
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..workers)
+            .map(|w| (w * band).min(height)..((w + 1) * band).min(height))
+            .map(|rows| {
+                let scan = &scan;
+                let spawned = std::thread::Builder::new().spawn_scoped(scope, {
+                    let rows = rows.clone();
+                    move || scan(rows)
+                });
+                (rows, spawned)
+            })
+            .collect();
+        others
+            .into_iter()
+            .fold(scan(0..band.min(height)), |peak, (rows, spawned)| {
+                // A band whose thread could not start or finish is scanned here instead.
+                let found = spawned.ok().and_then(|handle| handle.join().ok());
+                peak.max(found.unwrap_or_else(|| scan(rows)))
+            })
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1280,13 +1310,14 @@ fn blit_fp16_into_virtual_bgra(
         return;
     };
 
-    const PARALLEL_PIXEL_THRESHOLD: usize = 256 * 1024;
     let workers = if copy_w * copy_h >= PARALLEL_PIXEL_THRESHOLD {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
     } else {
         1
     };
 
+    let lut = ChannelLut::new(params);
+    let lut = &lut;
     let convert_band = |row_start: usize, dst_band: &mut [u8]| {
         for (local_row, dst_row) in dst_band.chunks_exact_mut(row_stride_bytes).enumerate() {
             let src_y = row_start + local_row;
@@ -1295,15 +1326,14 @@ fn blit_fp16_into_virtual_bgra(
                 break;
             };
             let dst_slice = &mut dst_row[dst_x * 4..(dst_x + copy_w) * 4];
-            for x in 0..copy_w {
-                let s = x * 8;
-                let rgb = [
-                    f16_to_f32(u16::from_le_bytes([src_row[s], src_row[s + 1]])),
-                    f16_to_f32(u16::from_le_bytes([src_row[s + 2], src_row[s + 3]])),
-                    f16_to_f32(u16::from_le_bytes([src_row[s + 4], src_row[s + 5]])),
-                ];
-                let d = x * 4;
-                dst_slice[d..d + 4].copy_from_slice(&scrgb_to_bgra8(rgb, params));
+            for (src, dst) in src_row
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(dst_slice.as_chunks_mut::<4>().0)
+            {
+                let [r0, r1, g0, g1, b0, b1, ..] = *src;
+                *dst = lut.bgra([[r0, r1], [g0, g1], [b0, b1]].map(u16::from_le_bytes));
             }
         }
     };
@@ -1340,182 +1370,320 @@ fn blit_fp16_into_virtual_bgra(
     }
 }
 
-/// Replaces every active HDR monitor's region inside a virtual-desktop BGRA8 capture with a
-/// properly SDR-normalized and tone-mapped FP16 scRGB capture from Windows Graphics Capture.
-///
-/// SDR monitors remain untouched. If WGC is unsupported or fails for a monitor, that monitor
-/// cleanly retains the base GDI pixels and logs a warning.
-pub fn replace_hdr_monitors_in_virtual_bgra(
-    origin_x: i32,
-    origin_y: i32,
-    full_width: i32,
-    full_height: i32,
-    bgra: &mut [u8],
-) {
-    let hdr_monitors: Vec<MonitorColorInfo> = query_monitor_color_infos()
-        .into_iter()
-        .filter(|m| m.is_hdr)
-        .collect();
-    if hdr_monitors.is_empty() {
-        return;
-    }
-    if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-        log::warn!("HDR display detected, but Windows Graphics Capture is unavailable");
-        return;
-    }
+/// Every FP16 value's sRGB byte (low byte), plus [`ABOVE_KNEE`] when that channel needs the
+/// highlight shoulder. Almost every pixel is then three lookups, with the same result as
+/// [`scrgb_to_bgra8`].
+struct ChannelLut {
+    table: Box<[u16; 1 << 16]>,
+    params: HdrTonemapParams,
+}
 
-    // Run WGC capture on a short-lived MTA helper thread so we never disturb winit's STA COM state.
-    let res: Result<(), String> = std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .name("reticle-hdr-snip".to_string())
-            .spawn_scoped(scope, || -> Result<(), String> {
-                let _com = ScopedComMta::init();
-                let (device, context) = create_screenshot_d3d11_device()?;
-                let dxgi_device: IDXGIDevice = device
-                    .cast()
-                    .map_err(|e| format!("cast IDXGIDevice: {e}"))?;
-                // SAFETY: `dxgi_device` belongs to our valid local `ID3D11Device`.
-                let winrt_device: IDirect3DDevice =
-                    unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
-                        .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?
-                        .cast()
-                        .map_err(|e| format!("cast IDirect3DDevice: {e}"))?;
-                let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                    .map_err(|e| format!("IGraphicsCaptureItemInterop: {e}"))?;
+const ABOVE_KNEE: u16 = 0x100;
 
-                let full_w = full_width.max(0) as usize;
-                let full_h = full_height.max(0) as usize;
-
-                // Start all HDR monitor captures before waiting so multi-HDR setups share one
-                // deadline and capture closely aligned instants before CPU tonemapping runs.
-                let mut pending = Vec::with_capacity(hdr_monitors.len());
-                for (mon_idx, mon) in hdr_monitors.iter().enumerate() {
-                    let dst_x = mon.rect.x - origin_x;
-                    let dst_y = mon.rect.y - origin_y;
-                    if dst_x < 0
-                        || dst_y < 0
-                        || (dst_x as usize) >= full_w
-                        || (dst_y as usize) >= full_h
-                    {
-                        continue;
-                    }
-                    match PendingMonitorCapture::start(
-                        &device,
-                        &context,
-                        &winrt_device,
-                        &interop,
-                        mon_idx,
-                        mon.hmonitor,
-                    ) {
-                        Ok(cap) => pending.push(cap),
-                        Err(err) => {
-                            log::warn!(
-                                "HDR WGC screenshot start failed for {} ({err}); keeping GDI fallback",
-                                mon.device_name
-                            );
-                        }
-                    }
-                }
-
-                let shared_deadline = Instant::now() + WGC_SCREENSHOT_TIMEOUT;
-                let captured: Vec<(usize, (ID3D11Texture2D, u32, u32))> = pending
-                    .into_iter()
-                    .filter_map(|cap| {
-                        let (mon_idx, res) = cap.finish_before(shared_deadline);
-                        match res {
-                            Ok(frame) => Some((mon_idx, frame)),
-                            Err(err) => {
-                                log::warn!(
-                                    "HDR WGC screenshot capture failed for {} ({err}); keeping GDI fallback",
-                                    hdr_monitors[mon_idx].device_name
-                                );
-                                None
-                            }
-                        }
-                    })
-                    .collect();
-
-                for (mon_idx, (staging, frame_w, frame_h)) in captured {
-                    let mon = &hdr_monitors[mon_idx];
-                    let dst_x = (mon.rect.x - origin_x) as usize;
-                    let dst_y = (mon.rect.y - origin_y) as usize;
-                    if frame_w as i32 != mon.rect.width || frame_h as i32 != mon.rect.height {
-                        log::warn!(
-                            "HDR WGC frame size ({frame_w}x{frame_h}) != monitor rect ({}x{}) for {}; keeping GDI fallback",
-                            mon.rect.width,
-                            mon.rect.height,
-                            mon.device_name
-                        );
-                        continue;
-                    }
-                    let copy_w = (frame_w as usize).min(full_w - dst_x);
-                    let copy_h = (frame_h as usize).min(full_h - dst_y);
-                    if copy_w == 0 || copy_h == 0 {
-                        continue;
-                    }
-
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    // SAFETY: `staging` is a CPU-readable staging texture on this device.
-                    let map_res = unsafe {
-                        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    };
-                    if let Err(err) = map_res {
-                        log::warn!("HDR screenshot Map failed for {}: {err}", mon.device_name);
-                        continue;
-                    }
-                    if !mapped.pData.is_null() {
-                        let pitch = mapped.RowPitch as usize;
-                        let byte_len = pitch.saturating_mul(copy_h);
-                        // SAFETY: Mapped staging texture stays valid until `Unmap` below.
-                        let fp16_bytes = unsafe {
-                            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), byte_len)
-                        };
-                        let peak = estimate_fp16_normalized_peak(
-                            fp16_bytes,
-                            pitch,
-                            copy_w,
-                            copy_h,
-                            mon.sdr_white_scale,
-                        );
-                        let params =
-                            HdrTonemapParams::for_screenshot_peak(mon.sdr_white_scale, peak);
-                        blit_fp16_into_virtual_bgra(
-                            fp16_bytes,
-                            pitch,
-                            params,
-                            bgra,
-                            BlitTarget {
-                                full_w,
-                                dst_x,
-                                dst_y,
-                                copy_w,
-                                copy_h,
-                            },
-                        );
-                        log::debug!(
-                            "HDR screenshot tonemapped {} ({}x{}, sdr_scale={:.2}, peak={:.2}, knee={:.2})",
-                            mon.device_name,
-                            copy_w,
-                            copy_h,
-                            params.sdr_white_scale,
-                            peak,
-                            params.knee
-                        );
-                    }
-                    // SAFETY: Balances the successful `Map` call above.
-                    unsafe { context.Unmap(&staging, 0) };
-                }
-                Ok(())
-            });
-        match handle {
-            Ok(h) => h
-                .join()
-                .unwrap_or_else(|_| Err("HDR screenshot helper thread panicked".into())),
-            Err(err) => Err(format!("failed to spawn HDR screenshot helper thread: {err}")),
+impl ChannelLut {
+    fn new(params: HdrTonemapParams) -> Self {
+        let inv_scale = 1.0 / sanitize_sdr_white_scale(params.sdr_white_scale);
+        let knee = params.knee.clamp(0.0, 1.0);
+        let mut table = Box::new([0u16; 1 << 16]);
+        for (bits, entry) in (0..=u16::MAX).zip(table.iter_mut()) {
+            let v = sanitize_linear_channel(f16_to_f32(bits)) * inv_scale;
+            let above = if knee < 1.0 && v > knee {
+                ABOVE_KNEE
+            } else {
+                0
+            };
+            *entry = u16::from(linear_to_srgb_u8(v.min(1.0))) | above;
         }
-    });
-    if let Err(err) = res {
-        log::warn!("HDR screenshot path fell back to GDI: {err}");
+        Self { table, params }
+    }
+
+    #[inline]
+    fn bgra(&self, rgb: [u16; 3]) -> [u8; 4] {
+        let [r, g, b] = rgb.map(|bits| self.table[usize::from(bits)]);
+        if (r | g | b) & ABOVE_KNEE == 0 {
+            [b as u8, g as u8, r as u8, 255]
+        } else {
+            scrgb_to_bgra8(rgb.map(f16_to_f32), self.params)
+        }
+    }
+}
+
+/// Screenshots of HDR monitors, taken on a long-lived MTA thread. The D3D11 device and the
+/// monitor capture items stay alive between screenshots, because creating them took longer than
+/// the capture itself.
+pub struct HdrSnapshot {
+    monitors: Vec<MonitorColorInfo>,
+    tiles: mpsc::Receiver<Vec<HdrTile>>,
+}
+
+/// One monitor's tone-mapped BGRA pixels, `monitor` indexing the requested list.
+struct HdrTile {
+    monitor: usize,
+    bgra: Vec<u8>,
+}
+
+struct SnapshotRequest {
+    monitors: Vec<MonitorColorInfo>,
+    reply: mpsc::SyncSender<Vec<HdrTile>>,
+}
+
+impl HdrSnapshot {
+    /// Starts capturing every HDR monitor in `monitors`. `None` when there is none, or HDR
+    /// capture cannot run, in which case GDI pixels are all there is.
+    pub fn start(monitors: &[MonitorColorInfo]) -> Option<Self> {
+        let monitors: Vec<MonitorColorInfo> =
+            monitors.iter().filter(|m| m.is_hdr).cloned().collect();
+        if monitors.is_empty() {
+            return None;
+        }
+        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+            log::warn!("HDR display detected, but Windows Graphics Capture is unavailable");
+            return None;
+        }
+        let (reply, tiles) = mpsc::sync_channel(1);
+        let request = SnapshotRequest {
+            monitors: monitors.clone(),
+            reply,
+        };
+        send_to_snapshot_worker(request).then_some(Self { monitors, tiles })
+    }
+
+    /// Writes each captured monitor into `bgra`, which covers `bounds`, and returns the monitors
+    /// that could not be captured.
+    pub fn finish(self, bounds: ScreenRect, bgra: &mut [u8]) -> Vec<ScreenRect> {
+        let tiles = self
+            .tiles
+            .recv_timeout(SNAPSHOT_REPLY_TIMEOUT)
+            .unwrap_or_else(|err| {
+                log::warn!("HDR screenshot did not finish: {err}");
+                Vec::new()
+            });
+        let mut missing: Vec<Option<ScreenRect>> =
+            self.monitors.iter().map(|m| Some(m.rect)).collect();
+        for tile in tiles {
+            if let Some(rect) = missing.get_mut(tile.monitor).and_then(Option::take) {
+                super::copy_tile(bgra, bounds, rect, &tile.bgra);
+            }
+        }
+        missing.into_iter().flatten().collect()
+    }
+}
+
+/// Hands `request` to the screenshot thread, starting one if there is none or it has died.
+/// False when that fails, so the next screenshot tries again.
+fn send_to_snapshot_worker(request: SnapshotRequest) -> bool {
+    static WORKER: Mutex<Option<mpsc::Sender<SnapshotRequest>>> = Mutex::new(None);
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    // A dead thread hands the request back.
+    let request = match worker.as_ref() {
+        Some(sender) => match sender.send(request) {
+            Ok(()) => return true,
+            Err(mpsc::SendError(request)) => request,
+        },
+        None => request,
+    };
+    let (sender, requests) = mpsc::channel();
+    if let Err(err) = std::thread::Builder::new()
+        .name("reticle-hdr-snip".to_string())
+        .spawn(move || run_snapshot_worker(requests))
+    {
+        log::warn!("Failed to start the HDR screenshot thread: {err}");
+        return false;
+    }
+    let sent = sender.send(request).is_ok();
+    *worker = Some(sender);
+    sent
+}
+
+struct SnapshotDevice {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    interop: IGraphicsCaptureItemInterop,
+    items: HashMap<isize, GraphicsCaptureItem>,
+}
+
+impl SnapshotDevice {
+    fn new() -> Result<Self, String> {
+        let (device, context) = create_screenshot_d3d11_device()?;
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("cast IDXGIDevice: {e}"))?;
+        // SAFETY: `dxgi_device` belongs to our valid local `ID3D11Device`.
+        let winrt_device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?
+                .cast()
+                .map_err(|e| format!("cast IDirect3DDevice: {e}"))?;
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop: {e}"))?;
+        Ok(Self {
+            device,
+            context,
+            winrt_device,
+            interop,
+            items: HashMap::new(),
+        })
+    }
+
+    fn item(&mut self, monitor: &MonitorColorInfo) -> Result<GraphicsCaptureItem, String> {
+        let expected = (monitor.rect.width, monitor.rect.height);
+        if let Some(item) = self.items.get(&monitor.hmonitor)
+            && item.Size().is_ok_and(|s| (s.Width, s.Height) == expected)
+        {
+            return Ok(item.clone());
+        }
+        // SAFETY: `hmonitor` comes from `EnumDisplayMonitors`.
+        let item: GraphicsCaptureItem = unsafe {
+            self.interop
+                .CreateForMonitor(HMONITOR(monitor.hmonitor as *mut std::ffi::c_void))
+        }
+        .map_err(|e| format!("CreateForMonitor: {e}"))?;
+        self.items.insert(monitor.hmonitor, item.clone());
+        Ok(item)
+    }
+
+    /// Captures `wanted` monitors at once, so multi-HDR setups share one deadline and closely
+    /// aligned instants, then tone maps each. Failures are logged and left out.
+    fn capture(&mut self, monitors: &[MonitorColorInfo], wanted: &[usize]) -> Vec<HdrTile> {
+        let mut pending = Vec::with_capacity(wanted.len());
+        for &index in wanted {
+            let monitor = &monitors[index];
+            let started = self.item(monitor).and_then(|item| {
+                PendingMonitorCapture::start(
+                    &self.device,
+                    &self.context,
+                    &self.winrt_device,
+                    &item,
+                    index,
+                )
+            });
+            match started {
+                Ok(capture) => pending.push(capture),
+                Err(err) => log::warn!(
+                    "HDR WGC screenshot start failed for {} ({err})",
+                    monitor.device_name
+                ),
+            }
+        }
+        let deadline = Instant::now() + WGC_SCREENSHOT_TIMEOUT;
+        // Finishing closes a session. Close them all before the slower tone mapping, because an
+        // open one keeps copying new frames only to drop them.
+        let frames: Vec<_> = pending
+            .into_iter()
+            .map(|capture| capture.finish_before(deadline))
+            .collect();
+        frames
+            .into_iter()
+            .filter_map(|(index, frame)| {
+                let monitor = &monitors[index];
+                frame
+                    .and_then(|frame| self.tone_map(monitor, frame))
+                    .map_err(|err| {
+                        log::warn!(
+                            "HDR WGC screenshot capture failed for {} ({err})",
+                            monitor.device_name
+                        );
+                    })
+                    .ok()
+                    .map(|bgra| HdrTile {
+                        monitor: index,
+                        bgra,
+                    })
+            })
+            .collect()
+    }
+
+    fn tone_map(
+        &self,
+        monitor: &MonitorColorInfo,
+        (staging, frame_w, frame_h): StagedFrame,
+    ) -> Result<Vec<u8>, String> {
+        let (width, height) = (
+            monitor.rect.width.max(0) as usize,
+            monitor.rect.height.max(0) as usize,
+        );
+        if (frame_w as usize, frame_h as usize) != (width, height) {
+            return Err(format!(
+                "frame size {frame_w}x{frame_h} != monitor {width}x{height}"
+            ));
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` is a CPU-readable staging texture on this device.
+        unsafe {
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|e| format!("Map: {e}"))?;
+        if mapped.pData.is_null() {
+            // SAFETY: Mapped above.
+            unsafe { self.context.Unmap(&staging, 0) };
+            return Err("Map returned no data".into());
+        }
+        let pitch = mapped.RowPitch as usize;
+        // SAFETY: Mapped staging texture stays valid until `Unmap` below.
+        let fp16 = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch.saturating_mul(height))
+        };
+        let peak =
+            estimate_fp16_normalized_peak(fp16, pitch, width, height, monitor.sdr_white_scale);
+        let params = HdrTonemapParams::for_screenshot_peak(monitor.sdr_white_scale, peak);
+        let mut bgra = vec![0u8; width * height * 4];
+        blit_fp16_into_virtual_bgra(
+            fp16,
+            pitch,
+            params,
+            &mut bgra,
+            BlitTarget {
+                full_w: width,
+                dst_x: 0,
+                dst_y: 0,
+                copy_w: width,
+                copy_h: height,
+            },
+        );
+        // SAFETY: Balances the successful `Map` call above.
+        unsafe { self.context.Unmap(&staging, 0) };
+        log::debug!(
+            "HDR screenshot tonemapped {} ({width}x{height}, sdr_scale={:.2}, peak={peak:.2}, knee={:.2})",
+            monitor.device_name,
+            params.sdr_white_scale,
+            params.knee
+        );
+        Ok(bgra)
+    }
+}
+
+fn run_snapshot_worker(requests: mpsc::Receiver<SnapshotRequest>) {
+    let _com = ScopedComMta::init();
+    let mut device: Option<SnapshotDevice> = None;
+    for request in requests {
+        let mut tiles = Vec::new();
+        let mut wanted: Vec<usize> = (0..request.monitors.len()).collect();
+        // A cached device or item goes stale after a driver reset or a display change, so then a
+        // failed monitor gets one more try with everything rebuilt.
+        let attempts = if device.is_some() { 2 } else { 1 };
+        for _ in 0..attempts {
+            if device.is_none() {
+                device = SnapshotDevice::new()
+                    .map_err(|err| log::warn!("HDR screenshot setup failed: {err}"))
+                    .ok();
+            }
+            let Some(current) = device.as_mut() else {
+                break;
+            };
+            tiles.extend(current.capture(&request.monitors, &wanted));
+            wanted.retain(|&index| tiles.iter().all(|tile: &HdrTile| tile.monitor != index));
+            if wanted.is_empty() {
+                break;
+            }
+            device = None;
+        }
+        let _ = request.reply.send(tiles);
+        if let Some(device) = &device {
+            // SAFETY: Releases the finished frames' textures now rather than at the next capture.
+            unsafe { device.context.Flush() };
+        }
     }
 }
 
@@ -1529,6 +1697,35 @@ mod tests {
             s / 12.92
         } else {
             ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    #[test]
+    fn channel_lut_matches_the_full_tone_curve_for_every_fp16_value() {
+        let screenshot_hdr = HdrTonemapParams::for_screenshot_peak(2.5, 4.0);
+        for params in [
+            HdrTonemapParams::exact_sdr(1.0),
+            HdrTonemapParams::exact_sdr(2.5),
+            screenshot_hdr,
+            HdrTonemapParams {
+                sdr_white_scale: 3.0,
+                knee: VIDEO_HDR_KNEE,
+                peak_limit: 6.0,
+            },
+        ] {
+            let lut = ChannelLut::new(params);
+            // Alone, beside SDR neighbours, and beside a highlight that drives the shoulder.
+            let neighbours = [0u16, f32_to_f16(0.4), f32_to_f16(30.0)];
+            for bits in 0..=u16::MAX {
+                for other in neighbours {
+                    let pixel = [bits, other, bits];
+                    assert_eq!(
+                        lut.bgra(pixel),
+                        scrgb_to_bgra8(pixel.map(f16_to_f32), params),
+                        "bits {bits:#06x} beside {other:#06x} with {params:?}"
+                    );
+                }
+            }
         }
     }
 

@@ -70,7 +70,8 @@ pub struct SnipOverlaySession {
     monitor_infos: Vec<MonitorInfo>,
     monitors: Vec<ScreenRect>,
     windows: Vec<WindowCandidate>,
-    texture: TextureHandle,
+    /// The frozen desktop on the GPU; released in the overlay's last pass.
+    texture: Option<TextureHandle>,
     stage: OverlayStage,
     intent: OverlayIntent,
     capture_shape: CaptureShape,
@@ -139,7 +140,7 @@ impl SnipOverlaySession {
             monitor_infos,
             monitors,
             windows,
-            texture,
+            texture: Some(texture),
             stage: OverlayStage::Idle,
             intent,
             capture_shape: CaptureShape::Area,
@@ -254,6 +255,16 @@ impl SnipOverlaySession {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<SnipOverlayResult> {
+        let outcome = self.frame(ui);
+        if outcome.is_some() {
+            // Only a pass of this viewport frees it: the root window, which would otherwise,
+            // isn't painted while hidden.
+            self.texture = None;
+        }
+        outcome
+    }
+
+    fn frame(&mut self, ui: &mut egui::Ui) -> Option<SnipOverlayResult> {
         self.window
             .sync(ui.ctx(), ui.max_rect(), self.capture.bounds());
         if let Some(outcome) = self.handle_keyboard(ui.ctx()) {
@@ -273,7 +284,9 @@ impl SnipOverlaySession {
         // During mixed-DPI transitions the HWND can cover only part of the captured desktop.
         let bounds = self.window.bounds;
         let uv = compute_overlay_uv(bounds, self.capture.bounds());
-        painter.image(self.texture.id(), canvas, uv, Color32::WHITE);
+        if let Some(texture) = &self.texture {
+            painter.image(texture.id(), canvas, uv, Color32::WHITE);
+        }
 
         let (hover, pointer) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.interact_pos()));
         let over = |rect: Option<Rect>| {

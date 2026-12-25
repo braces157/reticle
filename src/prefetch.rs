@@ -9,7 +9,7 @@ use crate::providers::{
     DeltaCallback, ProviderKind, SnipAction, SnipError, SnipInput, SnipOutput,
     resolve_provider_kind, select_provider,
 };
-use crate::ui::{EguiContextSlot, UiEvent, UiSender, wake_ui};
+use crate::ui::{EguiContextSlot, UiEvent, UiSender, wake_ui_now};
 use base64::Engine;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -511,7 +511,7 @@ fn spawn_ocr_task(
                 screen_rect: waiter.screen_rect,
                 result: ocr_watch.get().expect("OCR result was just published"),
             });
-            wake_ui(&waiter.egui_slot);
+            wake_ui_now(&waiter.egui_slot);
         }
     });
     cancel

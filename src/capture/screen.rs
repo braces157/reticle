@@ -188,6 +188,49 @@ pub struct CapturedRegion {
     pub screen_rect: ScreenRect,
 }
 
+/// `bounds` minus `holes`, as rectangles that do not overlap.
+pub(super) fn subtract_rects(bounds: ScreenRect, holes: &[ScreenRect]) -> Vec<ScreenRect> {
+    holes.iter().fold(vec![bounds], |regions, hole| {
+        regions
+            .into_iter()
+            .flat_map(|region| {
+                let cut = hole.clamp_to(region);
+                let pieces = if cut.width == 0 || cut.height == 0 {
+                    vec![region]
+                } else {
+                    // Above, below, left and right of the cut.
+                    let rect = ScreenRect::from_points;
+                    vec![
+                        rect(region.x, region.y, region.right(), cut.y),
+                        rect(region.x, cut.bottom(), region.right(), region.bottom()),
+                        rect(region.x, cut.y, cut.x, cut.bottom()),
+                        rect(cut.right(), cut.y, region.right(), cut.bottom()),
+                    ]
+                };
+                pieces.into_iter().filter(|r| r.width > 0 && r.height > 0)
+            })
+            .collect()
+    })
+}
+
+/// Copies `tile`, the BGRA pixels of `rect`, into `bgra`, which covers `bounds`.
+pub(super) fn copy_tile(bgra: &mut [u8], bounds: ScreenRect, rect: ScreenRect, tile: &[u8]) {
+    let shared = rect.clamp_to(bounds);
+    let row_len = shared.width as usize * 4;
+    for row in 0..shared.height {
+        let offset = |of: ScreenRect| {
+            ((shared.y - of.y + row) as usize * of.width as usize + (shared.x - of.x) as usize) * 4
+        };
+        let (from, to) = (offset(rect), offset(bounds));
+        if let (Some(src), Some(dst)) = (
+            tile.get(from..from + row_len),
+            bgra.get_mut(to..to + row_len),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
 pub(crate) fn swap_red_blue_opaque([r, g, b, _]: [u8; 4]) -> [u8; 4] {
     [b, g, r, 255]
 }
@@ -325,6 +368,36 @@ mod tests {
                 height: 80
             }
         );
+    }
+
+    #[test]
+    fn subtracting_rects_covers_every_other_pixel_exactly_once() {
+        let rect = |x, y, width, height| ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let inside = |r: &ScreenRect, x, y| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
+        let bounds = rect(-4, 0, 12, 10);
+        for holes in [
+            vec![],
+            vec![rect(0, 0, 8, 8)],
+            vec![rect(-4, 0, 4, 10), rect(0, 0, 8, 8)],
+            vec![rect(-2, 2, 4, 4), rect(0, 4, 5, 5)],
+            vec![rect(-10, -10, 40, 40)],
+            vec![rect(20, 20, 5, 5)],
+        ] {
+            let regions = subtract_rects(bounds, &holes);
+            assert!(regions.iter().all(|r| r.clamp_to(bounds) == *r));
+            for y in bounds.y..bounds.bottom() {
+                for x in bounds.x..bounds.right() {
+                    let copies = regions.iter().filter(|r| inside(r, x, y)).count();
+                    let in_hole = holes.iter().any(|hole| inside(hole, x, y));
+                    assert_eq!(copies, usize::from(!in_hole), "({x}, {y}) with {holes:?}");
+                }
+            }
+        }
     }
 
     #[test]
