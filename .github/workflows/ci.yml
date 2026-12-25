@@ -3,21 +3,49 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['README.md', 'website/DESIGN.md', 'LICENSE', 'assets/screenshots/**']
   pull_request:
+    paths-ignore: ['README.md', 'website/DESIGN.md', 'LICENSE', 'assets/screenshots/**']
 
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run still going. Runs on main always
+# finish, because they save the caches that pull requests start from.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  # Debug info is much of what gets compiled, linked and cached. Panics still name file and line.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  rust-windows:
-    name: Rust Build, Clippy & Real Image Tests (Windows)
+  # Clippy only checks while tests build, so neither reuses the other's work: run them side by side.
+  rust-clippy:
+    name: Rust Clippy (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Check formatting & lint
+      # Stay on 2.9.2 while https://github.com/Swatinem/rust-cache/issues/408 is open.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Lint
         run: cargo clippy --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust Tests & Real Image Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Run unit & real PNG image tests
         run: cargo test -- --nocapture
