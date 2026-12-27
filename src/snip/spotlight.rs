@@ -30,31 +30,49 @@ pub fn paint_dimmed_surround(painter: &egui::Painter, canvas: Rect, sel: Rect) {
     }
 }
 
-pub fn paint_window_spotlight_frame(painter: &egui::Painter, target_log: Rect, canvas: Rect) {
-    let touches_edge = target_log.left() <= canvas.left() + 2.0
-        || target_log.top() <= canvas.top() + 2.0
-        || target_log.right() >= canvas.right() - 2.0
-        || target_log.bottom() >= canvas.bottom() - 2.0;
+pub fn paint_window_spotlight_frame(
+    painter: &egui::Painter,
+    target_log: Rect,
+    canvas: Rect,
+    ui_scale: f32,
+) {
+    let edge = 2.0 * ui_scale;
+    let touches_edge = target_log.left() <= canvas.left() + edge
+        || target_log.top() <= canvas.top() + edge
+        || target_log.right() >= canvas.right() - edge
+        || target_log.bottom() >= canvas.bottom() - edge;
     let (radius, kind) = if touches_edge {
         (CornerRadius::ZERO, StrokeKind::Inside)
     } else {
-        (CornerRadius::same(theme::RADIUS_MD), StrokeKind::Outside)
+        (
+            CornerRadius::same((theme::RADIUS_MD as f32 * ui_scale).round().max(1.0) as u8),
+            StrokeKind::Outside,
+        )
     };
     painter.rect_stroke(
         target_log,
         radius,
-        Stroke::new(6.0, Color32::from_rgba_unmultiplied(255, 77, 46, 38)),
+        Stroke::new(
+            6.0 * ui_scale,
+            Color32::from_rgba_unmultiplied(255, 77, 46, 38),
+        ),
         kind,
     );
-    painter.rect_stroke(target_log, radius, Stroke::new(2.0, SEL_ACCENT), kind);
+    painter.rect_stroke(
+        target_log,
+        radius,
+        Stroke::new((2.0 * ui_scale).max(1.0), SEL_ACCENT),
+        kind,
+    );
 }
 
 pub fn paint_window_spotlight_tag(
     painter: &egui::Painter,
     target_log: Rect,
     target_phys: ScreenRect,
-    canvas: Rect,
+    mon_canvas: Rect,
     raw_title: &str,
+    ui_scale: f32,
 ) {
     let display_name = clean_app_display_name(raw_title);
     let (monogram, badge_bg) = app_monogram_and_color(&display_name);
@@ -62,56 +80,66 @@ pub fn paint_window_spotlight_tag(
 
     let title_galley = painter.layout_no_wrap(
         truncate_label(&display_name, 30),
-        FontId::proportional(12.0),
+        FontId::proportional(12.0 * ui_scale),
         theme::TEXT_PRIMARY,
     );
-    let dims_galley = painter.layout_no_wrap(dims, FontId::monospace(11.5), theme::TEXT_TERTIARY);
+    let dims_galley = painter.layout_no_wrap(
+        dims,
+        FontId::monospace(11.5 * ui_scale),
+        theme::TEXT_TERTIARY,
+    );
 
-    let h = 28.0;
-    let w = 4.0 + 20.0 + 8.0 + title_galley.size().x + 8.0 + dims_galley.size().x + 10.0;
-    let y = if target_log.top() - 8.0 - h >= canvas.top() + 8.0 {
-        target_log.top() - 8.0 - h
+    let h = 28.0 * ui_scale;
+    let pad_l = 4.0 * ui_scale;
+    let icon_sz = 20.0 * ui_scale;
+    let gap = 8.0 * ui_scale;
+    let pad_r = 10.0 * ui_scale;
+    let w = pad_l + icon_sz + gap + title_galley.size().x + gap + dims_galley.size().x + pad_r;
+    let margin = 8.0 * ui_scale;
+    let y = if target_log.top() - margin - h >= mon_canvas.top() + margin {
+        target_log.top() - margin - h
     } else {
-        target_log.top() + 8.0
+        target_log.top() + margin
     };
     let x = target_log.left().clamp(
-        canvas.left() + 8.0,
-        (canvas.right() - w - 8.0).max(canvas.left() + 8.0),
+        mon_canvas.left() + margin,
+        (mon_canvas.right() - w - margin).max(mon_canvas.left() + margin),
     );
     let tag = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let radius = CornerRadius::same((theme::RADIUS_MD as f32 * ui_scale).round().max(1.0) as u8);
 
-    painter.rect_filled(
-        tag,
-        CornerRadius::same(theme::RADIUS_MD),
-        theme::BG_OVERLAY_BAR,
-    );
+    painter.rect_filled(tag, radius, theme::BG_OVERLAY_BAR);
     painter.rect_stroke(
         tag,
-        CornerRadius::same(theme::RADIUS_MD),
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        radius,
+        Stroke::new((1.0 * ui_scale).max(0.75), theme::BORDER_SUBTLE),
         StrokeKind::Inside,
     );
 
     let icon_rect = Rect::from_min_size(
-        Pos2::new(tag.left() + 4.0, tag.top() + 4.0),
-        Vec2::splat(20.0),
+        Pos2::new(tag.left() + pad_l, tag.top() + pad_l),
+        Vec2::splat(icon_sz),
     );
-    painter.rect_filled(icon_rect, CornerRadius::same(5), badge_bg);
+    painter.rect_filled(
+        icon_rect,
+        CornerRadius::same((5.0 * ui_scale).round().max(1.0) as u8),
+        badge_bg,
+    );
     painter.text(
         icon_rect.center(),
         Align2::CENTER_CENTER,
         monogram,
-        FontId::proportional(9.5),
+        FontId::proportional(9.5 * ui_scale),
         Color32::WHITE,
     );
 
-    let title_x = icon_rect.right() + 8.0;
+    let title_x = icon_rect.right() + gap;
     painter.galley(
         Pos2::new(title_x, tag.center().y - title_galley.size().y * 0.5),
         title_galley.clone(),
         theme::TEXT_PRIMARY,
     );
-    let dims_x = title_x + title_galley.size().x + 8.0;
+    let dims_x = title_x + title_galley.size().x + gap;
     painter.galley(
         Pos2::new(dims_x, tag.center().y - dims_galley.size().y * 0.5),
         dims_galley,
@@ -119,57 +147,64 @@ pub fn paint_window_spotlight_tag(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_selection_size_tag(
     painter: &egui::Painter,
-    sel_logical: Rect,
+    sel_dp: Rect,
     sel_phys: ScreenRect,
-    mon_logical: Rect,
+    mon_dp: Rect,
+    mon_canvas_origin: Pos2,
+    ui_scale: f32,
     chrome: crate::snip::state::OverlayChrome,
     resizing: bool,
 ) {
     let text = format!("{} × {}", sel_phys.width, sel_phys.height);
     let fg = if resizing { Color32::WHITE } else { DIMS_TEXT };
-    let galley = painter.layout_no_wrap(text, FontId::monospace(11.0), fg);
-    let pad = Vec2::new(6.0, 4.0);
-    let w = galley.size().x + pad.x * 2.0;
-    let h = galley.size().y + pad.y * 2.0;
+    let galley = painter.layout_no_wrap(text, FontId::monospace(11.0 * ui_scale), fg);
+    let pad_dp = Vec2::new(6.0, 4.0);
+    let w_dp = galley.size().x / ui_scale + pad_dp.x * 2.0;
+    let h_dp = galley.size().y / ui_scale + pad_dp.y * 2.0;
 
     let min_outside = if chrome.over {
         chrome.min
     } else {
-        mon_logical.top() + 4.0
+        mon_dp.top() + 4.0
     };
-    let outside = sel_logical.top() - 26.0 >= min_outside;
-    let max_x = (mon_logical.right() - w - 4.0).max(mon_logical.left() + 4.0);
+    let outside = sel_dp.top() - 26.0 >= min_outside;
+    let max_x = (mon_dp.right() - w_dp - 4.0).max(mon_dp.left() + 4.0);
     let x = if outside {
-        sel_logical.left()
+        sel_dp.left()
     } else {
-        sel_logical.left() + 8.0
+        sel_dp.left() + 8.0
     }
-    .clamp(mon_logical.left() + 4.0, max_x);
-    let bar_center = mon_logical.center().x;
+    .clamp(mon_dp.left() + 4.0, max_x);
+    let bar_center = mon_dp.center().x;
     let y = if outside {
-        sel_logical.top() - 26.0
-    } else if chrome.over && !chrome.low && x + w > bar_center - 260.0 {
+        sel_dp.top() - 26.0
+    } else if chrome.over && !chrome.low && x + w_dp > bar_center - 260.0 {
         chrome.top + 48.0
     } else {
-        sel_logical.top() + 8.0
+        sel_dp.top() + 8.0
     };
-    let tag = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let tag = Rect::from_min_size(
+        mon_canvas_origin + Vec2::new(x, y) * ui_scale,
+        Vec2::new(w_dp, h_dp) * ui_scale,
+    );
+    let radius = CornerRadius::same((5.0 * ui_scale).round().max(1.0) as u8);
 
     painter.rect_filled(
-        tag.translate(Vec2::new(0.0, 2.0)),
-        CornerRadius::same(5),
+        tag.translate(Vec2::new(0.0, 2.0 * ui_scale)),
+        radius,
         Color32::from_black_alpha(76),
     );
-    painter.rect_filled(tag, CornerRadius::same(5), DIMS_SURFACE);
+    painter.rect_filled(tag, radius, DIMS_SURFACE);
     painter.rect_stroke(
         tag,
-        CornerRadius::same(5),
-        Stroke::new(1.0, DIMS_BORDER),
+        radius,
+        Stroke::new((1.0 * ui_scale).max(0.75), DIMS_BORDER),
         StrokeKind::Inside,
     );
-    painter.galley(tag.min + pad, galley, fg);
+    painter.galley(tag.min + pad_dp * ui_scale, galley, fg);
 }
 
 fn clean_app_display_name(raw_title: &str) -> String {

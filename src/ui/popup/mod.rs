@@ -399,22 +399,32 @@ impl SnipPopupApp {
         }
     }
 
-    fn show_popup_at(&mut self, ctx: &egui::Context, pos_logical: Pos2, size_logical: Vec2) {
+    pub(super) fn show_popup_at(
+        &mut self,
+        ctx: &egui::Context,
+        placement: window::WindowPlacement,
+    ) {
         let was_visible = self.visible;
         let is_toast = matches!(self.content, PopupContent::Toast { .. });
+        let dpi_crossing =
+            was_visible && window::window_dpi_differs("Reticle", placement.rect_phys);
         self.visible = true;
         self.needs_initial_hide = false;
         self.was_focused = false;
         self.opened_at = Instant::now();
-        self.current_height = size_logical.y;
-        if !was_visible {
-            // Keep HWND cloaked while Windows maps/resizes it and OpenGL swaps its first
-            // dark frame so the user never sees a white flash before dark content renders.
+        self.current_height = placement.size_logical.y;
+        if !was_visible || dpi_crossing {
+            // Keep HWND cloaked while Windows maps/resizes/rescales it and OpenGL swaps its first
+            // dark frame so the user never sees a white or wrong-DPI flash.
             window::set_popup_cloaked(true);
             self.popup_cloak_frames = Some(0);
         }
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size_logical));
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos_logical));
+        // Move and resize directly in physical pixels BEFORE emitting egui's viewport commands so
+        // crossing monitors triggers WM_DPICHANGED synchronously and winit's cached scale_factor
+        // already matches the target monitor when InnerSize / OuterPosition run.
+        let _ = window::place_window_phys("Reticle", placement.rect_phys, true);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(placement.size_logical));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(placement.pos_logical));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         if !is_toast {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -451,8 +461,8 @@ impl SnipPopupApp {
     ) {
         let (width, _) = self.popup_size_limits();
         if reposition || !self.visible {
-            let pos = window::compute_popup_pos_with_width(ctx, anchor, width, height);
-            self.show_popup_at(ctx, pos, Vec2::new(width, height));
+            let placement = window::compute_popup_placement(ctx, anchor, width, height);
+            self.show_popup_at(ctx, placement);
         } else {
             self.current_height = height;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
@@ -701,8 +711,8 @@ impl SnipPopupApp {
             remaining: total,
             last_tick: Instant::now(),
         };
-        let pos = window::compute_toast_pos(ctx, anchor, TOAST_WIDTH, h);
-        self.show_popup_at(ctx, pos, Vec2::new(TOAST_WIDTH, h));
+        let placement = window::compute_toast_placement(ctx, anchor, TOAST_WIDTH, h);
+        self.show_popup_at(ctx, placement);
     }
 
     pub(crate) fn pin_copied_toast_image(&mut self, ctx: &egui::Context) {

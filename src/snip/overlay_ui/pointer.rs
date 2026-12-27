@@ -17,7 +17,7 @@ impl SnipOverlaySession {
         bounds: ScreenRect,
         hover_pos: Option<Pos2>,
     ) -> Option<KeyOutcome> {
-        ctx.set_cursor_icon(self.cursor_icon_for_stage(canvas, bounds, hover_pos));
+        ctx.set_cursor_icon(self.cursor_icon_for_stage(ctx, canvas, bounds, hover_pos));
         let (interact_pos, down, pressed, released, secondary) = ctx.input(|i| {
             let pointer = &i.pointer;
             (
@@ -78,7 +78,15 @@ impl SnipOverlaySession {
             }
             let pos = interact_pos?;
             if pressed {
-                return self.begin_adjustment(rect, selection, pos, physical(pos), bounds);
+                let hit_radius = HANDLE_HIT_RADIUS * self.ui_scale_for_rect(ctx, rect);
+                return self.begin_adjustment(
+                    rect,
+                    selection,
+                    pos,
+                    physical(pos),
+                    bounds,
+                    hit_radius,
+                );
             }
             return None;
         }
@@ -143,10 +151,11 @@ impl SnipOverlaySession {
         pos: Pos2,
         pt: ScreenPt,
         bounds: ScreenRect,
+        hit_radius: f32,
     ) -> Option<KeyOutcome> {
         self.color_popover_open = false;
         self.commit_pending_text();
-        if let Some(handle) = hit_test_handle(pos, sel_log, HANDLE_HIT_RADIUS) {
+        if let Some(handle) = hit_test_handle(pos, sel_log, hit_radius) {
             let anchor = handle.phys_anchor(rect);
             self.stage = OverlayStage::Adjusting {
                 rect,
@@ -229,6 +238,7 @@ impl SnipOverlaySession {
 
     fn cursor_icon_for_stage(
         &self,
+        ctx: &egui::Context,
         canvas: Rect,
         bounds: ScreenRect,
         hover: Option<Pos2>,
@@ -240,17 +250,24 @@ impl SnipOverlaySession {
             OverlayStage::Adjusting { rect, drag } if self.in_progress.is_none() => match drag {
                 Some(DragMode::Move { .. }) => CursorIcon::Grabbing,
                 Some(DragMode::Resize { handle, .. }) => handle_cursor(handle),
-                None => self.hover_cursor(hover, phys_rect_to_logical(rect, canvas, bounds)),
+                None => {
+                    let hit_radius = HANDLE_HIT_RADIUS * self.ui_scale_for_rect(ctx, rect);
+                    self.hover_cursor(
+                        hover,
+                        phys_rect_to_logical(rect, canvas, bounds),
+                        hit_radius,
+                    )
+                }
             },
             _ => CursorIcon::Crosshair,
         }
     }
 
-    fn hover_cursor(&self, hover: Option<Pos2>, selection: Rect) -> CursorIcon {
+    fn hover_cursor(&self, hover: Option<Pos2>, selection: Rect, hit_radius: f32) -> CursorIcon {
         let Some(pos) = hover else {
             return CursorIcon::Crosshair;
         };
-        if let Some(handle) = hit_test_handle(pos, selection, HANDLE_HIT_RADIUS) {
+        if let Some(handle) = hit_test_handle(pos, selection, hit_radius) {
             return handle_cursor(handle);
         }
         if !selection.contains(pos) {

@@ -1,5 +1,5 @@
 use crate::capture::{MonitorInfo, ScreenRect};
-use crate::record::types::{RecordQuality, RecordTarget, MIN_RECORD_SIZE};
+use crate::record::types::{MIN_RECORD_SIZE, RecordQuality, RecordTarget};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
 
@@ -162,6 +162,7 @@ mod tests {
                 width,
                 height,
             },
+            dpi: 96,
         }
     }
 

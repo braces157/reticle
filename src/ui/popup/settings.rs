@@ -22,7 +22,8 @@ pub(super) struct Settings {
     page: Page,
     listening: Option<usize>,
     error: Option<String>,
-    bounds: Rect,
+    placement: window::WindowPlacement,
+    placed: bool,
     focus: bool,
 }
 
@@ -41,7 +42,8 @@ impl SnipPopupApp {
             page: Page::General,
             listening: None,
             error: None,
-            bounds: window::settings_rect(ctx, SIZE),
+            placement: window::settings_placement(ctx, SIZE),
+            placed: false,
             focus: true,
         });
         settings.focus = true;
@@ -62,12 +64,21 @@ impl SnipPopupApp {
         };
         let builder = egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size(settings.bounds.size())
-            .with_position(settings.bounds.min)
+            .with_inner_size(settings.placement.size_logical)
+            .with_position(settings.placement.pos_logical)
             .with_decorations(false)
             .with_resizable(false);
         let action =
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(TITLE), builder, |ui, _| {
+                if !settings.placed {
+                    window::apply_tool_window_dwm_styling(TITLE);
+                    if window::place_window_phys(TITLE, settings.placement.rect_phys, true)
+                        .is_some()
+                    {
+                        settings.placed = true;
+                    }
+                    window::exclude_window_from_capture(TITLE);
+                }
                 if settings.focus {
                     window::apply_tool_window_dwm_styling(TITLE);
                     window::exclude_window_from_capture(TITLE);
@@ -792,7 +803,8 @@ mod tests {
             page,
             listening: None,
             error: None,
-            bounds: Rect::from_min_size(Pos2::ZERO, SIZE),
+            placement: window::WindowPlacement::from_logical(Pos2::ZERO, SIZE, 1.0),
+            placed: true,
             focus: false,
         }
     }

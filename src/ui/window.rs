@@ -4,7 +4,7 @@ use crate::snip::state::active_monitor_for;
 #[cfg(test)]
 use crate::ui::popup::POPUP_WIDTH;
 use crate::ui::popup::{POPUP_HEIGHT_MAX_RESULT, QUICK_ASK_POPUP_WIDTH};
-use egui::Pos2;
+use egui::{Pos2, Vec2};
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -19,14 +19,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsWindow, IsWindowVisible, PostMessageW, SIZE_RESTORED, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsWindow, IsWindowVisible, PostMessageW, SIZE_RESTORED, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WM_SIZE,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
@@ -256,13 +256,58 @@ pub fn compute_popup_pos_in_monitor_with_width(
     Pos2::new(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
 }
 
-pub fn compute_popup_pos_with_width(
-    ctx: &egui::Context,
-    anchor: Option<ScreenRect>,
-    width: f32,
-    height: f32,
-) -> Pos2 {
-    let ppp = ctx.pixels_per_point().max(1.0);
+/// Target window geometry in both logical points (at the target monitor's DPI scale) and exact
+/// physical virtual-screen pixels, keeping cross-DPI placement consistent across monitors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPlacement {
+    pub pos_logical: Pos2,
+    pub size_logical: Vec2,
+    pub rect_phys: ScreenRect,
+    pub scale: f32,
+}
+
+impl WindowPlacement {
+    pub fn from_logical(pos_logical: Pos2, size_logical: Vec2, scale: f32) -> Self {
+        let scale = scale.max(1.0);
+        let rect_phys = ScreenRect {
+            x: (pos_logical.x * scale).round() as i32,
+            y: (pos_logical.y * scale).round() as i32,
+            width: (size_logical.x * scale).round().max(1.0) as i32,
+            height: (size_logical.y * scale).round().max(1.0) as i32,
+        };
+        Self {
+            pos_logical,
+            size_logical,
+            rect_phys,
+            scale,
+        }
+    }
+}
+
+fn dpi_at_point(point: POINT) -> u32 {
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    // SAFETY: Read-only Win32 monitor/DPI queries into initialized locals.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    }
+    dpi_x.max(96)
+}
+
+fn dpi_for_rect(rect: ScreenRect) -> u32 {
+    dpi_at_point(POINT {
+        x: rect.x + rect.width / 2,
+        y: rect.y + rect.height / 2,
+    })
+}
+
+/// Effective DPI scale factor (`>= 1.0`, where `1.0` is 96 DPI) of the monitor containing `rect`'s center.
+pub fn dpi_scale_at_rect(rect: ScreenRect) -> f32 {
+    dpi_for_rect(rect) as f32 / 96.0
+}
+
+fn active_monitor_for_anchor(anchor: Option<ScreenRect>) -> ScreenRect {
     // SAFETY: Read-only Win32 virtual screen geometry queries.
     let virtual_bounds = unsafe {
         ScreenRect {
@@ -280,14 +325,24 @@ pub fn compute_popup_pos_with_width(
             height: GetSystemMetrics(SM_CYSCREEN),
         }
     };
-
     let monitors = monitor_rects();
-    let active_mon = match anchor {
+    match anchor {
         Some(rect) => active_monitor_for(rect, &monitors, virtual_bounds),
         None => primary_bounds,
-    };
+    }
+}
 
-    compute_popup_pos_in_monitor_with_width(anchor, active_mon, ppp, width, height)
+pub fn compute_popup_placement(
+    ctx: &egui::Context,
+    anchor: Option<ScreenRect>,
+    width: f32,
+    height: f32,
+) -> WindowPlacement {
+    let active_mon = active_monitor_for_anchor(anchor);
+    let target_scale = (dpi_scale_at_rect(active_mon) * ctx.zoom_factor()).max(1.0);
+    let pos_logical =
+        compute_popup_pos_in_monitor_with_width(anchor, active_mon, target_scale, width, height);
+    WindowPlacement::from_logical(pos_logical, Vec2::new(width, height), target_scale)
 }
 
 /// The Win32 work area excludes the taskbar. Keep the origin in physical
@@ -330,18 +385,44 @@ fn cursor_work_area(ctx: &egui::Context) -> (egui::Rect, f32) {
     (egui::Rect::from_min_size(Pos2::ZERO, size * scale), scale)
 }
 
-pub fn compute_quick_ask_center_pos(ctx: &egui::Context, height: f32) -> Pos2 {
-    let (work, scale) = cursor_work_area(ctx);
-    let size = egui::vec2(QUICK_ASK_POPUP_WIDTH, height) * scale;
-    let x = (work.width() - size.x) * 0.5;
-    let y = (work.height() * 0.22).min(work.height() - size.y - 12. * scale);
-    // OuterPosition on the existing popup uses its current scale.
-    (work.min + egui::vec2(x, y).max(egui::Vec2::splat(12. * scale))) / ctx.pixels_per_point()
+fn compute_quick_ask_placement_in_work(
+    work_phys: egui::Rect,
+    scale: f32,
+    height: f32,
+) -> WindowPlacement {
+    let scale = scale.max(1.0);
+    let size_logical = egui::vec2(QUICK_ASK_POPUP_WIDTH, height);
+    let size_phys = size_logical * scale;
+    let margin = 12.0 * scale;
+    let max_x = (work_phys.width() - size_phys.x - margin).max(margin);
+    let max_y = (work_phys.height() - size_phys.y - margin).max(margin);
+    let x = ((work_phys.width() - size_phys.x) * 0.5).clamp(margin, max_x);
+    let y = (work_phys.height() * 0.22).clamp(margin, max_y);
+    let origin_phys = work_phys.min + egui::vec2(x, y);
+    let rect_phys = ScreenRect {
+        x: origin_phys.x.round() as i32,
+        y: origin_phys.y.round() as i32,
+        width: size_phys.x.round().max(1.0) as i32,
+        height: size_phys.y.round().max(1.0) as i32,
+    };
+    WindowPlacement {
+        pos_logical: origin_phys / scale,
+        size_logical,
+        rect_phys,
+        scale,
+    }
 }
 
-pub fn settings_rect(ctx: &egui::Context, desired: egui::Vec2) -> egui::Rect {
+pub fn compute_quick_ask_placement(ctx: &egui::Context, height: f32) -> WindowPlacement {
     let (work, scale) = cursor_work_area(ctx);
-    fit_settings(work / scale, desired)
+    compute_quick_ask_placement_in_work(work, scale, height)
+}
+
+pub fn settings_placement(ctx: &egui::Context, desired: egui::Vec2) -> WindowPlacement {
+    let (work, scale) = cursor_work_area(ctx);
+    let scale = scale.max(1.0);
+    let rect = fit_settings(work / scale, desired);
+    WindowPlacement::from_logical(rect.min, rect.size(), scale)
 }
 
 fn fit_settings(work: egui::Rect, desired: egui::Vec2) -> egui::Rect {
@@ -359,43 +440,31 @@ fn settings_fits_scaled_negative_monitor_work_area() {
     assert_eq!(rect.height(), 316.);
 }
 
-pub fn compute_toast_pos(
+fn compute_toast_placement_in_monitor(
+    monitor_phys: ScreenRect,
+    scale: f32,
+    width: f32,
+    height: f32,
+) -> WindowPlacement {
+    let scale = scale.max(1.0);
+    let mon_l = monitor_phys.x as f32 / scale;
+    let mon_t = monitor_phys.y as f32 / scale;
+    let mon_r = monitor_phys.right() as f32 / scale;
+    let mon_b = monitor_phys.bottom() as f32 / scale;
+    let x = (mon_r - width - 16.0).max(mon_l + 12.0);
+    let y = (mon_b - height - 51.0).max(mon_t + 12.0);
+    WindowPlacement::from_logical(Pos2::new(x, y), Vec2::new(width, height), scale)
+}
+
+pub fn compute_toast_placement(
     ctx: &egui::Context,
     anchor: Option<ScreenRect>,
     width: f32,
     height: f32,
-) -> Pos2 {
-    let ppp = ctx.pixels_per_point().max(1.0);
-    // SAFETY: Read-only Win32 virtual screen geometry queries.
-    let virtual_bounds = unsafe {
-        ScreenRect {
-            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        }
-    };
-    let primary_bounds = unsafe {
-        ScreenRect {
-            x: 0,
-            y: 0,
-            width: GetSystemMetrics(SM_CXSCREEN),
-            height: GetSystemMetrics(SM_CYSCREEN),
-        }
-    };
-    let monitors = monitor_rects();
-    let active_mon = match anchor {
-        Some(rect) => active_monitor_for(rect, &monitors, virtual_bounds),
-        None => primary_bounds,
-    };
-
-    let mon_l = active_mon.x as f32 / ppp;
-    let mon_t = active_mon.y as f32 / ppp;
-    let mon_r = active_mon.right() as f32 / ppp;
-    let mon_b = active_mon.bottom() as f32 / ppp;
-    let x = (mon_r - width - 16.0).max(mon_l + 12.0);
-    let y = (mon_b - height - 51.0).max(mon_t + 12.0);
-    Pos2::new(x, y)
+) -> WindowPlacement {
+    let active_mon = active_monitor_for_anchor(anchor);
+    let target_scale = (dpi_scale_at_rect(active_mon) * ctx.zoom_factor()).max(1.0);
+    compute_toast_placement_in_monitor(active_mon, target_scale, width, height)
 }
 
 pub fn open_path_in_shell(path: &Path) {
@@ -485,22 +554,49 @@ pub fn set_window_cloaked(title: &str, cloaked: bool) {
     }
 }
 
-/// Moves one of this process's windows to a physical screen position and raises it above other
-/// topmost windows, without activating it.
-pub fn raise_window_at(title: &str, x: i32, y: i32) {
-    if let Some(hwnd) = find_own_window_by_title(title) {
-        // SAFETY: Repositions our own verified viewport HWND.
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+/// Returns `true` when our own uniquely titled window currently has a different Win32 DPI than
+/// the monitor that `rect` targets.
+pub fn window_dpi_differs(title: &str, rect: ScreenRect) -> bool {
+    let Some(hwnd) = find_own_window_by_title(title) else {
+        return false;
+    };
+    // SAFETY: Read-only Win32 DPI query on our own verified viewport HWND.
+    let cur_dpi = unsafe { GetDpiForWindow(hwnd) };
+    cur_dpi != 0 && cur_dpi != dpi_for_rect(rect)
+}
+
+/// Moves and sizes one of this process's windows in exact physical virtual-screen pixels.
+///
+/// Crossing monitors with different DPIs fires `WM_DPICHANGED` synchronously on the first
+/// `SetWindowPos`, during which winit updates its cached `scale_factor` and rescales to Windows'
+/// suggested rect. Re-applying once after a DPI change or drift snaps the HWND to exact `rect`
+/// without triggering a second DPI change. Returns `Some(dpi_changed)` when the HWND exists.
+pub fn place_window_phys(title: &str, rect: ScreenRect, topmost: bool) -> Option<bool> {
+    let hwnd = find_own_window_by_title(title)?;
+    let width = rect.width.max(1);
+    let height = rect.height.max(1);
+    let after = topmost.then_some(HWND_TOPMOST);
+    let flags = if topmost {
+        SWP_NOACTIVATE
+    } else {
+        SWP_NOACTIVATE | SWP_NOZORDER
+    };
+    // SAFETY: Repositions and resizes our own verified top-level viewport HWND in physical pixels.
+    unsafe {
+        let cur_dpi = GetDpiForWindow(hwnd);
+        let _ = SetWindowPos(hwnd, after, rect.x, rect.y, width, height, flags);
+        let new_dpi = GetDpiForWindow(hwnd);
+        let dpi_changed = cur_dpi != 0 && new_dpi != 0 && cur_dpi != new_dpi;
+        let mut actual = RECT::default();
+        let drifted = GetWindowRect(hwnd, &mut actual).is_err()
+            || actual.left != rect.x
+            || actual.top != rect.y
+            || (actual.right - actual.left) != width
+            || (actual.bottom - actual.top) != height;
+        if dpi_changed || drifted {
+            let _ = SetWindowPos(hwnd, after, rect.x, rect.y, width, height, flags);
         }
+        Some(dpi_changed)
     }
 }
 
@@ -661,5 +757,51 @@ mod tests {
         assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0, "must set WS_EX_TOOLWINDOW");
         assert_ne!(ex & WS_EX_TOPMOST.0, 0, "must set WS_EX_TOPMOST");
         assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "must clear WS_EX_APPWINDOW");
+    }
+
+    #[test]
+    fn mixed_dpi_placements_use_target_monitor_scale_for_physical_bounds() {
+        let mon2_phys = ScreenRect {
+            x: -1080,
+            y: 0,
+            width: 1080,
+            height: 1920,
+        };
+        let mon2_scale = 1.25_f32;
+
+        // Toast on Monitor 2 (125%): 340x70 DIPs -> 425x88 physical px, anchored near bottom-right.
+        let toast = compute_toast_placement_in_monitor(mon2_phys, mon2_scale, 340.0, 70.0);
+        assert_eq!(toast.rect_phys.width, 425);
+        assert_eq!(toast.rect_phys.height, 88);
+        assert_eq!(toast.rect_phys.right(), -20); // 16 DIPs * 1.25 from right edge 0
+        assert!(toast.rect_phys.x >= mon2_phys.x);
+        assert!(toast.rect_phys.bottom() <= mon2_phys.bottom());
+
+        // Quick Ask on Monitor 2 work area (125%): 448x188 DIPs -> 560x235 physical px, centered.
+        let work2 = egui::Rect::from_min_size(Pos2::new(-1022.0, 10.0), Vec2::new(1012.0, 1900.0));
+        let ask = compute_quick_ask_placement_in_work(work2, mon2_scale, 188.0);
+        assert_eq!(ask.rect_phys.width, 560);
+        assert_eq!(ask.rect_phys.height, 235);
+        assert_eq!(ask.rect_phys.x, -796); // -1022 + (1012 - 560) / 2
+        assert!(ask.rect_phys.x >= -1022 && ask.rect_phys.right() <= -10);
+
+        // Popup beside snip on Monitor 2 at 1.25x fits to the right where 1.75x would have failed.
+        let snip = ScreenRect {
+            x: -1000,
+            y: 300,
+            width: 250,
+            height: 200,
+        };
+        let pos = compute_popup_pos_in_monitor_with_width(
+            Some(snip),
+            mon2_phys,
+            mon2_scale,
+            POPUP_WIDTH,
+            260.0,
+        );
+        let placed = WindowPlacement::from_logical(pos, Vec2::new(POPUP_WIDTH, 260.0), mon2_scale);
+        assert_eq!(placed.rect_phys.x, -750 + 15); // snip.right() + 12 DIPs * 1.25
+        assert_eq!(placed.rect_phys.width, 560);
+        assert!(placed.rect_phys.right() <= mon2_phys.right());
     }
 }

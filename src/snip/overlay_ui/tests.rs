@@ -301,6 +301,7 @@ fn make_test_session(
         .map(|(i, &rect)| MonitorInfo {
             rect,
             hmonitor: (i + 1) as isize,
+            dpi: 96,
         })
         .collect();
     session.monitors = monitors;
@@ -406,6 +407,7 @@ fn press_key_raw(
             session.monitors.len().max(1),
             &session.record_settings,
             session.record_settings_open,
+            None,
         );
     });
     out.textures_delta.clear();
@@ -1087,4 +1089,191 @@ fn overlay_bars_keep_spacing_at_common_dpi_scales_and_short_heights() {
             assert!((bars[2].height() - 40.).abs() < 1.5);
         }
     }
+}
+
+#[test]
+fn mixed_dpi_secondary_monitor_scales_overlay_bars_to_its_own_dpi_and_hits_buttons() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply_theme(&ctx);
+
+    let mon1 = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 2880,
+        height: 1800,
+    };
+    let mon2 = ScreenRect {
+        x: -1080,
+        y: 0,
+        width: 1080,
+        height: 1920,
+    };
+    let bounds = ScreenRect {
+        x: -1080,
+        y: 0,
+        width: 3960,
+        height: 1920,
+    };
+    // Tiny dummy buffer; only bounds and monitor DPIs matter for layout and hit-testing.
+    let capture = VirtualScreenCapture {
+        origin_x: bounds.x,
+        origin_y: bounds.y,
+        width: 16,
+        height: 16,
+        bgra: vec![0u8; 16 * 16 * 4],
+    };
+    let mut session = SnipOverlaySession::new(
+        &ctx,
+        capture,
+        SnipMode::Interactive,
+        RecordSettings::default(),
+    );
+    session.monitor_infos = vec![
+        MonitorInfo {
+            rect: mon1,
+            hmonitor: 1,
+            dpi: 168, // 175%
+        },
+        MonitorInfo {
+            rect: mon2,
+            hmonitor: 2,
+            dpi: 120, // 125%
+        },
+    ];
+    session.monitors = vec![mon1, mon2];
+    session.window.bounds = bounds;
+    session.active_idle_monitor = mon2;
+
+    let overlay_ppp = 1.75_f32;
+    let canvas = Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(
+            bounds.width as f32 / overlay_ppp,
+            bounds.height as f32 / overlay_ppp,
+        ),
+    );
+    let mon2_canvas = Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(
+            mon2.width as f32 / overlay_ppp,
+            mon2.height as f32 / overlay_ppp,
+        ),
+    );
+    let mon1_canvas = Rect::from_min_size(
+        Pos2::new(mon2.width as f32 / overlay_ppp, 0.0),
+        Vec2::new(
+            mon1.width as f32 / overlay_ppp,
+            mon1.height as f32 / overlay_ppp,
+        ),
+    );
+
+    let make_input = |events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(canvas),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(overlay_ppp);
+        raw
+    };
+
+    // Selection on Monitor 2 (125% DPI) inside a 175% spanning overlay window.
+    session.finish_selection(ScreenRect {
+        x: -960,
+        y: 300,
+        width: 840,
+        height: 600,
+    });
+    for _ in 0..4 {
+        let mut out = ctx.run_ui(make_input(vec![]), |ui| {
+            assert!(session.render_canvas(ui).is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    let mode_r = session.mode_bar.rect.unwrap();
+    let draw_r = session.draw_bar.rect.unwrap();
+    let actions_r = session.actions_bar.rect.unwrap();
+
+    // Every bar stays strictly on Monitor 2 and none overlap.
+    for (idx, r) in [mode_r, draw_r, actions_r].iter().enumerate() {
+        assert!(
+            mon2_canvas.contains_rect(*r),
+            "bar {idx} escaped Monitor 2: {r:?} vs {mon2_canvas:?}"
+        );
+    }
+    assert!(
+        !draw_r.expand(2.0).intersects(actions_r),
+        "draw rail {draw_r:?} overlapped actions bar {actions_r:?} on Monitor 2"
+    );
+
+    // Physical height must match 40 DIPs * 1.25 = 50 px (NOT 40 * 1.75 = 70 px).
+    let mode_phys_h = mode_r.height() * overlay_ppp;
+    let actions_phys_h = actions_r.height() * overlay_ppp;
+    assert!(
+        (mode_phys_h - 50.0).abs() < 2.0,
+        "expected Monitor 2 mode bar ~50px tall, got {mode_phys_h}"
+    );
+    assert!(
+        (actions_phys_h - 50.0).abs() < 2.0,
+        "expected Monitor 2 actions bar ~50px tall, got {actions_phys_h}"
+    );
+    assert!(
+        actions_r.width() * overlay_ppp < 820.0,
+        "Monitor 2 actions bar should not inflate to 1.75x (~1030px), got {}px",
+        actions_r.width() * overlay_ppp
+    );
+
+    // Clicking the rightmost button (Close) on the scaled mode bar must hit-test accurately.
+    let close_click = Pos2::new(mode_r.right() - 14.0, mode_r.center().y);
+    let mut click_result = None;
+    let mut out = ctx.run_ui(
+        make_input(vec![
+            egui::Event::PointerMoved(close_click),
+            egui::Event::PointerButton {
+                pos: close_click,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: close_click,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            click_result = session.render_canvas(ui);
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        matches!(click_result, Some(SnipOverlayResult::Cancelled)),
+        "clicking Close on Monitor 2's transformed mode bar must cancel the overlay"
+    );
+
+    // Selection on Monitor 1 (175% DPI) keeps full native 1.75x size (~70px tall).
+    session.finish_selection(ScreenRect {
+        x: 400,
+        y: 300,
+        width: 1000,
+        height: 600,
+    });
+    for _ in 0..4 {
+        let mut out = ctx.run_ui(make_input(vec![]), |ui| {
+            assert!(session.render_canvas(ui).is_none());
+        });
+        out.textures_delta.clear();
+    }
+    let mon1_mode_r = session.mode_bar.rect.unwrap();
+    assert!(mon1_canvas.contains_rect(mon1_mode_r));
+    let mon1_phys_h = mon1_mode_r.height() * overlay_ppp;
+    assert!(
+        (mon1_phys_h - 70.0).abs() < 2.0,
+        "expected Monitor 1 mode bar ~70px tall, got {mon1_phys_h}"
+    );
 }
