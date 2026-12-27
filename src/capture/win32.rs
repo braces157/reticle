@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
@@ -21,11 +22,20 @@ use windows::core::BOOL;
 pub struct MonitorInfo {
     pub rect: ScreenRect,
     pub hmonitor: isize,
+    /// Effective Windows DPI (`96` = 100%, `120` = 125%, `168` = 175%, etc.).
+    pub dpi: u32,
 }
 
-fn enumerate_monitors<T>(map: fn(HMONITOR, ScreenRect) -> T) -> Vec<T> {
+impl MonitorInfo {
+    /// Monitor DPI scale factor relative to 96 DPI (`>= 1.0`).
+    pub fn scale_factor(self) -> f32 {
+        self.dpi.max(96) as f32 / 96.0
+    }
+}
+
+fn enumerate_monitors<T>(map: fn(HMONITOR, ScreenRect, u32) -> T) -> Vec<T> {
     struct State<T> {
-        map: fn(HMONITOR, ScreenRect) -> T,
+        map: fn(HMONITOR, ScreenRect, u32) -> T,
         out: Vec<T>,
     }
 
@@ -47,13 +57,19 @@ fn enumerate_monitors<T>(map: fn(HMONITOR, ScreenRect) -> T) -> Vec<T> {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             if w > 0 && h > 0 {
+                let mut dpi_x = 96u32;
+                let mut dpi_y = 96u32;
+                // SAFETY: `monitor` is supplied by Windows and outputs are initialized locals.
+                unsafe {
+                    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+                }
                 let rect = ScreenRect {
                     x: r.left,
                     y: r.top,
                     width: w,
                     height: h,
                 };
-                state.out.push((state.map)(monitor, rect));
+                state.out.push((state.map)(monitor, rect, dpi_x.max(96)));
             }
         }
         BOOL(1)
@@ -75,17 +91,18 @@ fn enumerate_monitors<T>(map: fn(HMONITOR, ScreenRect) -> T) -> Vec<T> {
     state.out
 }
 
-/// Enumerates all active display monitors in physical virtual-screen coordinates with their `HMONITOR`.
+/// Enumerates all active display monitors in physical virtual-screen coordinates with their `HMONITOR` and effective DPI.
 pub fn monitors() -> Vec<MonitorInfo> {
-    enumerate_monitors(|monitor, rect| MonitorInfo {
+    enumerate_monitors(|monitor, rect, dpi| MonitorInfo {
         rect,
         hmonitor: monitor.0 as isize,
+        dpi,
     })
 }
 
 /// Enumerates all active display monitors in physical virtual-screen coordinates.
 pub fn monitor_rects() -> Vec<ScreenRect> {
-    enumerate_monitors(|_, rect| rect)
+    enumerate_monitors(|_, rect, _| rect)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

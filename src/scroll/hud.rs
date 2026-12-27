@@ -97,13 +97,18 @@ impl ScrollHud {
             x: region.center().x as i32,
             y: region.center().y as i32,
         };
-        let (work, scale) = window::work_area_at(centre).unwrap_or((region, 1.0));
+        let (work, dpi) = window::work_area_at(centre).unwrap_or((region, 1.0));
+        let scale = window::sanitize_scale(dpi * ctx.zoom_factor());
         let size = panel_size(region.height() / scale);
         let origin = place(region, work, size * scale, 12.0 * scale);
         log::info!("Scrolling capture panel goes to {origin:?} at scale {scale}");
         self.shown = Some(Shown {
             status,
-            frame: RegionFrame::show(request.region, request.monitor, (3.0 * scale) as i32),
+            frame: RegionFrame::show(
+                request.region,
+                request.monitor,
+                (3.0 * scale).round().max(1.0) as i32,
+            ),
             preview: Arc::default(),
             origin,
             size,
@@ -135,12 +140,14 @@ impl ScrollHud {
         if !shown.revealed {
             if !shown.styled && window::apply_tool_window_dwm_styling(SCROLL_HUD_TITLE) {
                 shown.styled = true;
-                // Exact placement, above the dimming.
-                window::raise_window_at(
-                    SCROLL_HUD_TITLE,
-                    shown.origin.x as i32,
-                    shown.origin.y as i32,
-                );
+                // Exact placement and DPI, above the dimming.
+                let rect_phys = crate::capture::ScreenRect {
+                    x: shown.origin.x.round() as i32,
+                    y: shown.origin.y.round() as i32,
+                    width: (shown.size.x * shown.scale).round().max(1.0) as i32,
+                    height: (shown.size.y * shown.scale).round().max(1.0) as i32,
+                };
+                window::place_window_phys(SCROLL_HUD_TITLE, rect_phys, true);
             }
             shown.excluded =
                 shown.excluded || window::exclude_window_from_capture(SCROLL_HUD_TITLE);

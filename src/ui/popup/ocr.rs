@@ -33,8 +33,7 @@ fn is_no_text_sentinel_prefix(text: &str) -> bool {
 
 fn should_suppress_ocr_stream_delta(raw_stream: &str, cleaned: &str) -> bool {
     let trimmed = raw_stream.trim_start();
-    if (trimmed.starts_with("```")
-        || trimmed.chars().all(|c| c == '`' || c.is_whitespace()))
+    if (trimmed.starts_with("```") || trimmed.chars().all(|c| c == '`' || c.is_whitespace()))
         && !raw_stream.contains('\n')
     {
         return true;

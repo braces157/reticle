@@ -12,6 +12,11 @@ use windows::core::HSTRING;
 
 impl PinRuntimeState {
     pub(super) fn sync_win32_style(&mut self) {
+        if !self.placed
+            && crate::ui::window::place_window_phys(&self.title, self.initial_phys, true).is_some()
+        {
+            self.placed = true;
+        }
         let needs_dwm = !self.dwm_styled;
         let needs_alpha = (self.opacity - self.applied_opacity).abs() > 0.005;
         if !needs_dwm && !needs_alpha {

@@ -123,19 +123,22 @@ pub fn render_capture_mode_bar(
     monitor_count: usize,
     record_settings: &RecordSettings,
     record_settings_open: bool,
+    mon_canvas: Option<Rect>,
 ) -> (Option<ModeBarEvent>, Option<Rect>) {
     let recording = intent == OverlayIntent::Record;
     let mut event = None;
     let mut sliders_rect = None;
 
     bar_row(ui, 2.0, |ui| {
-        if let Some(next_intent) = intent_switcher(ui, intent) {
+        if let Some(next_intent) = intent_switcher(ui, intent, mon_canvas) {
             event = Some(ModeBarEvent::SetIntent(next_intent));
         }
 
         toolbar_divider_v(ui);
 
-        if let Some(shape_ev) = shape_switcher(ui, active_shape, recording, monitor_count) {
+        if let Some(shape_ev) =
+            shape_switcher(ui, active_shape, recording, monitor_count, mon_canvas)
+        {
             event = Some(shape_ev);
         }
 
@@ -157,7 +160,7 @@ pub fn render_capture_mode_bar(
                 record_settings.system_audio,
                 true,
                 None,
-                None,
+                mon_canvas,
             ) {
                 event = Some(ModeBarEvent::ToggleSystemAudio);
             }
@@ -176,7 +179,7 @@ pub fn render_capture_mode_bar(
                 record_settings.mic,
                 true,
                 None,
-                None,
+                mon_canvas,
             ) {
                 event = Some(ModeBarEvent::ToggleMic);
             }
@@ -197,7 +200,7 @@ pub fn render_capture_mode_bar(
                 secs > 0,
                 true,
                 delay_label.as_deref(),
-                None,
+                mon_canvas,
             ) {
                 event = Some(ModeBarEvent::CycleRecordCountdown);
             }
@@ -209,7 +212,7 @@ pub fn render_capture_mode_bar(
                 record_settings_open,
                 true,
                 None,
-                None,
+                mon_canvas,
             );
             sliders_rect = Some(s_rect);
             if clicked {
@@ -222,14 +225,22 @@ pub fn render_capture_mode_bar(
             false,
             true,
             None,
-            None,
+            mon_canvas,
         ) {
             event = Some(ModeBarEvent::DelayRecapture);
         }
 
         toolbar_divider_v(ui);
 
-        if icon_btn(ui, paint_close_icon, "Close (Esc)", false, true, None, None) {
+        if icon_btn(
+            ui,
+            paint_close_icon,
+            "Close (Esc)",
+            false,
+            true,
+            None,
+            mon_canvas,
+        ) {
             event = Some(ModeBarEvent::Cancel);
         }
     });
@@ -241,6 +252,7 @@ pub fn render_capture_mode_bar(
 pub fn render_record_settings_popover(
     ui: &mut egui::Ui,
     settings: &RecordSettings,
+    mon_canvas: Option<Rect>,
 ) -> Option<RecordSettingsPopoverEvent> {
     let mut event = None;
     surface_frame(Margin::symmetric(15, 3)).show(ui, |ui| {
@@ -293,13 +305,13 @@ pub fn render_record_settings_popover(
         });
 
         settings_row(ui, "Show cursor", |ui| {
-            if pill_switch(ui, settings.capture_cursor, "Show cursor") {
+            if pill_switch(ui, settings.capture_cursor, "Show cursor", mon_canvas) {
                 event = Some(RecordSettingsPopoverEvent::Cursor);
             }
         });
 
         settings_row(ui, "Copy file when done", |ui| {
-            if pill_switch(ui, settings.auto_copy, "Copy file when done") {
+            if pill_switch(ui, settings.auto_copy, "Copy file when done", mon_canvas) {
                 event = Some(RecordSettingsPopoverEvent::AutoCopy);
             }
         });
@@ -328,6 +340,7 @@ pub fn render_record_confirm_bar(ui: &mut egui::Ui, mon_logical: Rect) -> Option
 pub fn render_actions_bar(
     ui: &mut egui::Ui,
     scroll_blocker: Option<&str>,
+    mon_canvas: Option<Rect>,
 ) -> Option<ActionsBarEvent> {
     let mut ev = None;
     bar_row(ui, 2.0, |ui| {
@@ -338,7 +351,7 @@ pub fn render_actions_bar(
             false,
             true,
             None,
-            None,
+            mon_canvas,
         ) {
             ev = Some(ActionsBarEvent::Command(SnipCommand::PinToScreen));
         }
@@ -349,7 +362,7 @@ pub fn render_actions_bar(
             false,
             true,
             None,
-            None,
+            mon_canvas,
         ) {
             ev = Some(ActionsBarEvent::Command(SnipCommand::SavePng));
         }
@@ -360,7 +373,7 @@ pub fn render_actions_bar(
             false,
             scroll_blocker.is_none(),
             Some("Scroll"),
-            None,
+            mon_canvas,
         ) {
             ev = Some(ActionsBarEvent::Command(SnipCommand::ScrollCapture));
         }
@@ -393,14 +406,14 @@ pub fn render_actions_bar(
                 SnipCommand::ExplainCode,
             ),
         ] {
-            if icon_btn(ui, icon, tip, false, true, Some(label), None) {
+            if icon_btn(ui, icon, tip, false, true, Some(label), mon_canvas) {
                 ev = Some(ActionsBarEvent::Command(action));
             }
         }
 
         toolbar_divider_v(ui);
 
-        if primary_copy_btn(ui, "Copy", "Copy image (Enter)") {
+        if primary_copy_btn(ui, "Copy", "Copy image (Enter)", mon_canvas) {
             ev = Some(ActionsBarEvent::Command(SnipCommand::CopyImage));
         }
     });
@@ -413,6 +426,7 @@ pub fn render_draw_tools_bar(
     ui: &mut egui::Ui,
     state: &DrawBarViewState,
     flat: bool,
+    mon_canvas: Option<Rect>,
 ) -> (Option<DrawBarEvent>, Option<Rect>) {
     let mut event = None;
     let mut swatch_rect = None;
@@ -442,7 +456,7 @@ pub fn render_draw_tools_bar(
                     state.active_tool == Some(tool),
                     true,
                     None,
-                    None,
+                    mon_canvas,
                 ) {
                     event = Some(DrawBarEvent::ToggleTool(tool));
                 }
@@ -455,7 +469,7 @@ pub fn render_draw_tools_bar(
             }
 
             let (s_rect, clicked) =
-                swatch_trigger_btn(ui, state.active_color, state.color_popover_open);
+                swatch_trigger_btn(ui, state.active_color, state.color_popover_open, mon_canvas);
             swatch_rect = Some(s_rect);
             if clicked {
                 event = Some(DrawBarEvent::ToggleColorPopover);
@@ -474,7 +488,7 @@ pub fn render_draw_tools_bar(
                 false,
                 state.can_undo,
                 None,
-                None,
+                mon_canvas,
             ) {
                 event = Some(DrawBarEvent::Undo);
             }
@@ -485,7 +499,7 @@ pub fn render_draw_tools_bar(
                 false,
                 state.can_redo,
                 None,
-                None,
+                mon_canvas,
             ) {
                 event = Some(DrawBarEvent::Redo);
             }
@@ -512,6 +526,7 @@ pub fn render_color_size_popover(
     ui: &mut egui::Ui,
     active_color: [u8; 4],
     stroke_size: StrokeSize,
+    mon_canvas: Option<Rect>,
 ) -> Option<DrawBarEvent> {
     let mut event = None;
     bar_row(ui, 2.0, |ui| {
@@ -542,7 +557,8 @@ pub fn render_color_size_popover(
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if resp.on_hover_text(tip).clicked() {
+            show_anchored_tooltip(ui, rect, &resp, tip, mon_canvas);
+            if resp.clicked() {
                 event = Some(DrawBarEvent::SelectSize(size));
             }
         }
@@ -565,7 +581,11 @@ fn seg_frame(ui: &mut egui::Ui, radius: u8, content: impl FnOnce(&mut egui::Ui))
         });
 }
 
-fn intent_switcher(ui: &mut egui::Ui, intent: OverlayIntent) -> Option<OverlayIntent> {
+fn intent_switcher(
+    ui: &mut egui::Ui,
+    intent: OverlayIntent,
+    mon_canvas: Option<Rect>,
+) -> Option<OverlayIntent> {
     let mut switched = None;
     seg_frame(ui, 10, |ui| {
         if seg_button(
@@ -578,6 +598,7 @@ fn intent_switcher(ui: &mut egui::Ui, intent: OverlayIntent) -> Option<OverlayIn
             10.0,
             8,
             13.0,
+            mon_canvas,
         ) && intent != OverlayIntent::Still
         {
             switched = Some(OverlayIntent::Still);
@@ -592,6 +613,7 @@ fn intent_switcher(ui: &mut egui::Ui, intent: OverlayIntent) -> Option<OverlayIn
             10.0,
             8,
             13.0,
+            mon_canvas,
         ) && intent != OverlayIntent::Record
         {
             switched = Some(OverlayIntent::Record);
@@ -605,6 +627,7 @@ fn shape_switcher(
     active_shape: CaptureShape,
     recording: bool,
     monitor_count: usize,
+    mon_canvas: Option<Rect>,
 ) -> Option<ModeBarEvent> {
     let mut event = None;
     let fullscreen_tip = if monitor_count > 1 {
@@ -622,7 +645,7 @@ fn shape_switcher(
             (CaptureShape::Window, "Window (W · Tab)", paint_window_icon),
             (CaptureShape::FullScreen, fullscreen_tip, paint_monitor_icon),
         ] {
-            if seg_icon_btn(ui, icon, tip, active_shape == shape) {
+            if seg_icon_btn(ui, icon, tip, active_shape == shape, mon_canvas) {
                 event = Some(ModeBarEvent::SelectShape(shape));
             }
         }
@@ -636,6 +659,7 @@ fn shape_switcher(
                     "All displays"
                 },
                 active_shape == CaptureShape::AllDisplays,
+                mon_canvas,
             )
         {
             event = Some(ModeBarEvent::CaptureAllDisplays);
@@ -644,7 +668,13 @@ fn shape_switcher(
     event
 }
 
-fn seg_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, selected: bool) -> bool {
+fn seg_icon_btn(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tip: &str,
+    selected: bool,
+    mon_canvas: Option<Rect>,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
@@ -662,7 +692,8 @@ fn seg_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, selected: bool) -> boo
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.on_hover_text(tip).clicked()
+    show_anchored_tooltip(ui, rect, &resp, tip, mon_canvas);
+    resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -676,6 +707,7 @@ fn seg_button(
     pad_x: f32,
     radius: u8,
     font_size: f32,
+    mon_canvas: Option<Rect>,
 ) -> bool {
     let galley = label.map(|txt| {
         ui.painter().layout_no_wrap(
@@ -718,11 +750,10 @@ fn seg_button(
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if tip.is_empty() {
-        resp.clicked()
-    } else {
-        resp.on_hover_text(tip).clicked()
+    if !tip.is_empty() {
+        show_anchored_tooltip(ui, rect, &resp, tip, mon_canvas);
     }
+    resp.clicked()
 }
 
 fn paint_seg_selected_bg(p: &egui::Painter, rect: Rect, radius: u8) {
@@ -745,7 +776,18 @@ fn seg_sm(ui: &mut egui::Ui, items: &[(&str, bool)]) -> Option<usize> {
     let mut picked = None;
     seg_frame(ui, 8, |ui| {
         for (idx, &(label, selected)) in items.iter().enumerate().rev() {
-            if seg_button(ui, None, Some(label), "", selected, 24.0, 9.0, 6, 12.0) {
+            if seg_button(
+                ui,
+                None,
+                Some(label),
+                "",
+                selected,
+                24.0,
+                9.0,
+                6,
+                12.0,
+                None,
+            ) {
                 picked = Some(idx);
             }
         }
@@ -772,7 +814,7 @@ fn settings_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::
     });
 }
 
-fn pill_switch(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
+fn pill_switch(ui: &mut egui::Ui, on: bool, label: &str, mon_canvas: Option<Rect>) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 18.0), Sense::click());
     let p = ui.painter();
     let track = if on { SWITCH_ON_BG } else { SWITCH_OFF_BG };
@@ -787,7 +829,8 @@ fn pill_switch(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.on_hover_text(label).clicked()
+    show_anchored_tooltip(ui, rect, &resp, label, mon_canvas);
+    resp.clicked()
 }
 
 fn show_anchored_tooltip(
@@ -795,9 +838,9 @@ fn show_anchored_tooltip(
     btn_rect: Rect,
     resp: &egui::Response,
     tooltip: &str,
-    mon_logical: Option<Rect>,
+    mon_canvas: Option<Rect>,
 ) {
-    let Some(mon) = mon_logical else {
+    let Some(mon) = mon_canvas else {
         let _ = resp.clone().on_hover_text(tooltip);
         return;
     };
@@ -805,48 +848,67 @@ fn show_anchored_tooltip(
         return;
     }
 
+    let parent_transform = ui
+        .ctx()
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or(egui::emath::TSTransform::IDENTITY);
+    let ui_scale = parent_transform.scaling;
+    let global_btn = parent_transform * btn_rect;
+
     let galley =
         ui.painter()
             .layout_no_wrap(tooltip.to_string(), FontId::proportional(11.5), PRIMARY_BG);
     let pad = Vec2::new(9.0, 5.0);
-    let tip_size = galley.size() + pad * 2.0;
-    let margin = 8.0;
-    let gap = 10.0;
-    let prefer_above = btn_rect.bottom() + gap + tip_size.y + 12.0 > mon.bottom();
-    let x = (btn_rect.center().x - tip_size.x * 0.5).clamp(
+    let tip_size = (galley.size() + pad * 2.0) * ui_scale;
+    let margin = 8.0 * ui_scale;
+    let gap = 10.0 * ui_scale;
+    let prefer_above = global_btn.bottom() + gap + tip_size.y + 12.0 * ui_scale > mon.bottom();
+    let x = (global_btn.center().x - tip_size.x * 0.5).clamp(
         mon.left() + margin,
         (mon.right() - tip_size.x - margin).max(mon.left() + margin),
     );
     let y = if prefer_above {
-        (btn_rect.top() - gap - tip_size.y).max(mon.top() + margin)
+        (global_btn.top() - gap - tip_size.y).max(mon.top() + margin)
     } else {
-        (btn_rect.bottom() + gap).min((mon.bottom() - tip_size.y - margin).max(mon.top() + margin))
+        (global_btn.bottom() + gap)
+            .min((mon.bottom() - tip_size.y - margin).max(mon.top() + margin))
     };
 
-    egui::Area::new(egui::Id::unique((
+    let tip_id = egui::Id::unique((
         "reticle-anchored-tooltip",
-        btn_rect.min.x.to_bits(),
-        btn_rect.min.y.to_bits(),
-    )))
-    .order(egui::Order::Tooltip)
-    .interactable(false)
-    .fixed_pos(Pos2::new(x, y))
-    .show(ui.ctx(), |ui| {
-        Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0, HAIRLINE))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(9, 5))
-            .shadow(Shadow {
-                offset: [0, 6],
-                blur: 16,
-                spread: 0,
-                color: Color32::from_black_alpha(120),
-            })
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(tooltip).size(11.5).color(PRIMARY_BG));
-            });
-    });
+        global_btn.min.x.to_bits(),
+        global_btn.min.y.to_bits(),
+    ));
+    let scaled = (ui_scale - 1.0).abs() > 1e-4;
+    let tip_layer = egui::LayerId::new(egui::Order::Tooltip, tip_id);
+    let tip_transform = if scaled {
+        egui::emath::TSTransform::new(Vec2::new(x, y), ui_scale)
+    } else {
+        egui::emath::TSTransform::IDENTITY
+    };
+    ui.ctx().set_transform_layer(tip_layer, tip_transform);
+
+    egui::Area::new(tip_id)
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .constrain(false)
+        .fixed_pos(if scaled { Pos2::ZERO } else { Pos2::new(x, y) })
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(9, 5))
+                .shadow(Shadow {
+                    offset: [0, 6],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_black_alpha(120),
+                })
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(tooltip).size(11.5).color(PRIMARY_BG));
+                });
+        });
 }
 
 fn icon_btn(
@@ -963,7 +1025,12 @@ fn plain_btn(ui: &mut egui::Ui, label: &str, tooltip: &str, mon_logical: Option<
     resp.clicked()
 }
 
-fn primary_copy_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> bool {
+fn primary_copy_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    mon_canvas: Option<Rect>,
+) -> bool {
     let galley =
         ui.painter()
             .layout_no_wrap(label.to_string(), FontId::proportional(13.0), PRIMARY_FG);
@@ -1007,7 +1074,8 @@ fn primary_copy_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> bool {
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp.on_hover_text(tooltip).clicked()
+    show_anchored_tooltip(ui, rect, &resp, tooltip, mon_canvas);
+    resp.clicked()
 }
 
 fn record_primary_btn(
@@ -1069,7 +1137,12 @@ fn record_primary_btn(
     resp.clicked()
 }
 
-fn swatch_trigger_btn(ui: &mut egui::Ui, rgba: [u8; 4], open: bool) -> (Rect, bool) {
+fn swatch_trigger_btn(
+    ui: &mut egui::Ui,
+    rgba: [u8; 4],
+    open: bool,
+    mon_canvas: Option<Rect>,
+) -> (Rect, bool) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
@@ -1084,8 +1157,8 @@ fn swatch_trigger_btn(ui: &mut egui::Ui, rgba: [u8; 4], open: bool) -> (Rect, bo
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let clicked = resp.on_hover_text("Ink color").clicked();
-    (rect, clicked)
+    show_anchored_tooltip(ui, rect, &resp, "Ink color", mon_canvas);
+    (rect, resp.clicked())
 }
 
 fn color_swatch_dot(ui: &mut egui::Ui, rgba: [u8; 4], selected: bool) -> bool {

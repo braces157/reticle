@@ -1,8 +1,8 @@
 mod win32;
 
-use crate::capture::CroppedImage;
+use crate::capture::{CroppedImage, ScreenRect};
 use crate::snip::SnipCommand;
-use crate::ui::theme;
+use crate::ui::{theme, window};
 use egui::{
     Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Key, Margin, Modifiers, Popup,
     Pos2, Rect, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
@@ -42,6 +42,8 @@ struct PinRuntimeState {
     cropped: Arc<CroppedImage>,
     texture: TextureHandle,
     base_size: Vec2,
+    initial_phys: ScreenRect,
+    placed: bool,
     zoom: f32,
     opacity: f32,
     applied_opacity: f32,
@@ -410,7 +412,9 @@ fn paint_close_button(painter: &egui::Painter, rect: Rect, over_close: bool) {
 
 impl PinnedSnip {
     fn new(id: u64, ctx: &egui::Context, cropped: Arc<CroppedImage>) -> Self {
-        let ppp = ctx.pixels_per_point().max(1.0);
+        let target_scale = window::sanitize_scale(
+            window::dpi_scale_at_rect(cropped.screen_rect) * ctx.zoom_factor(),
+        );
         let color_image = ColorImage::from_rgba_unmultiplied(
             [cropped.width as usize, cropped.height as usize],
             &cropped.rgba,
@@ -421,13 +425,20 @@ impl PinnedSnip {
             TextureOptions::LINEAR,
         );
         let initial_pos = Pos2::new(
-            cropped.screen_rect.x as f32 / ppp,
-            cropped.screen_rect.y as f32 / ppp,
+            cropped.screen_rect.x as f32 / target_scale,
+            cropped.screen_rect.y as f32 / target_scale,
         );
         let base_size = Vec2::new(
-            (cropped.width as f32 / ppp).max(32.0),
-            (cropped.height as f32 / ppp).max(32.0),
+            (cropped.width as f32 / target_scale).max(32.0),
+            (cropped.height as f32 / target_scale).max(32.0),
         );
+        let initial_size = Vec2::new(base_size.x.max(40.0), base_size.y.max(40.0));
+        let initial_phys = ScreenRect {
+            x: cropped.screen_rect.x,
+            y: cropped.screen_rect.y,
+            width: (initial_size.x * target_scale).round().max(1.0) as i32,
+            height: (initial_size.y * target_scale).round().max(1.0) as i32,
+        };
         let title = format!("SnipPinViewport_{id}");
         let builder = ViewportBuilder::default()
             .with_title(&title)
@@ -439,13 +450,15 @@ impl PinnedSnip {
             .with_active(true)
             .with_visible(true)
             .with_position(initial_pos)
-            .with_inner_size(Vec2::new(base_size.x.max(40.0), base_size.y.max(40.0)));
+            .with_inner_size(initial_size);
 
         let state = PinRuntimeState {
             title,
             cropped,
             texture,
             base_size,
+            initial_phys,
+            placed: false,
             zoom: 1.0,
             opacity: 1.0,
             applied_opacity: 1.0,

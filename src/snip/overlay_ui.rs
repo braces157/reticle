@@ -16,7 +16,7 @@ use crate::record::{MIN_RECORD_SIZE, RecordRequest, RecordSettings, RecordTarget
 use crate::scroll::{MIN_SCROLL_HEIGHT, MIN_SCROLL_WIDTH, ScrollRequest};
 use crate::snip::annotate::{
     AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation, PALETTE, StrokeSize,
-    phys_pt_to_logical, rgba_to_c32,
+    phys_pt_to_logical, preview_text_font_size, rgba_to_c32,
 };
 use crate::snip::raster::composite_annotations;
 use crate::snip::spotlight::SEL_ACCENT;
@@ -34,6 +34,48 @@ use egui::{
 pub const OVERLAY_VIEWPORT_TITLE: &str = "SnipToolOverlayViewport";
 
 const HANDLE_HIT_RADIUS: f32 = 12.0;
+
+/// Coordinate bridge between the single virtual-desktop overlay canvas (which runs at one Win32
+/// HWND DPI, typically the primary monitor's) and the active monitor's own native DIP space.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MonitorSpace {
+    /// Active monitor rectangle in overlay-canvas logical coordinates.
+    pub(super) canvas_rect: Rect,
+    /// Active monitor rectangle in its own native DIP coordinates (`min = (0, 0)`).
+    pub(super) dp_rect: Rect,
+    /// Ratio `active_monitor_dpi / overlay_window_dpi`: converts 1 monitor DIP to overlay canvas units.
+    pub(super) ui_scale: f32,
+}
+
+impl MonitorSpace {
+    pub(super) fn new(
+        monitor_phys: ScreenRect,
+        monitor_dpi_scale: f32,
+        overlay_native_ppp: f32,
+        canvas: Rect,
+        bounds: ScreenRect,
+    ) -> Self {
+        let canvas_rect = crate::snip::state::phys_rect_to_logical(monitor_phys, canvas, bounds);
+        let ui_scale = (monitor_dpi_scale.max(1.0) / overlay_native_ppp.max(1.0)).clamp(0.25, 4.0);
+        let dp_rect = Rect::from_min_size(Pos2::ZERO, canvas_rect.size() / ui_scale);
+        Self {
+            canvas_rect,
+            dp_rect,
+            ui_scale,
+        }
+    }
+
+    pub(super) fn rect_to_dp(self, r: Rect) -> Rect {
+        Rect::from_min_max(
+            ((r.min - self.canvas_rect.min) / self.ui_scale).to_pos2(),
+            ((r.max - self.canvas_rect.min) / self.ui_scale).to_pos2(),
+        )
+    }
+
+    pub(super) fn pos_to_canvas(self, p: Pos2) -> Pos2 {
+        self.canvas_rect.min + p.to_vec2() * self.ui_scale
+    }
+}
 
 pub fn overlay_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("snip-tool-overlay-viewport")
@@ -331,7 +373,7 @@ impl SnipOverlaySession {
             self.render_selection_stage(ui, &painter, canvas, rect, hover.filter(|_| !over_ui));
         } else {
             self.text_box_rect = None;
-            self.render_idle_preview(&painter, canvas, hover, over_mode_bar);
+            self.render_idle_preview(ctx, &painter, canvas, hover, over_mode_bar);
         }
 
         let show_mode_bar = match self.stage {
@@ -514,7 +556,53 @@ impl SnipOverlaySession {
             .unwrap_or(MonitorInfo {
                 rect: fallback,
                 hmonitor: 0,
+                dpi: 96,
             })
+    }
+
+    pub(super) fn monitor_dpi_scale(&self, monitor_phys: ScreenRect, fallback: f32) -> f32 {
+        let cx = monitor_phys.x + monitor_phys.width / 2;
+        let cy = monitor_phys.y + monitor_phys.height / 2;
+        self.monitor_infos
+            .iter()
+            .find(|m| m.rect == monitor_phys)
+            .or_else(|| {
+                self.monitor_infos
+                    .iter()
+                    .find(|m| m.rect.contains_point(cx, cy))
+            })
+            .map(|m| m.scale_factor())
+            .unwrap_or(fallback)
+    }
+
+    pub(super) fn monitor_space_for(
+        &self,
+        ctx: &egui::Context,
+        canvas: Rect,
+        monitor_phys: ScreenRect,
+    ) -> MonitorSpace {
+        let overlay_native_ppp = ctx
+            .native_pixels_per_point()
+            .unwrap_or_else(|| ctx.pixels_per_point())
+            .max(1.0);
+        let mon_dpi = self.monitor_dpi_scale(monitor_phys, overlay_native_ppp);
+        MonitorSpace::new(
+            monitor_phys,
+            mon_dpi,
+            overlay_native_ppp,
+            canvas,
+            self.window.bounds,
+        )
+    }
+
+    pub(super) fn ui_scale_for_rect(&self, ctx: &egui::Context, rect: ScreenRect) -> f32 {
+        let overlay_native_ppp = ctx
+            .native_pixels_per_point()
+            .unwrap_or_else(|| ctx.pixels_per_point())
+            .max(1.0);
+        let mon = active_monitor_for(rect, &self.monitors, self.window.bounds);
+        let mon_dpi = self.monitor_dpi_scale(mon, overlay_native_ppp);
+        (mon_dpi.max(1.0) / overlay_native_ppp).clamp(0.25, 4.0)
     }
 
     pub(super) fn build_record_target(
@@ -725,7 +813,7 @@ impl SnipOverlaySession {
     }
 
     fn render_inline_text_editor(&mut self, ctx: &egui::Context, canvas: Rect, bounds: ScreenRect) {
-        let Some(ref mut pending) = self.pending_text else {
+        let Some(pending_pos) = self.pending_text.as_ref().map(|p| p.pos) else {
             self.text_box_rect = None;
             return;
         };
@@ -735,29 +823,38 @@ impl SnipOverlaySession {
         } else {
             1.0
         };
-        let pos = phys_pt_to_logical(pending.pos, canvas, bounds);
-        let font_size = (self.stroke_size.font_px() * scale).max(12.0);
+        let mon = monitor_under_point(pending_pos, &self.monitors, bounds).1;
+        let ui_scale = self.monitor_space_for(ctx, canvas, mon).ui_scale;
+        let pos = phys_pt_to_logical(pending_pos, canvas, bounds);
+        let font_size = preview_text_font_size(self.stroke_size.font_px(), scale);
         let color = rgba_to_c32(self.active_color);
+        let Some(ref mut pending) = self.pending_text else {
+            return;
+        };
 
         let mut commit = false;
         let mut cancel = false;
 
         let area_resp = Area::new(self.text_area_id)
             .order(Order::Foreground)
-            .fixed_pos(pos - Vec2::new(4.0, 3.0))
+            .constrain(false)
+            .fixed_pos(pos - Vec2::new(4.0, 3.0) * ui_scale)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(26, 26, 29, 224))
-                    .stroke(Stroke::new(1.0, SEL_ACCENT))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(5, 3))
+                    .stroke(Stroke::new((1.0 * ui_scale).max(0.75), SEL_ACCENT))
+                    .corner_radius(CornerRadius::same((4.0 * ui_scale).round().max(1.0) as u8))
+                    .inner_margin(Margin::symmetric(
+                        (5.0 * ui_scale).round().max(1.0) as i8,
+                        (3.0 * ui_scale).round().max(1.0) as i8,
+                    ))
                     .show(ui, |ui| {
                         let edit = TextEdit::singleline(&mut pending.text)
                             .id(self.text_edit_id)
                             .font(FontId::proportional(font_size))
                             .text_color(color)
                             .frame(Frame::NONE)
-                            .desired_width(180.0)
+                            .desired_width(180.0 * ui_scale)
                             .hint_text("Type note…");
                         let resp = ui.add(edit);
                         if !pending.focus_requested {

@@ -37,7 +37,9 @@ impl SnipOverlaySession {
         paint_dimmed_surround(painter, canvas, sel_logical);
 
         let active_mon = active_monitor_for(sel_phys, &self.monitors, bounds);
-        let mon_logical = phys_rect_to_logical(active_mon, canvas, bounds);
+        let space = self.monitor_space_for(ui.ctx(), canvas, active_mon);
+        let mon_logical = space.canvas_rect;
+        let ui_scale = space.ui_scale;
         let fits_single_mon = sel_phys.x >= active_mon.x
             && sel_phys.y >= active_mon.y
             && sel_phys.right() <= active_mon.right()
@@ -48,11 +50,12 @@ impl SnipOverlaySession {
         painter.with_clip_rect(border_clip).rect_stroke(
             sel_logical,
             0.0,
-            Stroke::new(1.0, SEL_ACCENT),
+            Stroke::new((1.0 * ui_scale).max(0.75), SEL_ACCENT),
             StrokeKind::Inside,
         );
 
         if self.stage.is_adjusting() {
+            let hit_radius = HANDLE_HIT_RADIUS * ui_scale;
             let active_handle = match self.stage {
                 OverlayStage::Adjusting {
                     drag: Some(DragMode::Resize { handle, .. }),
@@ -60,21 +63,24 @@ impl SnipOverlaySession {
                 } => Some(handle),
                 _ => hover_pos
                     .filter(|_| self.in_progress.is_none())
-                    .and_then(|p| hit_test_handle(p, sel_logical, HANDLE_HIT_RADIUS)),
+                    .and_then(|p| hit_test_handle(p, sel_logical, hit_radius)),
             };
-            paint_resize_handles(painter, sel_logical, border_clip, active_handle);
+            paint_resize_handles(painter, sel_logical, border_clip, active_handle, ui_scale);
         }
 
         let resizing = matches!(
             self.stage,
             OverlayStage::Selecting { .. } | OverlayStage::Adjusting { drag: Some(_), .. }
         );
-        let chrome = compute_overlay_chrome(Some(sel_logical), mon_logical);
+        let sel_dp = space.rect_to_dp(sel_logical);
+        let chrome = compute_overlay_chrome(Some(sel_dp), space.dp_rect);
         paint_selection_size_tag(
             painter,
-            sel_logical,
+            sel_dp,
             sel_phys,
-            mon_logical,
+            space.dp_rect,
+            space.canvas_rect.min,
+            ui_scale,
             chrome,
             resizing,
         );
@@ -88,6 +94,7 @@ impl SnipOverlaySession {
 
     pub(super) fn render_idle_preview(
         &mut self,
+        ctx: &egui::Context,
         painter: &Painter,
         canvas: Rect,
         hover_pos: Option<Pos2>,
@@ -106,11 +113,11 @@ impl SnipOverlaySession {
                     .unwrap_or(self.last_cursor_phys);
                 if let Some(window) = window_under_point(pt, &self.windows).cloned() {
                     self.record_hint = None;
-                    self.paint_spotlight(painter, canvas, window.rect, &window.title, false);
+                    self.paint_spotlight(ctx, painter, canvas, window.rect, &window.title, false);
                 } else if self.intent == OverlayIntent::Record {
                     painter.rect_filled(canvas, 0.0, dim_color());
                 } else {
-                    self.paint_monitor(painter, canvas, pt, "Desktop", false);
+                    self.paint_monitor(ctx, painter, canvas, pt, "Desktop", false);
                 }
             }
             CaptureShape::FullScreen => {
@@ -121,25 +128,38 @@ impl SnipOverlaySession {
                         x: mon.x + mon.width / 2,
                         y: mon.y + mon.height / 2,
                     });
-                self.paint_monitor(painter, canvas, pt, "Full Screen", true);
+                self.paint_monitor(ctx, painter, canvas, pt, "Full Screen", true);
             }
             CaptureShape::AllDisplays => {
                 if self.monitors.is_empty() {
-                    paint_window_spotlight_frame(painter, canvas, canvas);
+                    paint_window_spotlight_frame(painter, canvas, canvas, 1.0);
                 } else {
                     for &mon in &self.monitors {
-                        let mon_log = phys_rect_to_logical(mon, canvas, bounds);
-                        paint_window_spotlight_frame(painter, mon_log, canvas);
+                        let mon_space = self.monitor_space_for(ctx, canvas, mon);
+                        paint_window_spotlight_frame(
+                            painter,
+                            mon_space.canvas_rect,
+                            canvas,
+                            mon_space.ui_scale,
+                        );
                     }
                 }
-                let tag_mon_log = phys_rect_to_logical(self.active_idle_monitor, canvas, bounds);
-                paint_window_spotlight_tag(painter, tag_mon_log, bounds, canvas, "All Displays");
+                let tag_space = self.monitor_space_for(ctx, canvas, self.active_idle_monitor);
+                paint_window_spotlight_tag(
+                    painter,
+                    tag_space.canvas_rect,
+                    bounds,
+                    tag_space.canvas_rect,
+                    "All Displays",
+                    tag_space.ui_scale,
+                );
             }
         }
     }
 
     fn paint_monitor(
         &self,
+        ctx: &egui::Context,
         painter: &Painter,
         canvas: Rect,
         pt: ScreenPt,
@@ -152,45 +172,67 @@ impl SnipOverlaySession {
         } else {
             single_label.to_owned()
         };
-        self.paint_spotlight(painter, canvas, monitor, &label, clip_frame_to_target);
+        self.paint_spotlight(ctx, painter, canvas, monitor, &label, clip_frame_to_target);
     }
 
     fn paint_spotlight(
         &self,
+        ctx: &egui::Context,
         painter: &Painter,
         canvas: Rect,
         target: ScreenRect,
         label: &str,
         clip_frame_to_target: bool,
     ) {
-        let logical = phys_rect_to_logical(target, canvas, self.window.bounds);
+        let bounds = self.window.bounds;
+        let logical = phys_rect_to_logical(target, canvas, bounds);
+        let target_mon = active_monitor_for(target, &self.monitors, bounds);
+        let space = self.monitor_space_for(ctx, canvas, target_mon);
         paint_dimmed_surround(painter, canvas, logical);
         if clip_frame_to_target {
-            paint_window_spotlight_frame(&painter.with_clip_rect(logical), logical, logical);
+            paint_window_spotlight_frame(
+                &painter.with_clip_rect(logical),
+                logical,
+                logical,
+                space.ui_scale,
+            );
         } else {
-            paint_window_spotlight_frame(painter, logical, canvas);
+            paint_window_spotlight_frame(painter, logical, canvas, space.ui_scale);
         }
-        paint_window_spotlight_tag(painter, logical, target, canvas, label);
+        paint_window_spotlight_tag(
+            painter,
+            logical,
+            target,
+            space.canvas_rect,
+            label,
+            space.ui_scale,
+        );
     }
 }
 
-pub(super) fn paint_record_hint_pill(painter: &Painter, center_pos: Pos2, text: &str) {
+pub(super) fn paint_record_hint_pill(
+    painter: &Painter,
+    center_pos: Pos2,
+    text: &str,
+    ui_scale: f32,
+) {
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(11.5),
+        FontId::proportional(11.5 * ui_scale),
         crate::ui::theme::TEXT_SECONDARY,
     );
-    let pad = Vec2::new(10.0, 5.0);
+    let pad = Vec2::new(10.0, 5.0) * ui_scale;
     let pill = Rect::from_center_size(center_pos, galley.size() + pad * 2.0);
-    painter.rect_filled(
-        pill,
-        CornerRadius::same(crate::ui::theme::RADIUS_MD),
-        crate::ui::theme::BG_OVERLAY_BAR,
+    let radius = CornerRadius::same(
+        (crate::ui::theme::RADIUS_MD as f32 * ui_scale)
+            .round()
+            .max(1.0) as u8,
     );
+    painter.rect_filled(pill, radius, crate::ui::theme::BG_OVERLAY_BAR);
     painter.rect_stroke(
         pill,
-        CornerRadius::same(crate::ui::theme::RADIUS_MD),
-        Stroke::new(1.0, crate::ui::theme::BORDER_SUBTLE),
+        radius,
+        Stroke::new((1.0 * ui_scale).max(0.75), crate::ui::theme::BORDER_SUBTLE),
         StrokeKind::Inside,
     );
     painter.galley(pill.min + pad, galley, crate::ui::theme::TEXT_SECONDARY);
@@ -239,19 +281,24 @@ fn paint_resize_handles(
     sel_logical: Rect,
     clip_bounds: Rect,
     active_handle: Option<ResizeHandle>,
+    ui_scale: f32,
 ) {
     let clipped = painter.with_clip_rect(clip_bounds);
     let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
-    let show_h_edges = sel_logical.width() >= 76.0;
-    let show_v_edges = sel_logical.height() >= 76.0;
+    let edge_threshold = 76.0 * ui_scale;
+    let show_h_edges = sel_logical.width() >= edge_threshold;
+    let show_v_edges = sel_logical.height() >= edge_threshold;
+    let corner_r = CornerRadius::same((2.0 * ui_scale).round().max(1.0) as u8);
+    let shadow_expand = 0.8 * ui_scale;
 
     for handle in ResizeHandle::ALL {
         let is_active = active_handle == Some(handle);
         match handle {
             ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw => {
-                let arm = if is_active { 17.0 } else { 13.0 };
-                let thick = 3.0;
-                let center = clamped_handle_center(handle, sel_logical, clip_bounds, 2.0, 2.0);
+                let arm = (if is_active { 17.0 } else { 13.0 }) * ui_scale;
+                let thick = (3.0 * ui_scale).max(1.5);
+                let inset = 2.0 * ui_scale;
+                let center = clamped_handle_center(handle, sel_logical, clip_bounds, inset, inset);
                 let (dx, dy) = match handle {
                     ResizeHandle::Nw => (1.0, 1.0),
                     ResizeHandle::Ne => (-1.0, 1.0),
@@ -260,42 +307,41 @@ fn paint_resize_handles(
                     _ => unreachable!(),
                 };
                 let (h_min_x, h_max_x) = if dx > 0.0 {
-                    (center.x - 2.0, center.x - 2.0 + arm)
+                    (center.x - inset, center.x - inset + arm)
                 } else {
-                    (center.x + 2.0 - arm, center.x + 2.0)
+                    (center.x + inset - arm, center.x + inset)
                 };
                 let (h_min_y, h_max_y) = if dy > 0.0 {
-                    (center.y - 2.0, center.y - 2.0 + thick)
+                    (center.y - inset, center.y - inset + thick)
                 } else {
-                    (center.y + 2.0 - thick, center.y + 2.0)
+                    (center.y + inset - thick, center.y + inset)
                 };
                 let (v_min_x, v_max_x) = if dx > 0.0 {
-                    (center.x - 2.0, center.x - 2.0 + thick)
+                    (center.x - inset, center.x - inset + thick)
                 } else {
-                    (center.x + 2.0 - thick, center.x + 2.0)
+                    (center.x + inset - thick, center.x + inset)
                 };
                 let (v_min_y, v_max_y) = if dy > 0.0 {
-                    (center.y - 2.0, center.y - 2.0 + arm)
+                    (center.y - inset, center.y - inset + arm)
                 } else {
-                    (center.y + 2.0 - arm, center.y + 2.0)
+                    (center.y + inset - arm, center.y + inset)
                 };
                 let h_bar =
                     Rect::from_min_max(Pos2::new(h_min_x, h_min_y), Pos2::new(h_max_x, h_max_y));
                 let v_bar =
                     Rect::from_min_max(Pos2::new(v_min_x, v_min_y), Pos2::new(v_max_x, v_max_y));
-                let r = CornerRadius::same(2);
-                clipped.rect_filled(h_bar.expand(0.8), r, shadow_col);
-                clipped.rect_filled(v_bar.expand(0.8), r, shadow_col);
-                clipped.rect_filled(h_bar, r, SEL_ACCENT);
-                clipped.rect_filled(v_bar, r, SEL_ACCENT);
+                clipped.rect_filled(h_bar.expand(shadow_expand), corner_r, shadow_col);
+                clipped.rect_filled(v_bar.expand(shadow_expand), corner_r, shadow_col);
+                clipped.rect_filled(h_bar, corner_r, SEL_ACCENT);
+                clipped.rect_filled(v_bar, corner_r, SEL_ACCENT);
             }
             ResizeHandle::N | ResizeHandle::S | ResizeHandle::E | ResizeHandle::W => {
                 let horiz = matches!(handle, ResizeHandle::N | ResizeHandle::S);
                 if (horiz && !show_h_edges) || (!horiz && !show_v_edges) {
                     continue;
                 }
-                let long = if is_active { 30.0 } else { 20.0 };
-                let short = 3.0;
+                let long = (if is_active { 30.0 } else { 20.0 }) * ui_scale;
+                let short = (3.0 * ui_scale).max(1.5);
                 let size = if horiz {
                     Vec2::new(long, short)
                 } else {
@@ -305,13 +351,12 @@ fn paint_resize_handles(
                     handle,
                     sel_logical,
                     clip_bounds,
-                    size.x * 0.5 + 1.5,
-                    size.y * 0.5 + 1.5,
+                    size.x * 0.5 + 1.5 * ui_scale,
+                    size.y * 0.5 + 1.5 * ui_scale,
                 );
                 let pill = Rect::from_center_size(center, size);
-                let r = CornerRadius::same(2);
-                clipped.rect_filled(pill.expand(0.8), r, shadow_col);
-                clipped.rect_filled(pill, r, SEL_ACCENT);
+                clipped.rect_filled(pill.expand(shadow_expand), corner_r, shadow_col);
+                clipped.rect_filled(pill, corner_r, SEL_ACCENT);
             }
         }
     }

@@ -121,10 +121,18 @@ fn build_font_definitions(script_mask: u8) -> FontDefinitions {
     {
         proportional_chain.push("arial".to_owned());
     }
-    if load_font_if_exists(&mut fonts, "cascadia_code", &fonts_dir.join("CascadiaCode.ttf")) {
+    if load_font_if_exists(
+        &mut fonts,
+        "cascadia_code",
+        &fonts_dir.join("CascadiaCode.ttf"),
+    ) {
         mono_chain.push("cascadia_code".to_owned());
     }
-    if load_font_if_exists(&mut fonts, "cascadia_mono", &fonts_dir.join("CascadiaMono.ttf")) {
+    if load_font_if_exists(
+        &mut fonts,
+        "cascadia_mono",
+        &fonts_dir.join("CascadiaMono.ttf"),
+    ) {
         mono_chain.insert(0, "cascadia_mono".to_owned());
     } else if load_font_if_exists(&mut fonts, "consolas", &fonts_dir.join("consola.ttf")) {
         mono_chain.push("consolas".to_owned());
@@ -141,15 +149,16 @@ fn build_font_definitions(script_mask: u8) -> FontDefinitions {
         (SCRIPT_SYMBOL, "segoe_sym", "seguisym.ttf"),
     ];
     for (bit, name, file) in optional_scripts {
-        if (script_mask & bit) != 0
-            && load_font_if_exists(&mut fonts, name, &fonts_dir.join(file))
+        if (script_mask & bit) != 0 && load_font_if_exists(&mut fonts, name, &fonts_dir.join(file))
         {
             proportional_chain.push(name.to_owned());
             mono_chain.push(name.to_owned());
         }
     }
 
-    fonts.families.insert(FontFamily::Proportional, proportional_chain);
+    fonts
+        .families
+        .insert(FontFamily::Proportional, proportional_chain);
     fonts.families.insert(FontFamily::Monospace, mono_chain);
     fonts
 }
@@ -227,10 +236,9 @@ pub fn apply_theme(ctx: &egui::Context) {
         visuals,
         ..Style::default()
     };
-    style.text_styles.insert(
-        TextStyle::Body,
-        FontId::new(13.0, FontFamily::Proportional),
-    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
     style.text_styles.insert(
         TextStyle::Button,
         FontId::new(13.0, FontFamily::Proportional),
@@ -270,7 +278,11 @@ mod tests {
         let ctx = egui::Context::default();
         apply_theme(&ctx);
         let sel = ctx.global_style().visuals.selection;
-        assert_eq!(sel.stroke.color.a(), 255, "selected text color must be opaque");
+        assert_eq!(
+            sel.stroke.color.a(),
+            255,
+            "selected text color must be opaque"
+        );
         assert!(
             sel.stroke.color.r() > 200 && sel.stroke.color.g() > 200 && sel.stroke.color.b() > 200,
             "selected text must remain bright Optical Ink"

@@ -1,6 +1,4 @@
-use super::{
-    PopupContent, QUICK_ASK_POPUP_WIDTH, QuickAskPreview, SnipPopupApp, build_quick_ask_preview,
-};
+use super::{PopupContent, QuickAskPreview, SnipPopupApp, build_quick_ask_preview};
 use crate::capture::{CroppedImage, ScreenRect};
 use crate::clipboard;
 use crate::prefetch::EncodedVisionAsset;
@@ -8,7 +6,6 @@ use crate::providers::byok_ai::{ByokAiProvider, default_ask_system_prompt};
 use crate::providers::{AskAttachment, AskRequest, AskRole, AskTurn, SnipAction, SnipError};
 use crate::providers::{DeltaCallback, SnipInput, SnipProvider};
 use crate::ui::{UiEvent, UiSender, window};
-use egui::Vec2;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -387,8 +384,8 @@ impl SnipPopupApp {
         self.copied_at = None;
         self.content = PopupContent::QuickAsk(QuickAskState::new(None, Some(summoned_at)));
         let initial_h = 188.0;
-        let pos = window::compute_quick_ask_center_pos(ctx, initial_h);
-        self.show_popup_at(ctx, pos, Vec2::new(QUICK_ASK_POPUP_WIDTH, initial_h));
+        let placement = window::compute_quick_ask_placement(ctx, initial_h);
+        self.show_popup_at(ctx, placement);
         self.pending_quick_ask_focus = true;
         let _ = window::focus_popup_window();
     }

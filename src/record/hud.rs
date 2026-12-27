@@ -41,12 +41,14 @@ const LIVE_PULSE_PERIOD_SECS: f64 = 1.4;
 
 struct HudRuntimeState {
     dwm_styled: bool,
+    placed: bool,
     excluded_from_capture: bool,
     revealed: bool,
     permanently_hidden: bool,
     shown_at: Option<Instant>,
     discard_confirm_until: Option<Instant>,
     initial_pos: Pos2,
+    initial_phys: ScreenRect,
     anchor: Option<(ScreenRect, ScreenRect)>,
     last_size: Vec2,
     last_scale: f32,
@@ -75,12 +77,19 @@ impl RecordHudViewport {
             pending_controls: Arc::new(Mutex::new(Vec::new())),
             state: Arc::new(Mutex::new(HudRuntimeState {
                 dwm_styled: false,
+                placed: false,
                 excluded_from_capture: false,
                 revealed: false,
                 permanently_hidden: false,
                 shown_at: None,
                 discard_confirm_until: None,
                 initial_pos: Pos2::new(24.0, 24.0),
+                initial_phys: ScreenRect {
+                    x: 24,
+                    y: 24,
+                    width: DEFAULT_HUD_SIZE.x as i32,
+                    height: DEFAULT_HUD_SIZE.y as i32,
+                },
                 anchor: None,
                 last_size: DEFAULT_HUD_SIZE,
                 last_scale: 0.,
@@ -96,19 +105,24 @@ impl RecordHudViewport {
         target_bounds: ScreenRect,
         monitor_bounds: ScreenRect,
     ) -> Arc<AtomicBool> {
-        let ppp = ctx.pixels_per_point().max(1.0);
+        let ppp =
+            window::sanitize_scale(window::dpi_scale_at_rect(monitor_bounds) * ctx.zoom_factor());
         let initial_pos =
             compute_hud_initial_pos(target_bounds, monitor_bounds, DEFAULT_HUD_SIZE, ppp);
+        let initial_phys =
+            window::WindowPlacement::from_logical(initial_pos, DEFAULT_HUD_SIZE, ppp).rect_phys;
         self.ready_flag.store(false, Ordering::Release);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.dwm_styled = false;
+            st.placed = false;
             st.excluded_from_capture = false;
             st.revealed = false;
             st.permanently_hidden = false;
             st.shown_at = Some(Instant::now());
             st.discard_confirm_until = None;
             st.initial_pos = initial_pos;
+            st.initial_phys = initial_phys;
             st.anchor = Some((target_bounds, monitor_bounds));
             st.last_size = DEFAULT_HUD_SIZE;
             st.last_scale = 0.;
@@ -128,6 +142,7 @@ impl RecordHudViewport {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.dwm_styled = false;
+            st.placed = false;
             st.excluded_from_capture = false;
             st.revealed = false;
             st.permanently_hidden = false;
@@ -500,6 +515,9 @@ fn apply_hud_win32_style(st: &mut HudRuntimeState) {
     if !st.dwm_styled && window::apply_tool_window_dwm_styling(RECORD_HUD_TITLE) {
         st.dwm_styled = true;
     }
+    if !st.placed && window::place_window_phys(RECORD_HUD_TITLE, st.initial_phys, true).is_some() {
+        st.placed = true;
+    }
     if !st.excluded_from_capture && window::exclude_window_from_capture(RECORD_HUD_TITLE) {
         st.excluded_from_capture = true;
     }
@@ -732,7 +750,7 @@ pub fn compute_hud_initial_pos(
     hud_size: Vec2,
     ppp: f32,
 ) -> Pos2 {
-    let scale = ppp.max(1.0);
+    let scale = window::sanitize_scale(ppp);
     let target_log = Rect::from_min_size(
         Pos2::new(
             target_bounds.x as f32 / scale,
