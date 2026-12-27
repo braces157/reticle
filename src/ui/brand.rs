@@ -29,8 +29,8 @@ fn sample_snipped_aperture_small(sx: f32, sy: f32) -> Option<[f32; 3]> {
     let in_base = in_base_outer && !in_base_cut && base_r2 >= 52.0 * 52.0;
 
     let in_lifted_box = (141.0..=240.0).contains(&sx) && (16.0..=115.0).contains(&sy);
-    let in_lifted_tr = !(sx > 220.0 && sy < 36.0)
-        || (sx - 220.0).powi(2) + (sy - 36.0).powi(2) <= 20.0 * 20.0;
+    let in_lifted_tr =
+        !(sx > 220.0 && sy < 36.0) || (sx - 220.0).powi(2) + (sy - 36.0).powi(2) <= 20.0 * 20.0;
     let lifted_r2 = (sx - 141.0).powi(2) + (sy - 115.0).powi(2);
     let in_lifted = in_lifted_box && in_lifted_tr && lifted_r2 >= 52.0 * 52.0;
 
@@ -194,7 +194,10 @@ mod tests {
             .0
             .iter()
             .any(|px| px[0] > 230 && px[1] < 100 && px[2] < 70 && px[3] > 200);
-        assert!(has_vermilion, "window icon must include Leica Vermilion accent");
+        assert!(
+            has_vermilion,
+            "window icon must include Leica Vermilion accent"
+        );
     }
 
     #[test]
@@ -213,7 +216,10 @@ mod tests {
             .iter()
             .any(|px| px[0] > 235 && px[1] < 95 && px[2] < 65 && px[3] > 220);
         assert!(has_ink, "symbol mark must include Optical Ink base");
-        assert!(has_vermilion, "symbol mark must include Leica Vermilion quadrant");
+        assert!(
+            has_vermilion,
+            "symbol mark must include Leica Vermilion quadrant"
+        );
     }
 
     #[test]
