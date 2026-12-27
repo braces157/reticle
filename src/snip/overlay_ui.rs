@@ -16,7 +16,7 @@ use crate::record::{MIN_RECORD_SIZE, RecordRequest, RecordSettings, RecordTarget
 use crate::scroll::{MIN_SCROLL_HEIGHT, MIN_SCROLL_WIDTH, ScrollRequest};
 use crate::snip::annotate::{
     AnnotationDoc, AnnotationOp, AnnotationTool, DraftAnnotation, PALETTE, StrokeSize,
-    phys_pt_to_logical, rgba_to_c32,
+    phys_pt_to_logical, preview_text_font_size, rgba_to_c32,
 };
 use crate::snip::raster::composite_annotations;
 use crate::snip::spotlight::SEL_ACCENT;
@@ -826,7 +826,7 @@ impl SnipOverlaySession {
         let mon = monitor_under_point(pending_pos, &self.monitors, bounds).1;
         let ui_scale = self.monitor_space_for(ctx, canvas, mon).ui_scale;
         let pos = phys_pt_to_logical(pending_pos, canvas, bounds);
-        let font_size = (self.stroke_size.font_px() * scale).max(10.0 * ui_scale);
+        let font_size = preview_text_font_size(self.stroke_size.font_px(), scale);
         let color = rgba_to_c32(self.active_color);
         let Some(ref mut pending) = self.pending_text else {
             return;

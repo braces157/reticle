@@ -98,13 +98,17 @@ impl ScrollHud {
             y: region.center().y as i32,
         };
         let (work, dpi) = window::work_area_at(centre).unwrap_or((region, 1.0));
-        let scale = (dpi * ctx.zoom_factor()).max(1.0);
+        let scale = window::sanitize_scale(dpi * ctx.zoom_factor());
         let size = panel_size(region.height() / scale);
         let origin = place(region, work, size * scale, 12.0 * scale);
         log::info!("Scrolling capture panel goes to {origin:?} at scale {scale}");
         self.shown = Some(Shown {
             status,
-            frame: RegionFrame::show(request.region, request.monitor, (3.0 * scale) as i32),
+            frame: RegionFrame::show(
+                request.region,
+                request.monitor,
+                (3.0 * scale).round().max(1.0) as i32,
+            ),
             preview: Arc::default(),
             origin,
             size,

@@ -213,6 +213,16 @@ pub fn compute_popup_pos_in_monitor(
     compute_popup_pos_in_monitor_with_width(anchor, monitor_phys, ppp, POPUP_WIDTH, height)
 }
 
+/// Normalizes an effective `pixels_per_point` (`dpi * zoom_factor`), preserving positive zoom
+/// scales below `1.0` while falling back to `1.0` for non-finite or non-positive values.
+pub fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.max(0.01)
+    } else {
+        1.0
+    }
+}
+
 pub fn compute_popup_pos_in_monitor_with_width(
     anchor: Option<ScreenRect>,
     monitor_phys: ScreenRect,
@@ -220,7 +230,7 @@ pub fn compute_popup_pos_in_monitor_with_width(
     width: f32,
     height: f32,
 ) -> Pos2 {
-    let ppp = ppp.max(1.0);
+    let ppp = sanitize_scale(ppp);
     let margin = 12.0;
     let gap = 12.0;
 
@@ -268,7 +278,7 @@ pub struct WindowPlacement {
 
 impl WindowPlacement {
     pub fn from_logical(pos_logical: Pos2, size_logical: Vec2, scale: f32) -> Self {
-        let scale = scale.max(1.0);
+        let scale = sanitize_scale(scale);
         let rect_phys = ScreenRect {
             x: (pos_logical.x * scale).round() as i32,
             y: (pos_logical.y * scale).round() as i32,
@@ -339,7 +349,7 @@ pub fn compute_popup_placement(
     height: f32,
 ) -> WindowPlacement {
     let active_mon = active_monitor_for_anchor(anchor);
-    let target_scale = (dpi_scale_at_rect(active_mon) * ctx.zoom_factor()).max(1.0);
+    let target_scale = sanitize_scale(dpi_scale_at_rect(active_mon) * ctx.zoom_factor());
     let pos_logical =
         compute_popup_pos_in_monitor_with_width(anchor, active_mon, target_scale, width, height);
     WindowPlacement::from_logical(pos_logical, Vec2::new(width, height), target_scale)
@@ -390,7 +400,7 @@ fn compute_quick_ask_placement_in_work(
     scale: f32,
     height: f32,
 ) -> WindowPlacement {
-    let scale = scale.max(1.0);
+    let scale = sanitize_scale(scale);
     let size_logical = egui::vec2(QUICK_ASK_POPUP_WIDTH, height);
     let size_phys = size_logical * scale;
     let margin = 12.0 * scale;
@@ -418,11 +428,19 @@ pub fn compute_quick_ask_placement(ctx: &egui::Context, height: f32) -> WindowPl
     compute_quick_ask_placement_in_work(work, scale, height)
 }
 
+fn settings_placement_in_work(
+    work_phys: egui::Rect,
+    scale: f32,
+    desired: egui::Vec2,
+) -> WindowPlacement {
+    let scale = sanitize_scale(scale);
+    let rect = fit_settings(work_phys / scale, desired);
+    WindowPlacement::from_logical(rect.min, rect.size(), scale)
+}
+
 pub fn settings_placement(ctx: &egui::Context, desired: egui::Vec2) -> WindowPlacement {
     let (work, scale) = cursor_work_area(ctx);
-    let scale = scale.max(1.0);
-    let rect = fit_settings(work / scale, desired);
-    WindowPlacement::from_logical(rect.min, rect.size(), scale)
+    settings_placement_in_work(work, scale, desired)
 }
 
 fn fit_settings(work: egui::Rect, desired: egui::Vec2) -> egui::Rect {
@@ -446,7 +464,7 @@ fn compute_toast_placement_in_monitor(
     width: f32,
     height: f32,
 ) -> WindowPlacement {
-    let scale = scale.max(1.0);
+    let scale = sanitize_scale(scale);
     let mon_l = monitor_phys.x as f32 / scale;
     let mon_t = monitor_phys.y as f32 / scale;
     let mon_r = monitor_phys.right() as f32 / scale;
@@ -463,7 +481,7 @@ pub fn compute_toast_placement(
     height: f32,
 ) -> WindowPlacement {
     let active_mon = active_monitor_for_anchor(anchor);
-    let target_scale = (dpi_scale_at_rect(active_mon) * ctx.zoom_factor()).max(1.0);
+    let target_scale = sanitize_scale(dpi_scale_at_rect(active_mon) * ctx.zoom_factor());
     compute_toast_placement_in_monitor(active_mon, target_scale, width, height)
 }
 
@@ -803,5 +821,45 @@ mod tests {
         assert_eq!(placed.rect_phys.x, -750 + 15); // snip.right() + 12 DIPs * 1.25
         assert_eq!(placed.rect_phys.width, 560);
         assert!(placed.rect_phys.right() <= mon2_phys.right());
+    }
+
+    #[test]
+    fn zoomed_out_placements_preserve_effective_scale_below_one() {
+        let work = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1040.0));
+        let zoom = 0.8_f32;
+
+        // 100% DPI at 0.8 zoom: 600x398 logical -> 480x318 physical, centered in work area.
+        let settings = settings_placement_in_work(work, zoom, Vec2::new(600.0, 398.0));
+        assert_eq!(settings.scale, zoom);
+        assert_eq!(settings.size_logical, Vec2::new(600.0, 398.0));
+        assert_eq!(settings.rect_phys.width, 480);
+        assert_eq!(settings.rect_phys.height, 318);
+        assert_eq!(settings.rect_phys.x, 720);
+        assert_eq!(settings.rect_phys.y, 361);
+
+        // Quick Ask, Toast, and Popup also preserve sub-1.0 effective scale.
+        let ask = compute_quick_ask_placement_in_work(work, zoom, 188.0);
+        assert_eq!(ask.scale, zoom);
+        assert_eq!(
+            ask.rect_phys.width,
+            (QUICK_ASK_POPUP_WIDTH * zoom).round() as i32
+        );
+        assert_eq!(ask.rect_phys.height, (188.0 * zoom).round() as i32);
+
+        let mon = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let toast = compute_toast_placement_in_monitor(mon, zoom, 340.0, 70.0);
+        assert_eq!(toast.scale, zoom);
+        assert_eq!(toast.rect_phys.width, 272);
+        assert_eq!(toast.rect_phys.height, 56);
+
+        // Degenerate scales still fall back safely to 1.0.
+        for bad in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+            assert_eq!(sanitize_scale(bad), 1.0);
+        }
     }
 }

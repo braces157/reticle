@@ -105,7 +105,8 @@ impl RecordHudViewport {
         target_bounds: ScreenRect,
         monitor_bounds: ScreenRect,
     ) -> Arc<AtomicBool> {
-        let ppp = (window::dpi_scale_at_rect(monitor_bounds) * ctx.zoom_factor()).max(1.0);
+        let ppp =
+            window::sanitize_scale(window::dpi_scale_at_rect(monitor_bounds) * ctx.zoom_factor());
         let initial_pos =
             compute_hud_initial_pos(target_bounds, monitor_bounds, DEFAULT_HUD_SIZE, ppp);
         let initial_phys =
@@ -749,7 +750,7 @@ pub fn compute_hud_initial_pos(
     hud_size: Vec2,
     ppp: f32,
 ) -> Pos2 {
-    let scale = ppp.max(1.0);
+    let scale = window::sanitize_scale(ppp);
     let target_log = Rect::from_min_size(
         Pos2::new(
             target_bounds.x as f32 / scale,

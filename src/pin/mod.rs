@@ -412,8 +412,9 @@ fn paint_close_button(painter: &egui::Painter, rect: Rect, over_close: bool) {
 
 impl PinnedSnip {
     fn new(id: u64, ctx: &egui::Context, cropped: Arc<CroppedImage>) -> Self {
-        let target_scale =
-            (window::dpi_scale_at_rect(cropped.screen_rect) * ctx.zoom_factor()).max(1.0);
+        let target_scale = window::sanitize_scale(
+            window::dpi_scale_at_rect(cropped.screen_rect) * ctx.zoom_factor(),
+        );
         let color_image = ColorImage::from_rgba_unmultiplied(
             [cropped.width as usize, cropped.height as usize],
             &cropped.rgba,

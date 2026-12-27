@@ -1277,3 +1277,128 @@ fn mixed_dpi_secondary_monitor_scales_overlay_bars_to_its_own_dpi_and_hits_butto
         "expected Monitor 1 mode bar ~70px tall, got {mon1_phys_h}"
     );
 }
+
+#[test]
+fn inline_text_editor_matches_committed_font_size_on_higher_dpi_secondary_monitor() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply_theme(&ctx);
+
+    let mon1 = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mon2 = ScreenRect {
+        x: 1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let bounds = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 3840,
+        height: 1080,
+    };
+    let capture = VirtualScreenCapture {
+        origin_x: bounds.x,
+        origin_y: bounds.y,
+        width: 16,
+        height: 16,
+        bgra: vec![0u8; 16 * 16 * 4],
+    };
+    let mut session = SnipOverlaySession::new(
+        &ctx,
+        capture,
+        SnipMode::Interactive,
+        RecordSettings::default(),
+    );
+    session.monitor_infos = vec![
+        MonitorInfo {
+            rect: mon1,
+            hmonitor: 1,
+            dpi: 96, // 100% overlay window DPI
+        },
+        MonitorInfo {
+            rect: mon2,
+            hmonitor: 2,
+            dpi: 192, // 200% secondary monitor DPI -> ui_scale = 2.0
+        },
+    ];
+    session.monitors = vec![mon1, mon2];
+    session.window.bounds = bounds;
+    session.active_idle_monitor = mon2;
+    session.stroke_size = StrokeSize::Thin; // font_px = 16.0
+    session.finish_selection(ScreenRect {
+        x: 2040,
+        y: 120,
+        width: 800,
+        height: 500,
+    });
+    session.pending_text = Some(PendingText {
+        pos: ScreenPt { x: 2120, y: 220 },
+        text: "Hello DPI".to_string(),
+        focus_requested: true,
+    });
+
+    let canvas = Rect::from_min_size(
+        Pos2::ZERO,
+        Vec2::new(bounds.width as f32, bounds.height as f32),
+    );
+    let make_input = |events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(canvas),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(1.0);
+        raw
+    };
+
+    fn find_text_font_size_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<f32> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                t.galley.job.sections.first().map(|s| s.format.font_id.size)
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|s| find_text_font_size_in_shape(s, needle)),
+            _ => None,
+        }
+    }
+
+    let find_text_font_size = |out: &egui::FullOutput, needle: &str| -> Option<f32> {
+        out.shapes
+            .iter()
+            .find_map(|item| find_text_font_size_in_shape(&item.shape, needle))
+    };
+
+    // Warm up one frame so the floating Area finishes its initial sizing pass.
+    let mut warmup = ctx.run_ui(make_input(vec![]), |ui| {
+        assert!(session.render_canvas(ui).is_none());
+    });
+    warmup.textures_delta.clear();
+
+    let mut edit_out = ctx.run_ui(make_input(vec![]), |ui| {
+        assert!(session.render_canvas(ui).is_none());
+    });
+    edit_out.textures_delta.clear();
+    let editing_size =
+        find_text_font_size(&edit_out, "Hello DPI").expect("expected editable text shape");
+
+    session.commit_pending_text();
+
+    let mut committed_out = ctx.run_ui(make_input(vec![]), |ui| {
+        assert!(session.render_canvas(ui).is_none());
+    });
+    committed_out.textures_delta.clear();
+    let committed_size =
+        find_text_font_size(&committed_out, "Hello DPI").expect("expected committed text shape");
+
+    assert_eq!(editing_size, 16.0);
+    assert_eq!(committed_size, 16.0);
+}

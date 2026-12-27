@@ -310,7 +310,7 @@ pub fn paint_op(
                 return;
             }
             let p = phys_pt_to_logical(*pos, canvas, bounds);
-            let font = FontId::proportional((font_px * scale).max(10.0));
+            let font = FontId::proportional(preview_text_font_size(*font_px, scale));
             painter.text(
                 p + Vec2::new(1.0, 1.0),
                 Align2::LEFT_TOP,
@@ -321,6 +321,12 @@ pub fn paint_op(
             painter.text(p, Align2::LEFT_TOP, content, font, rgba_to_c32(*color));
         }
     }
+}
+
+/// Converts a physical annotation font size (`font_px`) into overlay-canvas points so the inline
+/// editor and committed text preview render at the exact same size on every monitor DPI.
+pub fn preview_text_font_size(font_px: f32, scale: f32) -> f32 {
+    (font_px * scale).max(10.0)
 }
 
 pub fn rgba_to_c32(c: [u8; 4]) -> Color32 {
